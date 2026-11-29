@@ -1,5 +1,6 @@
 #ifndef ZEN_SAMPLED_HIT_DIFFUSE
 #define ZEN_SAMPLED_HIT_DIFFUSE
+#include "world_record_bound.glsl"
 float HitDiffuseVisibility(HybridRayResult hit, SceneLight light, int index)
 {
     float visibility = 1.0;
@@ -118,5 +119,10 @@ vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool include
 vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool includeSky, bool exactLights)
 {
     return SampledHitDiffuse(hit, normal, seed, includeSky, exactLights, false);
+}
+// Lighting at a world-cache miss, which stands in for the cell's records and takes their bound.
+vec3 WorldMissDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool settledOnly)
+{
+    return WorldBoundRecord(SampledHitDiffuse(hit, normal, seed, false, false, settledOnly));
 }
 #endif

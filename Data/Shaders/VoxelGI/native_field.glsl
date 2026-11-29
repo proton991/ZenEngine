@@ -134,7 +134,7 @@ vec3 NativeFieldRadiance(HybridRayResult hit, uint seed, out bool rejected)
 #if defined(NATIVE_CACHE_MISS_TRANSPORT) || defined(NATIVE_FIELD_ENDPOINT)
         if (!usable)
         {
-            incoming = SampledHitDiffuse(hit, hit.normal, seed, false, false);
+            incoming = WorldMissDiffuse(hit, hit.normal, seed, false);
         }
 #    ifdef NATIVE_CACHE_MISS_TRANSPORT
         WorldCountProbe(seed, hit.position, hit.normal, exact, usable);

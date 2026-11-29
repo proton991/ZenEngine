@@ -210,13 +210,13 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
 #            if defined(NATIVE_CACHE_MISS_TRANSPORT) || defined(NATIVE_WORLD_CACHE_PIXEL)
         if (!worldUsable)
         {
-            diffuse = SampledHitDiffuse(hit, normal, seed, false, false);
+            diffuse = WorldMissDiffuse(hit, normal, seed, false);
         }
 #            elif defined(NATIVE_GLOSSY_CACHE)
     // Reflections use the same bounded endpoint as the probe gather.
     if (!worldUsable)
     {
-        diffuse = SampledHitDiffuse(hit, normal, seed, false, false, worldCache.lightCount.w != 0u);
+        diffuse = WorldMissDiffuse(hit, normal, seed, worldCache.lightCount.w != 0u);
     }
     if (worldCache.lightCount.w != 0u)
     {

@@ -486,7 +486,7 @@ void main()
         uint seed  = ProbePathSeed(ProbeAnchorSeed(probes[index]), ray, batch);
         if (!usable)
         {
-            diffuse = SampledHitDiffuse(hit, normal, seed, false, false, screenProbe.layoutInfo.y != 0u);
+            diffuse = WorldMissDiffuse(hit, normal, seed, screenProbe.layoutInfo.y != 0u);
         }
         WorldCountProbe(seed, hit.position, hit.normal, found, usable);
         ProbeWriteResolved(address, emission + reflectance * diffuse, true, true);
