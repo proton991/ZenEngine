@@ -1,6 +1,7 @@
 #ifndef ZEN_WORLD_LIGHT_RESPONSE
 #define ZEN_WORLD_LIGHT_RESPONSE
 #include "hybrid_common.glsl"
+#include "world_record_bound.glsl"
 vec3 ChangedLightIrradiance(SceneLight light, vec3 position, vec3 geometric, out vec3 axis)
 {
     float distance;
@@ -57,8 +58,13 @@ float WorldLightResponse(uint elapsed, vec3 position, vec3 geometric, vec3 previ
             WorldProjectCorrection(slot, oldAxis, oldPower / max(dot(geometric, oldAxis), 1e-8), newAxis,
                                    newPower / max(dot(geometric, newAxis), 1e-8));
 #endif
+            // Predict the change the cell's bounded records will show once it is sampled again. An unbounded
+            // prediction let a stale cell near a light turned up read far above its next resolve, so the
+            // image overshot and then faded for as long as such cells took to be revisited.
+            oldPower  = WorldBoundRecord(oldPower);
+            newPower  = WorldBoundRecord(newPower);
+            delta    += newPower - oldPower;
             // Normalize by the cell's previous illumination as well as the changed source.
-            delta           += newPower - oldPower;
             float reference  = max(HybridLuminance(previous), max(HybridLuminance(newPower), HybridLuminance(oldPower)));
             change          += HybridLuminance(abs(newPower - oldPower)) / max(reference, 1e-6);
         }

@@ -1,5 +1,6 @@
+#include "world_record_bound.glsl"
 // Direct lighting and the returning segment share a single observation count.
-// Two clamped contributions * 4096 units * at most 8192 accepted vertices fit in uint.
+// Two bounded contributions * 4096 units * at most 8192 accepted vertices fit in uint.
 const uint  kWorldSamples = 8192u;
 const float kWorldScale   = 4096.0;
 const uint  kNoWorldCell  = 0xffffffffu;
@@ -52,10 +53,6 @@ vec2 WorldDirectionSample(uint slot, uint ordinal, uint seed)
 {
     return slot != kNoWorldCell ? HybridSkySample(uvec2(slot, slot >> 16u), ordinal & 63u, HybridHash(ordinal >> 6u))
                                 : vec2(uvec2(HybridHash(seed), HybridHash(seed ^ 0x2d57u)) >> 8u) / 16777216.0;
-}
-vec3 WorldBoundRecord(vec3 value)
-{
-    return max(value, vec3(0)) * (40.0 / max(40.0, max(value.r, max(value.g, value.b))));
 }
 void WorldAddRecord(uint address, vec3 value)
 {

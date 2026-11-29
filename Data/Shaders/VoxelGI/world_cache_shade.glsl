@@ -20,6 +20,33 @@ layout(push_constant) uniform WorldBounce
     uint bounce;
 };
 layout(local_size_x = 8, local_size_y = 8) in;
+// Frames after a light edit that only added light during which feedback passes on its full change
+// evidence. That is enough for the bounce to refill. An edit that took light away keeps the whole
+// history window, since current radiance cannot bound the energy that disappeared.
+const uint kWorldLightAddedTransitionFrames = 16u;
+
+// Whether an edit in the last `window` frames took light away anywhere: a removed, disabled, dimmed,
+// recoloured, moved or re-aimed source. An overwritten entry counts, since it can no longer be checked.
+bool WorldLightRemoved(uint window)
+{
+    bool removed = editLog.z != 0u && worldCache.schedule.x - editLog.z < window;
+    for (uint i = 0u; i < editLog.y && !removed; ++i)
+    {
+        WorldLightEdit edit = lightEdits[(editLog.x + kWorldEditCapacity - 1u - i) % kWorldEditCapacity];
+        if (worldCache.schedule.x - edit.stamp.x >= window)
+        {
+            break;
+        }
+        bool sameSource = edit.after.positionRange == edit.before.positionRange
+                       && edit.after.directionType == edit.before.directionType
+                       && edit.after.coneShadow == edit.before.coneShadow;
+        removed         = edit.before.colorIntensity.w > 0.0
+                       && (!sameSource
+                           || any(lessThan(edit.after.colorIntensity.rgb * edit.after.colorIntensity.w,
+                                           edit.before.colorIntensity.rgb * edit.before.colorIntensity.w)));
+    }
+    return removed;
+}
 
 // Importance across the six records depends on incident power. The cosine
 // projection for each signed axis is applied only after selecting the light.
@@ -253,8 +280,12 @@ void main()
         vec3  incoming         = vec3(0);
         float feedbackResponse = 0.0;
         // After a settled source changes, current radiance cannot bound the energy that just disappeared.
-        bool sourceTransition = (responseLog.x != 0u && worldCache.schedule.x - responseLog.x < giCache.limits.y)
-                             || (envLog.w != 0u && worldCache.schedule.x - envLog.w < giCache.limits.y);
+        // When light was only added, unattenuated evidence over the whole window kept circulating through
+        // feedback loops and reset screen-probe histories for ~100 frames, which showed as flicker.
+        uint sinceLightEdit   = worldCache.schedule.x - responseLog.x;
+        bool sourceTransition = responseLog.x != 0u && sinceLightEdit < giCache.limits.y
+                             && (sinceLightEdit < kWorldLightAddedTransitionFrames || WorldLightRemoved(giCache.limits.y));
+        sourceTransition      = sourceTransition || (envLog.w != 0u && worldCache.schedule.x - envLog.w < giCache.limits.y);
         uint ordinal          = 0u;
         uint nextSlot         = kNoWorldCell;
         bool extend           = hit.hit && hit.valid && path.state.w != kTerminal;
