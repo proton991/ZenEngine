@@ -118,14 +118,12 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             "GIDenoiseTemporal, GIDenoiseHistoryFix, "
             "GIDenoiseAtrous0, GIDenoiseAtrous1, GIDenoiseAtrous2, HybridReconstruct, "
             "GIDenoiseStabilize, ReceiverVisibilityCoarse, ReceiverVisibility, ForwardBackground, SceneLighting, "
-            "ForwardOpaqueDisplay, ForwardHiZ, ForwardHiZ, ForwardHiZ, ForwardHiZ, ForwardHiZ, "
-            "ForwardHiZ, ForwardHiZ, ForwardCull, ForwardPrefix, ForwardCullScan, ForwardEmit, "
+            "ForwardOpaqueDisplay, ForwardHiZ, ForwardCull, ForwardPrefix, ForwardCullScan, ForwardEmit, "
             "ForwardTranslucent, ForwardToneMap";
         const std::string computePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, HybridDownsample, HybridTrace, "
                                           "GIDenoisePreblur, GIDenoiseTemporal, GIDenoiseHistoryFix, GIDenoiseAtrous0, "
                                           "GIDenoiseAtrous1, GIDenoiseAtrous2, HybridReconstruct, GIDenoiseStabilize, "
-                                          "ForwardBackground, SceneLighting, ForwardOpaqueDisplay, ForwardHiZ, ForwardHiZ, "
-                                          "ForwardHiZ, ForwardHiZ, ForwardHiZ, ForwardHiZ, ForwardHiZ, ForwardCull, "
+                                          "ForwardBackground, SceneLighting, ForwardOpaqueDisplay, ForwardHiZ, ForwardCull, "
                                           "ForwardPrefix, ForwardCullScan, ForwardEmit, ForwardTranslucent, ForwardToneMap";
 
         std::string cachePasses         = hardwarePasses;
@@ -146,9 +144,10 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
         }
         std::string nativePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, LightOccluders, " + fillHardware + nativeGIPasses
                                  + hardwarePasses.substr(hardwarePasses.find("ReceiverVisibilityCoarse"));
-        // The hardware probe trace allocates, samples, traces and shades its recorded samples in separate passes.
+        // The hardware probe trace samples, traces and shades its recorded samples in separate passes; the
+        // temporal integration accumulates them.
         nativePasses.replace(nativePasses.find("ScreenProbeTrace, "), std::string_view("ScreenProbeTrace, ").size(),
-                             "ScreenProbeSampleHits, ScreenProbeTraceHits, ScreenProbeShadeHits, ScreenProbeAccumulate, ");
+                             "ScreenProbeSampleHits, ScreenProbeTraceHits, ScreenProbeShadeHits, ");
         // Hardware probes leave the environment's source tiles to per-pixel shadow rays.
         const std::string nativeWithoutSky = nativePasses;
         nativePasses.insert(nativePasses.find("ScreenProbePrefilter"),

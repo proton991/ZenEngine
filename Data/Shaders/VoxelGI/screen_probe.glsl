@@ -43,9 +43,11 @@ uint ProbeGatherStatisticsAddress(uint index)
 {
     return screenProbe.grid.w * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + index;
 }
+// The local response exists only with recorded hits. There the rays buffer holds just each probe's change
+// evidence, which the temporal integration writes for the specular prefilter.
 uint ProbeChangeAddress(uint index)
 {
-    return screenProbe.grid.w * uint(ZEN_SCREEN_PROBE_RAYS) * 4u + (screenProbe.layoutInfo.z != 0u ? 10u : 1u) * index;
+    return index;
 }
 
 struct ScreenProbe

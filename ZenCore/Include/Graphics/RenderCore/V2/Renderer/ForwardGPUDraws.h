@@ -37,13 +37,25 @@ struct ForwardClusterBounds
 };
 static_assert(sizeof(ForwardClusterBounds) == 32);
 
-RDGTexture AddForwardOpaqueHiZ(RenderDevice& device, RenderGraph& graph, RHITexture* depth, uint32_t width, uint32_t height);
-RDGBuffer  AddForwardClusterVisibility(RenderDevice& device,
-                                       RenderGraph&  graph,
-                                       RDGBuffer     clusters,
-                                       uint32_t      count,
-                                       RDGTexture    pyramid,
-                                       const Mat4&   projectionView);
+// The opaque furthest-depth pyramid, built in one dispatch. Its workspace carries a workgroup counter
+// from one dispatch to the next, so each sequence of dispatches needs its own instance.
+class ForwardHiZ
+{
+public:
+    // Returns an invalid texture when the workspace cannot be allocated.
+    RDGTexture Add(RenderDevice& device, RenderGraph& graph, RHITexture* depth, uint32_t width, uint32_t height);
+    void       Destroy(RenderDevice& device);
+
+private:
+    RHIBuffer* m_workspace{nullptr};
+    uint64_t   m_workspaceBytes{0};
+};
+RDGBuffer AddForwardClusterVisibility(RenderDevice& device,
+                                      RenderGraph&  graph,
+                                      RDGBuffer     clusters,
+                                      uint32_t      count,
+                                      RDGTexture    pyramid,
+                                      const Mat4&   projectionView);
 
 // Exact triangle order. Persistent keys are published only after submission;
 // the graph's resource history orders their reuse after preceding GPU readers.
@@ -80,6 +92,7 @@ private:
     FrameBufferRing                  m_clusters;
     FrameBufferRing                  m_triangles;
     FrameBufferRing                  m_depthRows;
+    ForwardHiZ                       m_hiz;
     RHIBuffer*                       m_keys{nullptr};
     bool                             m_supported{false};
     bool                             m_splitCore{false};

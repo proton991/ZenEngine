@@ -370,7 +370,7 @@ graphics queue; async compute carries only construction work.
 | `HybridReconstruct`, `GIDenoiseStabilize` | ✓ | ✓ | Output | 1.27 / 0.83 |
 | `ReceiverVisibility` | ✓ | | Output | 4.66 |
 | `ForwardBackground`, `SceneLighting`, `ForwardOpaqueDisplay` | ✓ | ✓ | Output | 0.15 / 1.02 / n/a |
-| `ForwardHiZ` (one per mip: 7 in the fixture, 12 at 4K), `ForwardCull`, `ForwardPrefix`, `ForwardCullScan`, `ForwardEmit` | ✓ | ✓ | Output mips | 0.12 HiZ |
+| `ForwardHiZ` (one dispatch for every mip), `ForwardCull`, `ForwardPrefix`, `ForwardCullScan`, `ForwardEmit` | ✓ | ✓ | Output mips | 0.12 HiZ |
 | `ForwardTranslucent`, `ForwardToneMap` | ✓ | ✓ | Output | 1.52 / 0.05 |
 
 HW times are the medians of `build/render-hardening-phase4-compact-visibility` (3840x2160,

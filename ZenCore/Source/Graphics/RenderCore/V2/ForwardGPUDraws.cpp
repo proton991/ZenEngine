@@ -226,6 +226,7 @@ void ForwardGPUDraws::Destroy(RenderDevice& device)
     m_clusters.Destroy(device);
     m_clusterContents.clear();
     m_depthRows.Destroy(device);
+    m_hiz.Destroy(device);
     device.DestroyBuffer(m_keys);
     m_keys = nullptr;
     m_contents.clear();

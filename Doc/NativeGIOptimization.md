@@ -844,6 +844,47 @@ thin frames of lamp fixtures. Evidence: `fps-20261120/shadow-gate/` (`report.jso
 - Rough-specular prefilter and spatial filter (2.5 ms against a shared 2.0 ms reflection budget),
   adaptive placement (1.2–1.6 ms), and the probe temporal and spatial filters.
 
+### Pass count (2026-11-29)
+
+Two merges took the default HW frame from 66 to 54 dispatches:
+
+- `ForwardHiZ` builds every mip in one dispatch, as AMD's single-pass downsampler does. Each
+  workgroup reduces one 64 × 64 region through level 6. The last workgroup to finish reduces the
+  levels above from a persistent workspace and resets its counter.
+- `ScreenProbeTemporal` accumulates the recorded hits itself, so `ScreenProbeAccumulate` is gone.
+  The moments keep the RGBE rounding that the separate pass stored. On the HW path the rays buffer
+  holds only each probe's change evidence for the specular prefilter: 8 bytes per probe instead of
+  520.
+
+Measured on New Sponza with the optimal HW preset at the static pose
+(`build/gi-denoiser-final-fix/trace-inputs/noball-local.zenrender`): 3840×2160 fullscreen, base
+clocks, async compute off, two Nsight launches per build. ZenApp `b28cdd25…` before,
+`6fb1324e…` after. Times are medians in ms.
+
+| | Before (A1, A2) | After (B1, B2) |
+|---|---:|---:|
+| Dispatches per frame | 66 | 54 |
+| `ForwardHiZ` | 0.116 (12 dispatches) | 0.085 (1) |
+| `ScreenProbeAccumulate` + `ScreenProbeTemporal` | 1.672, 1.722 | 0.766, 0.765 |
+| `ScreenProbePrefilter` | 0.561, 0.740 | 0.386, 0.374 |
+| Frame | 29.22, 23.45 | 27.98, 22.11 |
+
+- The gather and pixel history drew their slow register state in A1 and B1 and the fast one in A2
+  and B2 (gather 9.2 against 4.4 ms). Compared within each state, the frame is 1.24 and 1.34 ms
+  faster.
+- The fused pass costs less than the old temporal pass alone did (1.35–1.40 ms). The 512 bytes per
+  probe that are no longer written and read explain only part of that; the cause was not isolated.
+  The prefilter changed only in how it addresses the change evidence, so its drop is not explained
+  either and may be launch variation.
+- The fast-turn noise check matched the ZenRHI-refactor run within 0.1 percentage points on frames
+  1–3 of every leg, with the same settle frames.
+- The native GPU cases (hit lighting, pass lists, probe relighting, world cache, Compute field)
+  passed, with one exception. In one run `LocalNativeProbesRecoverLightingWithoutCPURevisionHint/3`
+  missed its 5% cache tolerance at 1.052. That ratio spreads 0.962–1.027 over eight cases at the
+  previous revision and 0.981–1.045 over sixteen reruns with this change, all of which passed.
+- Runs: `build/checks/pass-fusion-20261129/` (`A1`, `A2`, `B1`, `B2`, `turn-noise`,
+  `relight-head-*.xml`, `relight-change-*.xml`).
+
 ## Budget summary
 
 | Stage | Static, before | Static, now | Slow pan, before O1 | Slow pan, now | Target |

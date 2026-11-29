@@ -477,10 +477,10 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     }
     RDGBufferDesc buffer;
     buffer.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    buffer.name              = "screen_probe_rays";
-    buffer.size              = uint64_t(count)
-                             * (ProbeTraceBytesPerProbe(m_useSpecular && !recordedHits)
-                                + m_uniforms.localResponse * (predictEnvironment ? 10u : 1u) * sizeof(Vec2));
+    buffer.name = "screen_probe_rays";
+    // Recorded hits are accumulated by the temporal integration, which leaves only each probe's change
+    // evidence here for the specular prefilter.
+    buffer.size              = uint64_t(count) * (recordedHits ? sizeof(Vec2) : ProbeTraceBytesPerProbe(m_useSpecular));
     const RDGBuffer rays     = resources.CreateBuffer(buffer);
     buffer.name              = "screen_probe_filtered";
     buffer.size              = uint64_t(count) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);
@@ -545,14 +545,6 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         voxelGI.BindSecondaryBRDF(shadeHits);
         shadeHits.BindStorageBuffer("ScreenProbeHits", hits);
         Dispatch(graph, std::move(shadeHits), (slots + 63u) / 64u);
-        RDGComputePassDesc accumulate;
-        accumulate.SetShaderProgramName(predictEnvironment ? "ScreenProbeAccumulateSkySP" : "ScreenProbeAccumulateSP");
-        accumulate.SetPassTag("ScreenProbeAccumulate");
-        Bind(accumulate, receiver, sampler);
-        accumulate.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
-        accumulate.BindStorageBuffer("ScreenProbeRays", rays, RDGContentGuarantee::eFullWrite);
-        accumulate.BindStorageBuffer("ScreenProbeHits", hits);
-        Dispatch(graph, std::move(accumulate), count);
     }
     else
     {
@@ -566,12 +558,22 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     RDGComputePassDesc integrate;
     integrate.SetShaderProgramName(predictEnvironment               ? "ScreenProbeIntegrateSkySP"
                                    : m_uniforms.localResponse != 0u ? "ScreenProbeIntegrateLocalSP"
+                                   : recordedHits                   ? "ScreenProbeIntegrateHitsSP"
                                                                     : "ScreenProbeIntegrateSP");
     integrate.SetPassTag("ScreenProbeTemporal");
     Bind(integrate, receiver, sampler);
     cache.BindLighting(integrate);
     integrate.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
-    integrate.BindStorageBuffer("ScreenProbeRays", rays);
+    if (recordedHits)
+    {
+        // The integration accumulates the shaded hits itself and writes the change evidence.
+        integrate.BindStorageBuffer("ScreenProbeHits", hits);
+        integrate.BindStorageBuffer("ScreenProbeRays", rays, RDGContentGuarantee::eFullWrite);
+    }
+    else
+    {
+        integrate.BindStorageBuffer("ScreenProbeRays", rays);
+    }
     Dispatch(graph, std::move(integrate), count);
     if (m_uniforms.layoutInfo.y != 0u)
     {

@@ -9,7 +9,7 @@ uint ProbeRecordSlot(uint index, uint ray, uint batch)
 const uint kHitRecorded = 1u, kHitResolved = 2u, kHitSurface = 4u, kHitValid = 8u, kHitSkyDelta = 16u, kHitMoving = 32u;
 #if defined(SCREEN_PROBE_SAMPLE_HITS)
 #    define SCREEN_PROBE_HITS_ACCESS writeonly
-#elif defined(SCREEN_PROBE_ACCUMULATE) || defined(SCREEN_PROBE_PREFILTER_HITS)
+#elif defined(SCREEN_PROBE_HITS_READ) || defined(SCREEN_PROBE_PREFILTER_HITS)
 #    define SCREEN_PROBE_HITS_ACCESS readonly
 #else
 #    define SCREEN_PROBE_HITS_ACCESS

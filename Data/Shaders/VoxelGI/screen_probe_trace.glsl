@@ -11,40 +11,34 @@
 #    define WRC_LIGHTING_WRITE
 #endif
 #define SCREEN_CDF_READ
-#if defined(HYBRID_FIELD_TRAVERSAL) || defined(SCREEN_PROBE_ACCUMULATE)
+#ifdef HYBRID_FIELD_TRAVERSAL
 #    define SCREEN_PROBE_COMPUTE
 #endif
 #include "screen_probe.glsl"
-#ifdef SCREEN_PROBE_ACCUMULATE
-shared vec4 response[ZEN_SCREEN_PROBE_RAYS]; // sky and bounce change, sum of confidence deficits, hit count
-#    ifdef PROBE_SKY_PREDICTION
-shared vec4 skyDelta[ZEN_SCREEN_PROBE_RAYS][4];
-#    endif
+#define NATIVE_CACHE_MISS_TRANSPORT
+layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
+#ifdef HYBRID_FIELD_TRAVERSAL
+#    include "native_field.glsl"
+#    include "screen_probe_moments.glsl"
 layout(local_size_x = ZEN_SCREEN_PROBE_RAYS) in;
 #else
-#    define NATIVE_CACHE_MISS_TRANSPORT
-layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
-#    ifdef HYBRID_FIELD_TRAVERSAL
-#        include "native_field.glsl"
-layout(local_size_x = ZEN_SCREEN_PROBE_RAYS) in;
-#    else
-#        include "hybrid_provider.glsl"
-#    endif
-#    ifdef SCREEN_PROBE_HIT_COMPUTE
+#    include "hybrid_provider.glsl"
+#endif
+#ifdef SCREEN_PROBE_HIT_COMPUTE
 // The compute passes read the cache at recorded hits; they trace no paths.
-#        include "world_cache.glsl"
-#        include "hybrid_common.glsl"
-#    else
-#        include "native_path.glsl"
-#    endif
-#    include "probe_light_sampling.glsl"
-#    include "environment_sampling.glsl"
-#    ifdef SCREEN_PROBE_HIT_COMPUTE
+#    include "world_cache.glsl"
+#    include "hybrid_common.glsl"
+#else
+#    include "native_path.glsl"
+#endif
+#include "probe_light_sampling.glsl"
+#include "environment_sampling.glsl"
+#ifdef SCREEN_PROBE_HIT_COMPUTE
 // Every compute variant declares the shading pass's resources, so all bind the same inputs.
-#        include "ray_hit_lighting.glsl"
-#        ifdef SCREEN_PROBE_SHADE_HITS
-#            include "sampled_hit_diffuse.glsl"
-#        endif
+#    include "ray_hit_lighting.glsl"
+#    ifdef SCREEN_PROBE_SHADE_HITS
+#        include "sampled_hit_diffuse.glsl"
+#    endif
 // Compute passes: an RT pipeline would give these threads its traversal register allocation.
 layout(local_size_x = 64) in;
 // Threads of the two-dimensional grids of 64-thread groups, in order.
@@ -52,11 +46,9 @@ uint ProbeComputeThread()
 {
     return (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
 }
-#    endif
-#endif // SCREEN_PROBE_ACCUMULATE
-#if defined(SCREEN_PROBE_HIT_PASS) || defined(SCREEN_PROBE_ACCUMULATE)
+#endif
+#ifdef SCREEN_PROBE_HIT_PASS
 #    include "screen_probe_hits.glsl"
-#    ifdef SCREEN_PROBE_HIT_PASS
 void ProbeWriteResolved(uint address, vec3 radiance, bool surface, bool valid)
 {
     probeHits[address]      = kHitResolved | (surface ? kHitSurface : 0u) | (valid ? kHitValid : 0u);
@@ -74,9 +66,7 @@ bool ProbeSlotSample(uint slot, out uint index, out uint ray, out uint batch)
     bool valid = probes[index].position.w != 0.0 && batch < ProbeScheduledBatches(index);
     return valid;
 }
-#    endif
 #endif
-#ifndef SCREEN_PROBE_ACCUMULATE
 // Lanes drawn from the environment's importance distribution when it lights the scene. Without
 // them a new probe finds the sun and bright sky only by chance: too dark until a rare hit, and
 // a sparkle when one arrives, for hundreds of frames after the view turns.
@@ -266,7 +256,7 @@ uint ProbeAnchorSeed(ScreenProbe probe)
     uvec3 anchor = floatBitsToUint(probe.position.xyz);
     return HybridHash(anchor.x ^ HybridHash(anchor.y) ^ HybridHash(anchor.z));
 }
-#    ifdef PROBE_TILE_SAMPLING
+#ifdef PROBE_TILE_SAMPLING
 layout(std140, set = 1, binding = 132) uniform uProbeBlueNoise
 {
     uvec4 ranks[1024]; // 16 x 16 x 64 scalar temporal ranks, packed four per word.
@@ -287,7 +277,7 @@ vec2 ProbeBlueNoiseSample(uvec2 tile, uint sampleIndex, uint key)
     uint x      = ((rank << 26u) | (jitter & 0x03ffffffu)) ^ (0u - (jitter >> 31u));
     return vec2(uvec2(x, HybridSobol1(index) ^ HybridHash(offset)) >> 8u) / 16777216.0;
 }
-#    endif
+#endif
 // Each 64-frame block has an independent scramble and a fixed proposal. Later batches take a
 // contiguous power-of-two Sobol interval, which covers each new receiver within this frame.
 vec2 ProbeBatchSample(ScreenProbe probe, uint seed, uint ray, uint batch, uint batches)
@@ -301,14 +291,14 @@ vec2 ProbeBatchSample(ScreenProbe probe, uint seed, uint ray, uint batch, uint b
         dimension   = 0x7c51a3u ^ HybridHash(count);
     }
     uint key = HybridHash((hybrid.sampling.x >> 6u) ^ dimension);
-#    ifdef PROBE_TILE_SAMPLING
+#ifdef PROBE_TILE_SAMPLING
     uint  birth = uint(probe.position.w) - 1u;
     uvec2 tile  = screenProbe.layoutInfo.w == 2u ? uvec2(birth % screenProbe.grid.x, birth / screenProbe.grid.x)
                                                  : probe.source.yz / screenProbe.spacing;
     vec2  u     = ProbeBlueNoiseSample(tile, sampleIndex, key ^ HybridHash(ray));
-#    else
+#else
     vec2 u = HybridSkySample(uvec2(seed, ray), sampleIndex, key);
-#    endif
+#endif
     // Stratify all three batches in both coordinates on a newly exposed surface. Shuffle
     // the permutation each frame so every joint stratum remains represented over time.
     if (probe.normal.w <= kProbeColdFrames && batches == 3u)
@@ -323,7 +313,6 @@ uint ProbePathSeed(uint seed, uint ray, uint batch)
 {
     return HybridHash(seed ^ HybridHash(ray) ^ HybridHash(hybrid.sampling.x) ^ HybridHash(batch));
 }
-#endif // SCREEN_PROBE_ACCUMULATE
 #ifdef SCREEN_PROBE_SAMPLE_HITS
 // Draw the direction of every recorded sample, one thread per probe ray. Samples below the probe's
 // horizon are resolved dark here; the rest wait for the hit trace.
@@ -540,25 +529,11 @@ void main()
     uint index = ProbeGroupIndex(), ray = gl_LocalInvocationID.x;
     if (index < screenProbe.grid.w)
     {
-        ScreenProbe probe      = probes[index];
-        mat4x3      moments[2] = {mat4x3(0), mat4x3(0)};
-#    ifdef SCREEN_PROBE_ACCUMULATE
-        response[ray] = vec4(0);
-#        ifdef PROBE_SKY_PREDICTION
-        bool predictSky = ProbeNeedsSkyDelta(ProbePastEnvironment(probe));
-        if (predictSky)
-        {
-            for (uint item = 0u; item < 4u; ++item)
-            {
-                skyDelta[ray][item] = vec4(0);
-            }
-        }
-#        endif
-#    endif
-        mat3 basis   = HybridBasis(probe.normal.xyz);
-        uint batches = ProbeScheduledBatches(index);
-#    ifndef SCREEN_PROBE_ACCUMULATE
-        uint specularRays = hybrid.rejection.y != 0.0 ? uint(ZEN_SCREEN_PROBE_SPECULAR_RAYS) : 0u;
+        ScreenProbe probe        = probes[index];
+        mat4x3      moments[2]   = {mat4x3(0), mat4x3(0)};
+        mat3        basis        = HybridBasis(probe.normal.xyz);
+        uint        batches      = ProbeScheduledBatches(index);
+        uint        specularRays = hybrid.rejection.y != 0.0 ? uint(ZEN_SCREEN_PROBE_SPECULAR_RAYS) : 0u;
         // Only the untraced GGX lanes need clearing. The diffuse slots are fully overwritten below.
         uint firstUnused = probe.position.w != 0.0 ? batches * uint(ZEN_SCREEN_PROBE_RAYS) + ray : ray;
         for (uint sampleIndex = firstUnused; sampleIndex < specularRays; sampleIndex += uint(ZEN_SCREEN_PROBE_RAYS))
@@ -568,76 +543,26 @@ void main()
             screenRays[address + 1u] = vec2(0);
             screenRays[address + 2u] = vec2(0);
         }
-#    endif
         if (probe.position.w != 0.0)
         {
-#    ifdef HYBRID_FIELD_TRAVERSAL
             uint      seed = ProbeAnchorSeed(probe);
             vec3      axes[8];
             float     weights[8], lobes[8], learnedWeight;
             ProbeLobe learned[3];
             float     weightSum = ProbeLoadGuides(probe, index, axes, weights, lobes, learned, learnedWeight);
-#    endif
             for (uint batch = 0u; batch < batches; ++batch)
             {
-                vec4 sampleRay;
                 vec3 incoming = vec3(0);
                 bool hit = false, valid = false;
-#    ifdef SCREEN_PROBE_ACCUMULATE
-                uint address = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
-                uint flags   = probeHits[address];
-                if ((flags & kHitSurface) != 0u)
-                {
-                    response[ray].zw += vec2(float((flags >> 16u) & 255u) / 255.0, 1.0);
-                }
-                sampleRay     = ProbeHitSample(address);
-                incoming      = ProbeHitRadiance(address);
-                uint evidence = (flags >> 8u) & 255u;
-                if (evidence != 0u)
-                {
-                    uint  signal = (flags & (kHitValid | kHitSurface)) == kHitValid ? 0u : 1u;
-                    float prior  = probe.source.x == 0xffffffffu ? 0.0 : PreviousProbeLighting(probe.source.x, 8u + signal).x;
-                    // A changed hit stands for its estimator weight of the hemisphere, which keeps a prior
-                    // share on disappearance, raised to its energy share on a bright new path. A grazing or
-                    // densely sampled ray claims little. No single ray claims more than a quarter.
-                    float geometric = max(dot(probe.normal.xyz, sampleRay.xyz), 0.0) / max(HYBRID_PI * sampleRay.w, 1e-20);
-                    float share     = min(geometric * max(1.0, HybridLuminance(incoming) / max(prior, 1e-6)),
-                                          .25 * float(batches * uint(ZEN_SCREEN_PROBE_RAYS)));
-                    response[ray][signal] += float(evidence) * share / 255.0;
-                }
-#        ifdef PROBE_SKY_PREDICTION
-                if ((flags & kHitSkyDelta) != 0u)
-                {
-                    vec3 delta = HybridUnpackSignedRGBE(probeHits[address + 2u])
-                               / (sampleRay.w * float(batches * ZEN_SCREEN_PROBE_RAYS));
-                    vec4 sh    = ProbeSH(sampleRay.xyz);
-                    for (uint channel = 0u; channel < 3u; ++channel)
-                    {
-                        skyDelta[ray][channel] += delta[channel] * sh;
-                    }
-                    skyDelta[ray][3].rgb += delta * (max(dot(probe.normal.xyz, sampleRay.xyz), 0.0) / HYBRID_PI);
-                }
-#        endif
-                hit   = (flags & kHitSurface) != 0u;
-                valid = (flags & kHitValid) != 0u;
-#    else
                 vec2 u = ProbeBatchSample(probe, seed, ray, batch, batches);
-                sampleRay =
+                vec4 sampleRay =
                     ProbeSampleDirection(index, ray, probe, u, weightSum, axes, weights, lobes, learned, learnedWeight > 0.0);
                 if (dot(probe.normal.xyz, sampleRay.xyz) > 0.0)
                 {
                     incoming = NativePathRadiance(probe.position.xyz, probe.normal.xyz, sampleRay.xyz,
                                                   ProbePathSeed(seed, ray, batch), hit, valid);
                 }
-#    endif
-                float cosine        = max(dot(probe.normal.xyz, sampleRay.xyz), 0.0);
-                uint  signal        = valid && !hit ? 0u : 1u;
-                vec3  weighted      = incoming / sampleRay.w;
-                moments[signal][0] += weighted;
-                moments[signal][1] += weighted * dot(sampleRay.xyz, basis[0]);
-                moments[signal][2] += weighted * dot(sampleRay.xyz, basis[1]);
-                moments[signal][3] += weighted * cosine;
-#    ifndef SCREEN_PROBE_ACCUMULATE
+                uint signal      = ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, incoming, hit, valid);
                 uint sampleIndex = ray + batch * uint(ZEN_SCREEN_PROBE_RAYS);
                 if (sampleIndex < specularRays)
                 {
@@ -646,58 +571,14 @@ void main()
                     screenRays[address + 1u] = vec2(incoming.b, signal == 0u ? -sampleRay.w : sampleRay.w);
                     screenRays[address + 2u] = EncodeGBufferNormal(sampleRay.xyz);
                 }
-#    endif
             }
         }
-#    ifdef SCREEN_PROBE_ACCUMULATE
-        if (screenProbe.localResponse != 0u)
-        {
-            barrier();
-            if (ray == 0u)
-            {
-                vec2 evidenceSum = vec2(0), deficit = vec2(0);
-                for (uint i = 0u; i < uint(ZEN_SCREEN_PROBE_RAYS); ++i)
-                {
-                    evidenceSum += response[i].xy;
-                    deficit     += response[i].zw;
-                }
-                uint base = ProbeChangeAddress(index);
-                screenRays[base] =
-                    vec2(uintBitsToFloat(packUnorm2x16(min(vec2(1), evidenceSum / float(batches * ZEN_SCREEN_PROBE_RAYS)))),
-                         1.0 - deficit.x / max(deficit.y, 1.0));
-#        ifdef PROBE_SKY_PREDICTION
-                if (predictSky)
-                {
-                    for (uint item = 0u; item < 4u; ++item)
-                    {
-                        vec4 delta = vec4(0);
-                        for (uint lane = 0u; lane < uint(ZEN_SCREEN_PROBE_RAYS); ++lane)
-                        {
-                            delta += skyDelta[lane][item];
-                        }
-                        screenRays[base + 1u + 2u * item] = delta.xy;
-                        screenRays[base + 2u + 2u * item] = delta.zw;
-                    }
-                    // Variance of the predicted sky change across independent lanes, for the history weight.
-                    float lanes = float(ZEN_SCREEN_PROBE_RAYS), first = 0.0, second = 0.0;
-                    for (uint lane = 0u; lane < uint(ZEN_SCREEN_PROBE_RAYS); ++lane)
-                    {
-                        float change  = HybridLuminance(skyDelta[lane][3].rgb);
-                        first        += change;
-                        second       += change * change;
-                    }
-                    screenRays[base + 9u] = vec2(lanes / (lanes - 1.0) * max(second - first * first / lanes, 0.0), 0.0);
-                }
-#        endif
-            }
-        }
-#    endif
         uint address = (index * uint(ZEN_SCREEN_PROBE_RAYS) + ray) * 4u;
         for (uint signal = 0u; signal < 2u; ++signal)
         {
-            mat4x3 m                               = moments[signal] / float(batches);
-            screenRays[address + 2u * signal]      = uintBitsToFloat(uvec2(ProbePackRGBE(m[0]), HybridPackSignedRGBE(m[1])));
-            screenRays[address + 2u * signal + 1u] = uintBitsToFloat(uvec2(HybridPackSignedRGBE(m[2]), ProbePackRGBE(m[3])));
+            uvec4 packed                           = ProbePackMoments(moments[signal], batches);
+            screenRays[address + 2u * signal]      = uintBitsToFloat(packed.xy);
+            screenRays[address + 2u * signal + 1u] = uintBitsToFloat(packed.zw);
         }
     }
 }

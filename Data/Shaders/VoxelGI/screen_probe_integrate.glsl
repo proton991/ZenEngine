@@ -1,5 +1,15 @@
 #define SCREEN_LIGHT_WRITE
-#define SCREEN_RAYS_READ
+#ifdef PROBE_LOCAL_RESPONSE
+// The local response exists only with recorded hits.
+#    define SCREEN_PROBE_INTEGRATE_HITS
+#endif
+#ifdef SCREEN_PROBE_INTEGRATE_HITS
+// Recorded hits are accumulated here; the rays buffer receives only the change evidence.
+#    define SCREEN_RAYS_WRITE
+#    define SCREEN_PROBE_HITS_READ
+#else
+#    define SCREEN_RAYS_READ
+#endif
 #define SCREEN_CDF_READ
 #define SCREEN_REPROJECT_LANES uint(ZEN_SCREEN_PROBE_RAYS)
 #define SCREEN_PROBE_COMPUTE
@@ -19,7 +29,126 @@ shared vec4 pastIrradiance[2];
 shared vec4  observedDirection[ZEN_SCREEN_PROBE_RAYS];
 shared uint  observedSector[ZEN_SCREEN_PROBE_RAYS];
 shared uvec2 currentLobes[3];
-void         ProbeObserveDirection(uint lane, mat3 basis)
+#ifdef SCREEN_PROBE_INTEGRATE_HITS
+#    include "screen_probe_hits.glsl"
+#    include "screen_probe_moments.glsl"
+// The probe's change record: packed evidence and confidence, then the predicted sky change in four
+// two-component pairs and its variance.
+shared vec2 changeRecord[10];
+vec2        ProbeChange(uint index, uint item)
+{
+    return changeRecord[item];
+}
+// This lane's recorded samples as the packed moments of both signals. With the local response it also builds
+// the probe's change record. Its per-lane sums borrow rows of sum, which the integration fills only
+// afterwards: row 0 holds the sky and bounce change, the confidence deficit and the hit count, rows 1 to 4
+// the predicted sky change.
+void ProbeAccumulateHits(ScreenProbe probe, uint index, uint ray, uint batches, mat3 basis, out uvec4 packed[2])
+{
+    mat4x3 moments[2] = {mat4x3(0), mat4x3(0)};
+    sum[ray][0]       = vec4(0);
+#    ifdef PROBE_SKY_PREDICTION
+    bool predictSky = ProbeNeedsSkyDelta(ProbePastEnvironment(probe));
+    if (predictSky)
+    {
+        for (uint item = 0u; item < 4u; ++item)
+        {
+            sum[ray][1u + item] = vec4(0);
+        }
+    }
+#    endif
+    if (probe.position.w != 0.0)
+    {
+        for (uint batch = 0u; batch < batches; ++batch)
+        {
+            uint address = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
+            uint flags   = probeHits[address];
+            if ((flags & kHitSurface) != 0u)
+            {
+                sum[ray][0].zw += vec2(float((flags >> 16u) & 255u) / 255.0, 1.0);
+            }
+            vec4 sampleRay = ProbeHitSample(address);
+            vec3 incoming  = ProbeHitRadiance(address);
+            uint evidence  = (flags >> 8u) & 255u;
+            if (evidence != 0u)
+            {
+                uint  signal = (flags & (kHitValid | kHitSurface)) == kHitValid ? 0u : 1u;
+                float prior  = probe.source.x == 0xffffffffu ? 0.0 : PreviousProbeLighting(probe.source.x, 8u + signal).x;
+                // A changed hit stands for its estimator weight of the hemisphere, which keeps a prior
+                // share on disappearance, raised to its energy share on a bright new path. A grazing or
+                // densely sampled ray claims little. No single ray claims more than a quarter.
+                float geometric      = max(dot(probe.normal.xyz, sampleRay.xyz), 0.0) / max(HYBRID_PI * sampleRay.w, 1e-20);
+                float share          = min(geometric * max(1.0, HybridLuminance(incoming) / max(prior, 1e-6)),
+                                           .25 * float(batches * uint(ZEN_SCREEN_PROBE_RAYS)));
+                sum[ray][0][signal] += float(evidence) * share / 255.0;
+            }
+#    ifdef PROBE_SKY_PREDICTION
+            if ((flags & kHitSkyDelta) != 0u)
+            {
+                vec3 delta =
+                    HybridUnpackSignedRGBE(probeHits[address + 2u]) / (sampleRay.w * float(batches * ZEN_SCREEN_PROBE_RAYS));
+                vec4 sh = ProbeSH(sampleRay.xyz);
+                for (uint channel = 0u; channel < 3u; ++channel)
+                {
+                    sum[ray][1u + channel] += delta[channel] * sh;
+                }
+                sum[ray][4].rgb += delta * (max(dot(probe.normal.xyz, sampleRay.xyz), 0.0) / HYBRID_PI);
+            }
+#    endif
+            ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, incoming, (flags & kHitSurface) != 0u,
+                           (flags & kHitValid) != 0u);
+        }
+    }
+    if (screenProbe.localResponse != 0u)
+    {
+        barrier();
+        if (ray == 0u)
+        {
+            vec2 evidenceSum = vec2(0), deficit = vec2(0);
+            for (uint lane = 0u; lane < uint(ZEN_SCREEN_PROBE_RAYS); ++lane)
+            {
+                evidenceSum += sum[lane][0].xy;
+                deficit     += sum[lane][0].zw;
+            }
+            changeRecord[0] =
+                vec2(uintBitsToFloat(packUnorm2x16(min(vec2(1), evidenceSum / float(batches * ZEN_SCREEN_PROBE_RAYS)))),
+                     1.0 - deficit.x / max(deficit.y, 1.0));
+            screenRays[ProbeChangeAddress(index)] = changeRecord[0];
+#    ifdef PROBE_SKY_PREDICTION
+            if (predictSky)
+            {
+                for (uint item = 0u; item < 4u; ++item)
+                {
+                    vec4 delta = vec4(0);
+                    for (uint lane = 0u; lane < uint(ZEN_SCREEN_PROBE_RAYS); ++lane)
+                    {
+                        delta += sum[lane][1u + item];
+                    }
+                    changeRecord[1u + 2u * item] = delta.xy;
+                    changeRecord[2u + 2u * item] = delta.zw;
+                }
+                // Variance of the predicted sky change across independent lanes, for the history weight.
+                float lanes = float(ZEN_SCREEN_PROBE_RAYS), first = 0.0, second = 0.0;
+                for (uint lane = 0u; lane < uint(ZEN_SCREEN_PROBE_RAYS); ++lane)
+                {
+                    float change  = HybridLuminance(sum[lane][4].rgb);
+                    first        += change;
+                    second       += change * change;
+                }
+                changeRecord[9] = vec2(lanes / (lanes - 1.0) * max(second - first * first / lanes, 0.0), 0.0);
+            }
+#    endif
+        }
+        // The integration overwrites the borrowed rows.
+        barrier();
+    }
+    for (uint signal = 0u; signal < 2u; ++signal)
+    {
+        packed[signal] = ProbePackMoments(moments[signal], batches);
+    }
+}
+#endif
+void ProbeObserveDirection(uint lane, mat3 basis)
 {
     vec4  sh                = .2126 * sum[lane][4] + .7152 * sum[lane][5] + .0722 * sum[lane][6];
     float weight            = HybridLuminance(sum[lane][7].rgb);
@@ -84,6 +213,13 @@ void main()
     if (index < screenProbe.grid.w)
     {
         ScreenProbe probe = probes[index];
+#ifdef SCREEN_PROBE_INTEGRATE_HITS
+        // Every lane accumulates first: building the change record synchronizes the workgroup.
+        uint  batches = ProbeScheduledBatches(index);
+        mat3  basis   = HybridBasis(probe.normal.xyz);
+        uvec4 packedSignals[2];
+        ProbeAccumulateHits(probe, index, lane, batches, basis, packedSignals);
+#endif
         if (probe.position.w == 0.0)
         {
             // An empty placement has no reprojectable radiance. Clear the two diffuse signals and their guides.
@@ -93,12 +229,16 @@ void main()
             }
             return;
         }
-        uint address = (index * uint(ZEN_SCREEN_PROBE_RAYS) + lane) * 4u;
-        uint batches = ProbeScheduledBatches(index);
-        mat3 basis   = HybridBasis(probe.normal.xyz);
+#ifndef SCREEN_PROBE_INTEGRATE_HITS
+        uint  address          = (index * uint(ZEN_SCREEN_PROBE_RAYS) + lane) * 4u;
+        uint  batches          = ProbeScheduledBatches(index);
+        mat3  basis            = HybridBasis(probe.normal.xyz);
+        uvec4 packedSignals[2] = {floatBitsToUint(vec4(screenRays[address], screenRays[address + 1u])),
+                                  floatBitsToUint(vec4(screenRays[address + 2u], screenRays[address + 3u]))};
+#endif
         for (uint signal = 0u; signal < 2u; ++signal)
         {
-            uvec4 packed = floatBitsToUint(vec4(screenRays[address + 2u * signal], screenRays[address + 2u * signal + 1u]));
+            uvec4 packed = packedSignals[signal];
             vec3  energy = ProbeUnpackRGBE(packed.x);
             vec3  x = HybridUnpackSignedRGBE(packed.y), y = HybridUnpackSignedRGBE(packed.z), z = ProbeUnpackRGBE(packed.w);
             for (uint channel = 0u; channel < 3u; ++channel)
@@ -162,14 +302,13 @@ void main()
             }
 #    endif
             {
-                float change = unpackUnorm2x16(floatBitsToUint(screenRays[ProbeChangeAddress(index)].x))[lane];
+                float change = unpackUnorm2x16(floatBitsToUint(ProbeChange(index, 0u).x))[lane];
 #    ifdef PROBE_SKY_PREDICTION
                 if (lane == 0u && skyDelta)
                 {
                     // The same-ray prediction moves the history below. Its noise sets the weight there,
                     // so the predicted change is not also counted as unexplained evidence.
-                    uint  base   = ProbeChangeAddress(index);
-                    vec3  delta  = vec3(screenRays[base + 7u], screenRays[base + 8u].x);
+                    vec3  delta  = vec3(ProbeChange(index, 7u), ProbeChange(index, 8u).x);
                     float mean   = max(0.0, statistics.x + dot(delta, vec3(.2126, .7152, .0722)));
                     statistics.y = max(statistics.y - statistics.x * statistics.x, 0.0) + mean * mean;
                     statistics.x = mean;
@@ -201,12 +340,12 @@ void main()
                     float observed      = max((float(ZEN_SCREEN_PROBE_RAYS) * sum[0][3].w - luminance * luminance)
                                                   / float(ZEN_SCREEN_PROBE_RAYS - 1),
                                               0.0);
-                    float deltaVariance = screenRays[ProbeChangeAddress(index) + 9u].x;
+                    float deltaVariance = ProbeChange(index, 9u).x;
                     float ratio         = deltaVariance / max(max(statistics.w, observed), 1e-30);
                     age                 = min(age, 1.0 + 1.0 / (1.0 / (age - 1.0) + ratio));
                 }
 #    endif
-                float confidence = lane == 1u ? max(.125, screenRays[ProbeChangeAddress(index)].y) : 1.0;
+                float confidence = lane == 1u ? max(.125, ProbeChange(index, 0u).y) : 1.0;
                 // A step decays with a two-observation half-life for every source. While the cache refills
                 // after an edit, its later solves report their own measured changes on the rays that see them.
                 nextResponse[lane] = packHalf2x16(vec2(max(change, .70710678 * pastResponse.x), confidence));
@@ -303,8 +442,7 @@ void main()
                     predicted  = ProbeNeedsSkyDelta(past);
                     if (predicted)
                     {
-                        uint base  = ProbeChangeAddress(index) + 1u + 2u * lane;
-                        previous  += vec4(screenRays[base], screenRays[base + 1u]);
+                        previous += vec4(ProbeChange(index, 1u + 2u * lane), ProbeChange(index, 2u + 2u * lane));
                     }
                 }
 #endif

@@ -1,50 +1,88 @@
 #include "Math/Math.h"
+#include "Utils/Errors.h"
 #include "Graphics/RenderCore/V2/Renderer/ForwardGPUDraws.h"
 #include "Graphics/RenderCore/V2/Renderer/ForwardDepthSort.h"
 #include "Graphics/RenderCore/V2/RenderDevice.h"
 #include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "Graphics/Shared/ForwardHiZ.h"
 #include <algorithm>
 #include <bit>
 
 namespace zen::rc
 {
-RDGTexture AddForwardOpaqueHiZ(RenderDevice& device, RenderGraph& graph, RHITexture* depth, uint32_t width, uint32_t height)
+namespace
 {
-    RDGTextureDesc description;
-    description.name              = "forward_opaque_hiz";
-    description.texFormat.width   = width;
-    description.texFormat.height  = height;
-    description.texFormat.depth   = 1;
-    description.texFormat.format  = DataFormat::eR32SFloat;
-    description.texFormat.mipmaps = std::bit_width(std::max(width, height));
-    description.usageFlags.SetFlags(RHITextureUsageFlagBits::eSampled, RHITextureUsageFlagBits::eStorage);
-    const RDGTexture pyramid = graph.GetResourceManager()->CreateTexture(description);
-    RHISampler*      sampler = device.CreateSampler({});
-    for (uint32_t level = 0; level < description.texFormat.mipmaps; ++level)
+glm::uvec2 HiZLevelSize(uint32_t width, uint32_t height, uint32_t level)
+{
+    return glm::max(glm::uvec2(width, height) >> level, glm::uvec2(1u));
+}
+} // namespace
+
+RDGTexture ForwardHiZ::Add(RenderDevice& device, RenderGraph& graph, RHITexture* depth, uint32_t width, uint32_t height)
+{
+    const uint32_t levels = std::bit_width(std::max(width, height));
+    ZEN_ASSERT(levels != 0u && levels <= ZEN_FORWARD_HIZ_MAX_LEVELS);
+    // The workgroups leave their group-level texels in the workspace; the last one reduces the levels above
+    // through a second area sized for the next level.
+    const uint32_t   groupLevel = std::min(ZEN_FORWARD_HIZ_GROUP_LEVEL, levels - 1u);
+    const glm::uvec2 groups     = HiZLevelSize(width, height, groupLevel);
+    const glm::uvec2 above      = HiZLevelSize(width, height, groupLevel + 1u);
+    const uint64_t   texels     = levels - 1u > groupLevel ? uint64_t(groups.x) * groups.y + uint64_t(above.x) * above.y : 0u;
+    const uint64_t   bytes      = sizeof(uint32_t) + texels * sizeof(float);
+    if (m_workspace == nullptr || m_workspaceBytes < bytes)
     {
-        RHITextureSubresourceRange range;
-        range.aspect.SetFlag(RHITextureAspectFlagBits::eColor);
-        range.baseMipLevel = level;
-        const RDGTextureViewDesc target{range};
-        RDGComputePassDesc       reduce;
-        reduce.SetShaderProgramName(level == 0 ? "ForwardHiZCopySP" : "ForwardHiZSP");
+        device.DestroyBuffer(m_workspace);
+        // The workgroup counter starts at zero, and every dispatch's last workgroup resets it.
+        const HeapVector<uint8_t> zeros(bytes, uint8_t(0));
+        m_workspace      = device.CreateStorageBuffer(uint32_t(bytes), zeros.data(), "forward_hiz_workspace");
+        m_workspaceBytes = m_workspace != nullptr ? bytes : 0u;
+        if (m_workspace == nullptr)
+        {
+            LOGE("Unable to allocate the forward HiZ workspace for {}x{}", width, height);
+        }
+    }
+    RDGTexture pyramid;
+    if (m_workspace != nullptr)
+    {
+        RDGTextureDesc description;
+        description.name              = "forward_opaque_hiz";
+        description.texFormat.width   = width;
+        description.texFormat.height  = height;
+        description.texFormat.depth   = 1;
+        description.texFormat.format  = DataFormat::eR32SFloat;
+        description.texFormat.mipmaps = levels;
+        description.usageFlags.SetFlags(RHITextureUsageFlagBits::eSampled, RHITextureUsageFlagBits::eStorage);
+        pyramid = graph.GetResourceManager()->CreateTexture(description);
+        const HeapVector<RDGTexture>   targets(levels, pyramid);
+        HeapVector<RDGTextureViewDesc> views(levels);
+        for (uint32_t level = 0; level < levels; ++level)
+        {
+            RHITextureSubresourceRange range;
+            range.aspect.SetFlag(RHITextureAspectFlagBits::eColor);
+            range.baseMipLevel = level;
+            views[level]       = RDGTextureViewDesc{range};
+        }
+        RDGComputePassDesc reduce;
+        reduce.SetShaderProgramName("ForwardHiZSP");
         reduce.SetPassTag("ForwardHiZ");
-        reduce.BindStorageImage("targetDepth", pyramid, target, RDGContentGuarantee::eFullWrite);
-        if (level == 0)
-        {
-            reduce.BindSampledTexture("sourceDepth", sampler, depth->GetDefaultView());
-        }
-        else
-        {
-            range.baseMipLevel = level - 1u;
-            reduce.BindStorageImage("sourceDepth", pyramid, RDGTextureViewDesc{range});
-        }
-        const glm::uvec2 groups((std::max(width >> level, 1u) + 7u) / 8u, (std::max(height >> level, 1u) + 7u) / 8u);
-        graph.AddComputePass(std::move(reduce)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
+        reduce.BindSampledTexture("sourceDepth", device.CreateSampler({}), depth->GetDefaultView());
+        reduce.BindStorageImage("targetDepth", MakeVecView(targets.data(), targets.size()), RDGContentGuarantee::eFullWrite,
+                                MakeVecView(views.data(), views.size()));
+        reduce.BindStorageBuffer("ForwardHiZWorkspace", m_workspace);
+        const glm::uvec3 parameters(width, height, levels);
+        graph.AddComputePass(std::move(reduce)).RecordPassCommands([parameters, groups](RDGPassCmdEncoder& encoder) {
+            encoder.SetPushConstants(parameters);
             encoder.Dispatch(groups.x, groups.y, 1);
         });
     }
     return pyramid;
+}
+
+void ForwardHiZ::Destroy(RenderDevice& device)
+{
+    device.DestroyBuffer(m_workspace);
+    m_workspace      = nullptr;
+    m_workspaceBytes = 0u;
 }
 
 namespace
@@ -93,7 +131,7 @@ void ForwardGPUDraws::Emit(RenderDevice&           device,
     const uint32_t   count        = static_cast<uint32_t>(m_contents.size());
     const uint32_t   clusterCount = static_cast<uint32_t>(m_clusterContents.size());
     const uint32_t   groups       = (count + kForwardSortGroupSize - 1u) / kForwardSortGroupSize;
-    const RDGTexture pyramid      = AddForwardOpaqueHiZ(device, graph, depth, width, height);
+    const RDGTexture pyramid      = m_hiz.Add(device, graph, depth, width, height);
     const RDGBuffer  visible      = AddForwardClusterVisibility(
         device, graph, graph.GetResourceManager()->ImportBuffer(m_clusters.GetBuffer()), clusterCount, pyramid, projectionView);
     const RDGBuffer ranks   = CullBuffer(graph, "forward_local_ranks", uint64_t(count) * sizeof(glm::uvec2));

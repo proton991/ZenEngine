@@ -3,7 +3,7 @@
 #define SCREEN_PROBE_COMPUTE
 #define SCREEN_LIGHT_WRITE
 #define SCREEN_CDF_READ
-#define SCREEN_PROBE_ACCUMULATE
+#define SCREEN_PROBE_HITS_READ
 #include "screen_probe.glsl"
 #include "screen_probe_hits.glsl"
 #include "world_cache_lighting.glsl"

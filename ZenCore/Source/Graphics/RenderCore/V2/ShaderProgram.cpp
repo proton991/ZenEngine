@@ -443,8 +443,6 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "CaptureFrameSP", "SceneRenderer/capture_frame.comp.spv"));
     if (SupportsForwardDepthSort(pRenderDevice->GetGPUInfo(), 1))
     {
-        StoreProgram(ZEN_NEW()
-                         ComputeFileSP(pRenderDevice, "ForwardHiZCopySP", "SceneRenderer/transparency_hiz_copy.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ForwardHiZSP", "SceneRenderer/transparency_hiz.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ForwardCullSP", "SceneRenderer/transparency_cull.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ForwardPrefixSP", "SceneRenderer/transparency_prefix.comp.spv"));
@@ -635,8 +633,6 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeMovingFilterVerticalSP",
                                          "VoxelGI/screen_probe_filter_moving_vertical.comp.spv"));
     StoreProgram(
-        ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeAccumulateSkySP", "VoxelGI/screen_probe_accumulate_sky.comp.spv"));
-    StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularStaticSP", "VoxelGI/screen_probe_specular_static.comp.spv"));
     StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeIntegrateLocalSP", "VoxelGI/screen_probe_integrate_local.comp.spv"));
@@ -708,8 +704,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     }
     if (SupportsHybridRayTracingPipeline(pRenderDevice->GetGPUInfo()))
     {
-        StoreProgram(ZEN_NEW()
-                         ComputeFileSP(pRenderDevice, "ScreenProbeAccumulateSP", "VoxelGI/screen_probe_accumulate.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeIntegrateHitsSP",
+                                             "VoxelGI/screen_probe_integrate_hits.comp.spv"));
         StoreProgram(
             ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourceSetupSP", "VoxelGI/screen_probe_sources_setup.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesCoarseSP",
