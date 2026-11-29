@@ -377,9 +377,20 @@ void main()
         {
             ProbeFilterFinish(result, SignalValues(1), total, probe.normal.xyz, full);
         }
+        // The spread recovers what clipping ordinary two- to four-fold tail samples removes; conserving a rare
+        // spike would spread it into a wide halo. The limit scales a signal uniformly, so its clipped light is
+        // (1 - scale) / scale times what it keeps. Hand out at most kProbeSpreadMaximumRatio times the kept light
+        // and drop the rest. The bounce output also carries the moving signal, so it uses the stronger clip.
+#    ifdef PROBE_MOVING_FILTER
+        vec2 outputScale = vec2(scale.x, min(scale.y, scale.z));
+#    else
+        vec2 outputScale = scale;
+#    endif
+        vec2 spreadable = min(vec2(1), kProbeSpreadMaximumRatio * outputScale / max(vec2(1) - outputScale, vec2(1e-20)));
         for (uint item = 0u; item < stride; ++item)
         {
-            clippedProbeLighting[clippedBase + item] = outgoing > 0.0 ? full[item] - kept[item] : vec4(0);
+            clippedProbeLighting[clippedBase + item] =
+                outgoing > 0.0 ? (full[item] - kept[item]) * spreadable[item < 4u ? 0u : 1u] : vec4(0);
         }
         clippedProbeLighting[clippedBase + stride] = vec4(outgoing, 0.0, 0.0, 0.0);
 #else

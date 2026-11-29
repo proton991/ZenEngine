@@ -327,6 +327,8 @@ const int kProbeSpreadReach = 2;
 // The least total receiving weight, about three adjacent coplanar probes, over which clipped light is
 // spread. Fewer receivers would each take a large share of a spike and turn into specks themselves.
 const float kProbeSpreadMinimumWeight = 1.5;
+// A clipping probe hands out at most this multiple of the light it keeps (screen_probe_filter.glsl).
+const float kProbeSpreadMaximumRatio = 3.0;
 // The base probe at a tile offset from a base probe, or ~0u outside the grid. Both sides of the spread
 // walk tiles by probe index, so they always agree on which probes are neighbours.
 uint ProbeSpreadNeighbor(uint index, ivec2 offset)
@@ -353,10 +355,20 @@ uint ProbeOctBin(vec3 direction)
     uvec2 bin = min(uvec2(EncodeGBufferNormal(direction) * 8.0), uvec2(7));
     return bin.x + bin.y * 8u;
 }
+// The frames of history a probe's rays build on, which drive the cold ray layout (screen_probe_trace.glsl). The
+// proposal stores them in the top byte of the first light word; the light indices use the low 24 bits.
+uint ProbePackColdAge(float age)
+{
+    return uint(ceil(clamp(age, 0.0, 255.0))) << 24u;
+}
 #    ifdef SCREEN_CDF_READ
 uint ProbeScheduledBatches(uint index)
 {
     return probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 33u] >> 24u;
+}
+float ProbeColdAge(uint index)
+{
+    return float(probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 32u] >> 24u);
 }
 #    endif
 #    ifdef SCREEN_REPROJECT_LANES

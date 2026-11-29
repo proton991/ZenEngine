@@ -62,6 +62,20 @@ void main()
                 {
                     filteredProbeLighting[index * stride + item] += received[item];
                 }
+                // The gather and the pixel history take this probe's noise from its gather statistics. Count the
+                // handed-on light as noise of its own magnitude, so the pixel history does not read it as a lighting
+                // change and clamp the area around the clipping probe.
+                vec2 receivedLuma = vec2(0);
+                for (uint signal = 0u; signal < 2u; ++signal)
+                {
+                    vec3 irradiance = received[4u * signal + 3u].rgb;
+                    for (uint channel = 0u; channel < 3u; ++channel)
+                    {
+                        irradiance[channel] += dot(received[4u * signal + channel].xyz, probe.normal.xyz);
+                    }
+                    receivedLuma[signal] = HybridLuminance(abs(irradiance));
+                }
+                filteredProbeLighting[ProbeGatherStatisticsAddress(index)].xy += receivedLuma * receivedLuma;
             }
         }
     }

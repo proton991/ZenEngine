@@ -9,11 +9,12 @@
 layout(local_size_x = 64) in;
 shared float weights[64];
 shared float acceptedBatches[2];
+shared float retainedFrames[2];
 shared float previousChange[2];
 // Schedule rays against the history that will actually enter the estimator.
 // Moving a world anchor across a lighting edge can invalidate most of its
 // radiance while its geometric match still reports dozens of frames of age.
-uint ProbeObservationBudget(ScreenProbe probe, uint lane)
+uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge)
 {
     bool history   = probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0;
     bool relocated = history && any(notEqual(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
@@ -25,6 +26,7 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane)
     {
         float batches        = 0.0;
         previousChange[lane] = 0.0;
+        retainedFrames[lane] = 0.0;
         if (history && screenProbe.localResponse != 0u)
         {
             previousChange[lane] = unpackHalf2x16(floatBitsToUint(PreviousProbeLighting(probe.source.x, 10u + lane).x)).x;
@@ -33,8 +35,9 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane)
         {
             vec4  statistics = ProbePastValue(probe, 8u + lane);
             float spatialVariance;
-            vec4  prior = ProbePastValue(probe, 4u * lane + 3u, spatialVariance);
-            batches     = ProbeRelocatedBatches(statistics, prior.w, spatialVariance);
+            vec4  prior          = ProbePastValue(probe, 4u * lane + 3u, spatialVariance);
+            batches              = ProbeRelocatedBatches(statistics, prior.w, spatialVariance);
+            retainedFrames[lane] = statistics.z * batches / max(prior.w, 1e-20);
         }
         else if (history)
         {
@@ -52,6 +55,9 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane)
         acceptedBatches[lane] = confidence > 0.0 ? batches / (confidence * confidence) : 0.0;
     }
     barrier();
+    // A re-placed probe's placement age keeps counting while ProbeRelocatedBatches may keep little of its
+    // footprint's history. Its cold ray layout follows the frames of history it retains, plus this frame.
+    coldAge = relocated ? min(probe.normal.w, 1.0 + min(retainedFrames[0], retainedFrames[1])) : probe.normal.w;
     // A cold screen has the same per-probe ceiling as a newly exposed surface.
     float age          = min(probe.normal.w, 1.0 + min(acceptedBatches[0], acceptedBatches[1]) / float(ProbeMatureBatches()));
     bool  affected     = max(previousChange[0], previousChange[1]) > .005;
@@ -87,7 +93,7 @@ void ProbeRankLight(inout uint selected[8], inout float strongest[8], float impo
     }
 }
 
-void ProbeWriteLights(uint index, uint batches, uint selected[8])
+void ProbeWriteLights(uint index, uint batches, float coldAge, uint selected[8])
 {
     // Each of the final words carries four six-bit light indices.
     for (uint word = 0u; word < 2u; ++word)
@@ -95,11 +101,12 @@ void ProbeWriteLights(uint index, uint batches, uint selected[8])
         uint first = word * 4u;
         uint indices =
             selected[first] | (selected[first + 1u] << 6u) | (selected[first + 2u] << 12u) | (selected[first + 3u] << 18u);
-        probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 32u + word] = indices | (word == 1u ? batches << 24u : 0u);
+        probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 32u + word] =
+            indices | (word == 1u ? batches << 24u : ProbePackColdAge(coldAge));
     }
 }
 
-void ProbeRefreshLights(uint index, uint batches, ScreenProbe probe)
+void ProbeRefreshLights(uint index, uint batches, float coldAge, ScreenProbe probe)
 {
     float strongest[8];
     uint  selected[8];
@@ -121,7 +128,7 @@ void ProbeRefreshLights(uint index, uint batches, ScreenProbe probe)
                            uint(i + 1));
         }
     }
-    ProbeWriteLights(index, batches, selected);
+    ProbeWriteLights(index, batches, coldAge, selected);
 }
 void main()
 {
@@ -138,8 +145,9 @@ void main()
             }
             return;
         }
-        uint batches = ProbeObservationBudget(probe, lane);
-        bool reuse   = probe.source.x != 0xffffffffu && (hybrid.sampling.x & 63u) > (probe.source.x >> 30u);
+        float coldAge;
+        uint  batches = ProbeObservationBudget(probe, lane, coldAge);
+        bool  reuse   = probe.source.x != 0xffffffffu && (hybrid.sampling.x & 63u) > (probe.source.x >> 30u);
         if (reuse)
         {
             reuse = all(equal(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
@@ -153,14 +161,14 @@ void main()
                         && (sourceSignature.y <= side || (movingLog.w != 0u && responseLog.y - movingLog.w <= side));
             if (lane == 0u && refresh)
             {
-                ProbeRefreshLights(index, batches, probe);
+                ProbeRefreshLights(index, batches, coldAge, probe);
             }
             if (lane < ZEN_SCREEN_PROBE_PROPOSAL_WORDS && (!refresh || lane < 32u || lane > 33u))
             {
                 uint word = PreviousProbeCDF(probe.source.x, lane);
-                if (lane == 33u)
+                if (lane == 32u || lane == 33u)
                 {
-                    word = (word & 0x00ffffffu) | (batches << 24u);
+                    word = (word & 0x00ffffffu) | (lane == 33u ? batches << 24u : ProbePackColdAge(coldAge));
                 }
                 probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + lane] = word;
             }
@@ -263,7 +271,7 @@ void main()
             }
             if (lane == 0u)
             {
-                ProbeWriteLights(index, batches, selected);
+                ProbeWriteLights(index, batches, coldAge, selected);
             }
         }
     }

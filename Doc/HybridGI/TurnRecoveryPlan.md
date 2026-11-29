@@ -544,6 +544,136 @@ Noisy % at frames 32 / 64 / 128 after landing, and the settle frame:
 - **Hold frames are 0.5–1 ms slower than A** (20.6–21.4 ms against 19.7–20.4 ms). That is within run-to-run
   spread, but plausible for the extra pass.
 
+### Bright wall patch after a turn: shared young priors (2026-11-29, `build/checks/pass-fusion-20261129`)
+
+**Symptom.** With the camera raised to the sunlit upper walls, a soft bright patch about 60 px across appears
+on the wall after a fast turn and fades over 1–3 s. The user first saw it with the light ball on; it needs
+neither the ball nor any recent change.
+
+**Setup.** `noball-local.zenrender` with `camera.eye=[-0.0518, 0.0008, -0.0684]` and
+`camera.target=[0.7888, 0.5186, 0.0903]` (eye 0.2 higher, pitched up 20°). `gi_turn_noise.py --hold 160
+--keep-frames`, ball off unless noted. The patch sits at (2119, 1731) on the revisit leg. "Patch" below is
+the mean of the 16 × 16 px box there, divided by its settled mean, at frames 1, 8 and 64 after landing.
+
+**Reproduction.** Every launch shows it at the same place: 6 of 6 at HEAD b46f985d (`blob-head-1` to `-6`),
+3 of 3 with the pass-fusion change (`blob-change-1` to `-3`), both with the ball on, and with the ball off
+(`noball-high`: 1.76 / 1.45 / 1.12, 217 bright pixels).
+
+**Diagnosis.**
+
+| Run | Change | Patch at 1 / 8 / 64 | Finding |
+|---|---|---|---|
+| `debug-sky`, `-reflection`, `-bounce`, `-cache` | GI debug views (48 px box) | sky 1.25 / 1.13 / 1.04; others 0.97–1.02 | Only the probes' sky term carries it |
+| `turn-frames` | Capture the turn | already bright one frame before landing | Born when the wall first enters the view |
+| `e1-nocdf` | No cache-guided CDF lanes | patch moves to (2574, 929), 1.24 | Not the CDF proposal |
+| `e2-nospread` | No `ScreenProbeSpread` | 1.42 / 1.16 / 1.06 | The spread doubles it; not the source |
+| `e3-skyalpha1` | Sky without probe history | 1.04 / 0.99 / 0.98 | The excess arrives through history |
+| `isolated-frames` | Paint limited young probes | the patch probe takes the isolated path | Edge stopping isolates the outlier |
+| `fix1-noball` | Noise test on the isolated limit | 1.76 / 1.46 / 1.12 | Its lanes agree: not a few lucky rays |
+| `nonormalmaps` | Normal maps off | gone (moved by the changed sequences) | Not the cause (next row) |
+| `bisect-all4` | Gather, history, sources, cache start on the mesh normal | 1.75 / 1.47 / 1.13 | Per-pixel normals are not the path |
+| `bisect-norelocate` | Re-placed probes start without history | 1.05 / 1.00 / 0.98 | **The relocation prior carries it** |
+| `bisect-x1-plainvariance` | Plain footprint spread as the prior's variance | 1.74 / 1.36 / 1.08 | The variance discount is not enough |
+| `fix-robustprior` | Leave-one-out tap limit in the footprint | 1.75 / 1.45 / 1.11 | Several taps are high together |
+| `bisect-nocold` | No cold-probe layout | 1.00 / 1.00 / 1.00, frames 1–3 noisier | The cold layout's first frame is the source… |
+| `bisect-nocoldstrat` | No cold 3 × 3 stratification | revisit gone, a 217 px patch on the first visit | …but removing parts only moves the outlier |
+| `speck-families` | Colour each probe's dominant sky lane | environment lanes dominate everywhere | A probe's sky rests on the few rays that escape |
+
+**Cause.**
+
+- On these walls only a few of a new probe's 48 first-frame rays escape through the courtyard opening, so a
+  cold probe's sky estimate is heavy-tailed. One in the frame where the wall enters the view read about 2.5×.
+- During a fast turn every probe is re-placed each frame. `ProbeHistoryFootprint` builds its prior from the raw
+  histories of the previous frame's probes around its new position, which are one or two frames old.
+- Neighbouring landing probes draw on the same few young taps, so they inherit the same error. A spatially
+  correlated error passes the spatial filter and the young-probe limits as agreement, and the patch fades only
+  as fresh samples dilute it.
+
+**First fix (reverted).** `ProbeRelocatedBatches` kept the footprint's history in proportion to the taps' age confidence
+(`pastMaturity`): the spatial filter's ramp from 4 to 32 sample frames, now shared as `ProbeAgeConfidence`.
+A prior from a settled area was unchanged; one from probes a frame or two old was dropped, and the probe started
+from its own rays. The measurements below are this version's.
+
+| `fix-maturity` against `noball-high` | Before | After |
+|---|---|---|
+| Patch at 1 / 8 / 64 | 1.76 / 1.45 / 1.12 | 1.05 / 1.00 / 0.99 |
+| Bright pixels, revisit frame 8 | 516 | 247 |
+| Noisy % frames 1–3, first visit | 3.92 / 2.86 / 2.35 | 3.96 / 2.92 / 2.38 |
+| Noisy % frames 1–3, return | 3.88 / 2.69 / 2.10 | 3.80 / 2.65 / 2.06 |
+| Noisy % frames 1–3, revisit | 3.90 / 2.82 / 2.32 | 3.89 / 2.83 / 2.31 |
+| Settled at | 128 / 128 / 128 | 128 / 128 / 128 |
+
+- **A smaller glint at a sun-shadow edge remained** (around (3205, 820), frames 8–32 after landing). The
+  relocation fix does not touch it: 174 / 87 / 26 bright pixels and 1.20 / 1.27 / 1.21 in a 32 px box at frames
+  8 / 16 / 32 of the revisit, before and after. With `ScreenProbeSpread` off (`e2-nospread`) it is absent and the
+  box reads 0.90: the clipped sky light crosses the edge, and dropping it leaves the area dark.
+- **Edge-aware spread (reverted).** Clipped sky light also needed the receiver's sky to
+  agree with the clipping probe's limited sky level, by the spatial filter's edge test against both estimates'
+  noise (`ProbeSpreadSkyAgreement`), with separate sky and bounce receiving weights. Its validation launch
+  (`edge-spread-validation`) was clean.
+- **Light ball at the raised view** (`fix-ball-high` against `blob-change-1` to `-3`): the patch is 1.08 / 1.01 /
+  1.00 against 1.75–1.78 / 1.40–1.42 / 1.10–1.12, and the largest revisit cluster at frame 1 is 9 pixels
+  against 151–196. Frames 1–3 noise is within 0.1 percentage points on every leg.
+- **Standard turn test** (`fix-turn-noise`, default pose): frames 1–3 noisy % 7.34 / 4.70 / 3.49 (first visit),
+  3.05 / 2.09 / 1.67 (return), 7.51 / 4.76 / 3.50 (revisit) against 7.42 / 4.81 / 3.53, 3.16 / 2.14 / 1.71 and
+  7.51 / 4.76 / 3.49 before the fix. Settle frames (128 / 64 / 128) and more-than-24-levels counts are unchanged.
+- **Native GPU tests**: 23 of 24 passed. `LocalNativeProbesRecoverLightingWithoutCPURevisionHint/3` missed the
+  analytic-lighting cache check at 1.056 against its 5% bound. Three reruns of both relighting tests passed
+  24 of 24 (`fix-relight-1` to `-3`), with relit cache ratios of 0.965–1.048 and unchanged probe ratios.
+- **Both reverted.** The user's own check found the artifact still visible, and both changes were reverted on
+  2026-11-29. The pass-fusion change stays.
+
+**Second attempt (built; measurements below).** Three changes, all in shaders:
+
+- **Exact direction for the density** (`screen_probe_trace.glsl`). Recorded hits store the probe ray direction as
+  16-bit octahedral coordinates, and the hit trace and its miss shading use the decoded direction.
+  `ProbeSampleDirection` now evaluates the mixture density, including the residual environment's source-tile
+  test, for that decoded direction. Next to a source tile's edge or on a steep radiance gradient, the stored and
+  the drawn direction could see a different density or a different side of the tile.
+- **Source tiles judged against the remaining mass** (`environment_tiles.comp`). A compact sun split across a tile
+  edge left its smaller part below 5% of the whole environment and in the residual sky that probes sample. Each
+  further source is now judged against the mass outside the tiles already chosen. On kloofendal this should take
+  the sun's second tile as a third source; it adds per-pixel source rays, so it may cost time (not measured).
+- **Bounded spread with its noise** (`screen_probe_filter.glsl`, `screen_probe_spread.comp`). A clipping probe
+  hands out at most three times the light it keeps (`kProbeSpreadMaximumRatio`) and drops the rest, so the spread
+  recovers ordinary tail samples without turning a rare spike into a halo. A receiver adds the received light's
+  luminance squared to its gather noise, so the pixel history does not read handed-on light as a lighting change.
+- **Cold layout from the retained history** (`screen_probe_proposal.comp`, `screen_probe_trace.glsl`, added after the
+  user's eye check). A re-placed probe's placement age (`probe.normal.w`) kept counting while
+  `ProbeRelocatedBatches` could keep little of its footprint's history, so it could leave the cold ray layout
+  (8 environment lanes, 3 × 3 batch stratification) with almost no history. The proposal now stores a cold age in
+  the top byte of the first light word: for a re-placed probe, the frames of history it retains (the footprint's
+  age times the retained share) plus this frame, at most its placement age; otherwise its placement age as before.
+  The trace's two cold decisions read it (`ProbeColdAge`).
+
+| Raised view, ball on: `try2-ball-high` against `blob-change-1` | Before | After |
+|---|---|---|
+| Patch (16 px box at (2119, 1731)), revisit frames 1 / 8 / 64 | 1.75 / 1.40 / 1.10 | 1.00 / 1.00 / 1.00 |
+| Glint (32 px box at (3205, 820)), revisit frames 1 / 8 / 16 / 32 | 0.89 / 1.25 / 1.27 / 1.20 | 1.00 / 1.00 / 1.00 / 1.00 |
+| Bright pixels at frame 8, first visit / return / revisit | 237 / 179 / 457 | 0 / 4 / 0 |
+| Noisy % frames 1–3, first visit | 2.54 / 1.69 / 1.32 | 2.55 / 1.67 / 1.25 |
+| Noisy % frames 1–3, return | 2.02 / 1.37 / 1.11 | 1.84 / 1.35 / 1.09 |
+| Noisy % frames 1–3, revisit | 2.68 / 1.81 / 1.42 | 2.53 / 1.67 / 1.25 |
+| Settled within the 160-frame hold (first / return / revisit) | none | none / 48 / 64 |
+
+- **Standard turn test** (`try2-turn-noise`, default pose): frames 1–3 noisy % 7.50 / 4.87 / 3.60, 3.16 / 2.14 /
+  1.71 and 7.49 / 4.74 / 3.48, against 7.42 / 4.81 / 3.53, 3.16 / 2.14 / 1.71 and 7.51 / 4.76 / 3.49 before;
+  settle frames unchanged (128 / 64 / 128).
+- **Settled image.** The mean is unchanged (−0.01 levels), but 0.07–0.10% of pixels differ by more than 8 levels
+  (0.001% between two launches of the old build). Most are small specks the old settled image kept, now gone. The
+  rest is the sun's shadow of the window grate (top right of the raised view), which is softer: the sun now has
+  two source directions, the energy medians of its two tiles, a fraction of a degree apart. A real sun disc casts
+  a penumbra of about that width, but the change is visible and needs the user's eye.
+- A validation launch through the three turns with the ball on (`try2-validation`) is clean, and the native GPU
+  cases (hit lighting, pass lists, probe relighting, world cache, Compute field) pass 24 of 24 (`try2-native`),
+  with relit cache ratios of 0.972–1.011 and probe ratios unchanged.
+- **With the cold-layout change** (`coldage-*`): the raised view stays clean (patch and glint 1.00 at every
+  checkpoint, no bright pixels from frame 8), with frames 1–3 noise of 2.52 / 1.66 / 1.26, 1.84 / 1.22 / 0.95 and
+  2.52 / 1.66 / 1.24, and the first visit now settles within the hold (frame 64). The standard turn test reads
+  7.45 / 4.82 / 3.54, 3.16 / 2.13 / 1.69 and 7.42 / 4.71 / 3.45 with unchanged settle frames. The validation launch
+  is clean. The native GPU cases passed 23 of 24: `NativeProbesRecoverLightingWithoutCPURevisionHint/0` missed the
+  analytic-lighting cache check at 1.0501 against 1.05, and three reruns of both relighting tests passed 24 of 24.
+
 ### T4. Settle by evidence, not by age
 
 - **Youth from sample count.** Drive probe youth (the 32–192 frame window) and the pixel-history youth from

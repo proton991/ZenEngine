@@ -42,8 +42,8 @@ shared float brightMass[ZEN_ENVIRONMENT_TILES];
 shared float residualRowMass[ZEN_ENVIRONMENT_IMPORTANCE_ROWS];
 shared uint  chosen[ZEN_ENVIRONMENT_MAX_SOURCES];
 shared uint  chosenCount;
-// A source tile holds at least this share of the environment, and most of it in texels brighter
-// than eight times the environment's mean radiance.
+// A source tile holds at least this share of the environment not yet taken by earlier sources, and most of it
+// in texels brighter than eight times the environment's mean radiance.
 const float SOURCE_SHARE         = 0.05;
 const float SOURCE_CONCENTRATION = 0.5;
 const float BRIGHT_RATIO         = 8.0;
@@ -140,7 +140,11 @@ void main()
     barrier();
     if (tile == 0u)
     {
-        uint count = 0u;
+        // A compact sun split across a tile edge leaves its smaller part below the share of the whole environment,
+        // and that part kept the sun's peak radiance in the residual the probes sample. Each further source is
+        // judged against the mass that remains outside the tiles already chosen.
+        uint  count     = 0u;
+        float remaining = total;
         for (uint s = 0u; s < ZEN_ENVIRONMENT_MAX_SOURCES; ++s)
         {
             uint best = ZEN_ENVIRONMENT_TILES;
@@ -151,7 +155,7 @@ void main()
                 {
                     taken = taken || chosen[k] == t;
                 }
-                if (!taken && tileMass[t] > 0.0 && tileMass[t] >= SOURCE_SHARE * total
+                if (!taken && tileMass[t] > 0.0 && tileMass[t] >= SOURCE_SHARE * remaining
                     && brightMass[t] >= SOURCE_CONCENTRATION * tileMass[t]
                     && (best == ZEN_ENVIRONMENT_TILES || tileMass[t] > tileMass[best]))
                 {
@@ -162,7 +166,8 @@ void main()
             {
                 break;
             }
-            chosen[count++] = best;
+            chosen[count++]  = best;
+            remaining       -= tileMass[best];
         }
         for (uint s = 0u; s < ZEN_ENVIRONMENT_MAX_SOURCES; ++s)
         {

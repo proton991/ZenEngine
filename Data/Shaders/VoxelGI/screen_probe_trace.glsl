@@ -100,15 +100,14 @@ vec4 ProbeSampleDirection(uint        index,
     vec3  normal = probe.normal.xyz;
     vec3  direction;
     float pdf;
-    uint  environmentCount = ProbeEnvironmentSampling()
-                               ? (probe.normal.w <= kProbeColdFrames ? 2u * kProbeEnvironmentLanes : kProbeEnvironmentLanes)
-                               : 0u;
+    bool  cold             = ProbeColdAge(index) <= kProbeColdFrames;
+    uint  environmentCount = ProbeEnvironmentSampling() ? (cold ? 2u * kProbeEnvironmentLanes : kProbeEnvironmentLanes) : 0u;
     uint  localCount       = weightSum > 1e-20 ? uint(3 * ZEN_SCREEN_PROBE_RAYS / 4) - environmentCount : 0u;
     uint  uniformCount     = (uint(ZEN_SCREEN_PROBE_RAYS) - environmentCount) / 2u - localCount / 2u;
     uint  cdfCount         = uint(ZEN_SCREEN_PROBE_RAYS) - localCount - uniformCount - environmentCount;
     // A cold probe can inherit a learned guide before it has seen a nearby
     // lamp. Keep half of the lamp lanes so its measured PDF covers both guides.
-    uint replaceableLights  = probe.normal.w <= kProbeColdFrames ? localCount / 2u : localCount;
+    uint replaceableLights  = cold ? localCount / 2u : localCount;
     uint learnedCount       = hasLearned ? min(uint(ZEN_SCREEN_PROBE_RAYS / 4), replaceableLights + cdfCount / 2u) : 0u;
     uint fromLights         = min(replaceableLights, learnedCount);
     localCount             -= fromLights;
@@ -173,6 +172,11 @@ vec4 ProbeSampleDirection(uint        index,
         float a = ProbeCDFBoundary(index, lo), b = ProbeCDFBoundary(index, lo + 1u);
         direction = DecodeGBufferNormal((vec2(lo & 7u, lo >> 3u) + vec2((selection - a) / max(b - a, 1e-20), u.y)) / 8.0);
     }
+    // Recorded hits store the direction as 16-bit octahedral coordinates (screen_probe_hits.glsl), and the hit
+    // trace and its miss shading use the decoded direction. Evaluate the density for exactly that direction:
+    // next to a source tile's edge or on a steep radiance gradient, the stored and the drawn direction can see
+    // a different density or a different side of the tile. Re-encoding the decoded direction gives the same code.
+    direction         = DecodeGBufferNormal(unpackUnorm2x16(packUnorm2x16(EncodeGBufferNormal(direction))));
     uint  bin         = ProbeOctBin(direction);
     float probability = ProbeCDFBoundary(index, bin + 1u) - ProbeCDFBoundary(index, bin);
 
@@ -280,7 +284,7 @@ vec2 ProbeBlueNoiseSample(uvec2 tile, uint sampleIndex, uint key)
 #endif
 // Each 64-frame block has an independent scramble and a fixed proposal. Later batches take a
 // contiguous power-of-two Sobol interval, which covers each new receiver within this frame.
-vec2 ProbeBatchSample(ScreenProbe probe, uint seed, uint ray, uint batch, uint batches)
+vec2 ProbeBatchSample(ScreenProbe probe, uint index, uint seed, uint ray, uint batch, uint batches)
 {
     uint count       = batches - 1u;
     uint sampleIndex = hybrid.sampling.x & 63u;
@@ -301,7 +305,7 @@ vec2 ProbeBatchSample(ScreenProbe probe, uint seed, uint ray, uint batch, uint b
 #endif
     // Stratify all three batches in both coordinates on a newly exposed surface. Shuffle
     // the permutation each frame so every joint stratum remains represented over time.
-    if (probe.normal.w <= kProbeColdFrames && batches == 3u)
+    if (ProbeColdAge(index) <= kProbeColdFrames && batches == 3u)
     {
         uint key = HybridHash(seed ^ HybridHash(ray) ^ HybridHash(hybrid.sampling.x));
         uint row = (batch * (1u + (key >> 31u)) + (key & 0x7fffffffu) % 3u) % 3u;
@@ -334,7 +338,7 @@ void main()
             float     weightSum = ProbeLoadGuides(probe, index, axes, weights, lobes, learned, learnedWeight);
             for (uint batch = 0u; batch < batches; ++batch)
             {
-                vec2 u = ProbeBatchSample(probe, seed, ray, batch, batches);
+                vec2 u = ProbeBatchSample(probe, index, seed, ray, batch, batches);
                 vec4 sampleRay =
                     ProbeSampleDirection(index, ray, probe, u, weightSum, axes, weights, lobes, learned, learnedWeight > 0.0);
                 uint address            = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
@@ -554,7 +558,7 @@ void main()
             {
                 vec3 incoming = vec3(0);
                 bool hit = false, valid = false;
-                vec2 u = ProbeBatchSample(probe, seed, ray, batch, batches);
+                vec2 u = ProbeBatchSample(probe, index, seed, ray, batch, batches);
                 vec4 sampleRay =
                     ProbeSampleDirection(index, ray, probe, u, weightSum, axes, weights, lobes, learned, learnedWeight > 0.0);
                 if (dot(probe.normal.xyz, sampleRay.xyz) > 0.0)
