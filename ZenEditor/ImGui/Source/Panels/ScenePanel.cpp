@@ -9,6 +9,10 @@ namespace zen::editor
 {
 namespace
 {
+// The scene renders at this extent whatever the panel size; the panel letterboxes it.
+constexpr uint32_t SceneRenderWidth  = 1920;
+constexpr uint32_t SceneRenderHeight = 1080;
+
 class ScenePanel final : public EditorPanel
 {
 public:
@@ -177,15 +181,25 @@ private:
             giStatus                           = ui::GetGILightingStatus(lighting);
         }
         const std::string lighting = giStatus != nullptr ? fmt::format("  |  {}", giStatus) : "";
+
+        // The extent of the image actually rendered, once the target exists.
+        const rc::RenderView& target    = context.editor.GetViewport().GetRenderView();
+        const bool            showsSize = !frozen && context.editor.GetViewport().HasScene() && target.width > 0;
+        const std::string     size      = showsSize ? fmt::format("{}x{}  |  ", target.width, target.height) : "";
+
         const std::string profile =
             frozen ? fmt::format("Scene detached  |  {}  |  Vulkan", usage)
-                   : fmt::format("{:.1f} FPS  |  {:.2f} ms{}  |  {}  |  Vulkan",
+                   : fmt::format("{}{:.1f} FPS  |  {:.2f} ms{}  |  {}  |  Vulkan", size,
                                  context.frameMs > 0 ? 1000.0f / context.frameMs : 0, context.frameMs, lighting, usage);
 
         // Reserve a stable field: changing digit counts must never reflow the toolbar
-        // and resize the render target (or cancel a drag through a new camera aspect).
+        // and move the scene image under the cursor.
         // Rare longer readings are clipped, with the full text in a tooltip.
         float profileWidth = ImGui::CalcTextSize("0000.0 FPS  |  000.00 ms  |  GPU 00000 MiB  |  Vulkan").x;
+        if (showsSize)
+        {
+            profileWidth += ImGui::CalcTextSize("0000x0000  |  ").x;
+        }
         if (giStatus != nullptr)
         {
             // Reserve the longest status so preparation/readiness cannot reflow the toolbar.
@@ -242,10 +256,7 @@ private:
         {
             const ImVec2 available = ImGui::GetContentRegionAvail();
 
-            const ImVec2 scale     = ImGui::GetIO().DisplayFramebufferScale;
-
-            if (available.x > 1 && available.y > 1
-                && context.editor.ResizeViewport(uint32_t(available.x * scale.x), uint32_t(available.y * scale.y)))
+            if (available.x > 1 && available.y > 1 && context.editor.ResizeViewport(SceneRenderWidth, SceneRenderHeight))
             {
                 context.sceneVisible       = true;
 

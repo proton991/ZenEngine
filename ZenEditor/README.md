@@ -148,8 +148,8 @@ directly, run `build/arm64-apple-clang-debug/bin/zen_editor --windowed`.
 The editor starts maximized in normal desktop window mode. The window stays
 hidden until initialization completes, then appears once at its final size. It
 activates and brings its window to the front when launched from an IDE or terminal.
-It uses the actual framebuffer dimensions for presentation and resizes the offscreen
-scene to the available viewport pixels. Windows modal move/resize operations also redraw
+It uses the actual framebuffer dimensions for presentation and renders the offscreen
+scene at a fixed 1920×1080, scaled to fit the Scene panel. Windows modal move/resize operations also redraw
 both editor and play windows through a guarded event-pump callback; rendering never
 re-enters during native calls made by frame submission. Use `--windowed` to start at 1440×900
 instead. `--hidden` never shows the window, so a maximized start renders at the
@@ -303,8 +303,8 @@ editor. Native macOS behavior is untested.
   controls over the bottom-left of the scene. The frame shortcuts come from the
   action registry. The setting is saved with the editor preferences, and the list
   is hidden when the view is too small to hold it.
-- FPS, frame time and GPU memory appear at the top of the Scene viewer, beside
-  its controls when space allows and wrapped below them in narrow panels.
+- The render size, FPS, frame time and GPU memory appear at the top of the Scene
+  viewer, beside its controls when space allows and wrapped below them in narrow panels.
 - The orientation sphere in the top-right corner is bound to the camera. It shows
   world X (red), Y (green) and Z (blue) on a translucent ball whose great circles
   are brighter on the front half; faint rings mark the negative ends. Every camera
@@ -687,8 +687,9 @@ nor an optional target override. The server's native viewport is used separately
 for UI composition and presentation. `GetColorTarget()` and `GetDepthTarget()`
 refer to either kind of target; there is no runtime/editor selection in the renderers.
 
-The Scene panel quantizes target dimensions to eight pixels and letterboxes to the
-actual aspect; navigation/picks use that image rectangle. Hidden/zero-size panels
+The Scene panel renders a fixed 1920×1080 target and letterboxes it to the panel;
+navigation/picks use that image rectangle. `EditorViewport::Resize` quantizes other
+requested extents to eight pixels. Hidden/zero-size panels
 skip scene rendering. The graph retains replaced images until queued work finishes;
 ordinary splitter resize and GPU picking never introduce an idle wait. Model
 replacement and native swapchain recreation use the existing synchronization path.
