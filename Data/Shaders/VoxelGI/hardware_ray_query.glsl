@@ -3,6 +3,7 @@
 #include "hybrid_ray_counts.glsl"
 #include "scene_ray_inputs.glsl"
 #include "hardware_visibility.glsl"
+#include "Graphics/Shared/RayMasks.h"
 
 // The same query supports visibility and closest-hit consumers. Metadata is
 // versioned with the snapshot, not decoded against a later scene generation.
@@ -18,7 +19,7 @@ struct HardwareRayHit
     bool frontFacing;
 };
 // Share clipping, alpha testing and ray accounting between visibility and surface queries.
-bool HardwareTraverse(rayQueryEXT query, vec3 origin, vec3 direction, float maximumDistance, bool closest)
+bool HardwareTraverse(rayQueryEXT query, vec3 origin, vec3 direction, float maximumDistance, bool closest, uint mask)
 {
     float end;
     bool  intersects = HardwareRayInterval(origin, direction, maximumDistance, end);
@@ -30,7 +31,7 @@ bool HardwareTraverse(rayQueryEXT query, vec3 origin, vec3 direction, float maxi
 #endif
         uint flags = closest ? 0u : gl_RayFlagsTerminateOnFirstHitEXT;
         // Pad the scene bound, but never trace beyond a finite caller-supplied endpoint (a light).
-        rayQueryInitializeEXT(query, sceneAccelerationStructure, flags, 0xffu, origin, 0.0, direction, end);
+        rayQueryInitializeEXT(query, sceneAccelerationStructure, flags, mask, origin, 0.0, direction, end);
         while (rayQueryProceedEXT(query))
         {
 #ifdef HYBRID_COUNT_RAYS
@@ -50,18 +51,19 @@ bool HardwareTraverse(rayQueryEXT query, vec3 origin, vec3 direction, float maxi
     }
     return intersects;
 }
+// Light fixtures (sg::SubMesh::castsShadows) never block visibility.
 bool HardwareOccluded(vec3 origin, vec3 direction, float maximumDistance)
 {
     rayQueryEXT query;
     bool        occluded = false;
-    if (HardwareTraverse(query, origin, direction, maximumDistance, false))
+    if (HardwareTraverse(query, origin, direction, maximumDistance, false, ZEN_RAY_MASK_SHADOW_CASTER))
     {
         occluded = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
     }
     return occluded;
 }
 
-HardwareRayHit HardwareQuery(vec3 origin, vec3 direction, float maximumDistance, bool closest)
+HardwareRayHit HardwareMaskedQuery(vec3 origin, vec3 direction, float maximumDistance, bool closest, uint mask)
 {
     HardwareRayHit result;
     result.ray      = MakeHybridRayResult(false, origin, vec3(0), ivec3(-1), true);
@@ -70,7 +72,7 @@ HardwareRayHit HardwareQuery(vec3 origin, vec3 direction, float maximumDistance,
     result.generation                                    = rayScene.generation.xy;
     result.frontFacing                                   = false;
     rayQueryEXT query;
-    if (HardwareTraverse(query, origin, direction, maximumDistance, closest))
+    if (HardwareTraverse(query, origin, direction, maximumDistance, closest, mask))
     {
         if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
         {
@@ -94,6 +96,12 @@ HardwareRayHit HardwareQuery(vec3 origin, vec3 direction, float maximumDistance,
         }
     }
     return result;
+}
+// Surface queries see light fixtures; first-hit queries test visibility, as in the ray pipeline.
+HardwareRayHit HardwareQuery(vec3 origin, vec3 direction, float maximumDistance, bool closest)
+{
+    return HardwareMaskedQuery(origin, direction, maximumDistance, closest,
+                               closest ? ZEN_RAY_MASK_ALL : ZEN_RAY_MASK_SHADOW_CASTER);
 }
 HybridRayResult HardwareTraceRay(vec3 origin, vec3 direction, float maximumDistance, bool closest)
 {

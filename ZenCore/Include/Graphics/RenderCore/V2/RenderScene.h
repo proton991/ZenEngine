@@ -366,6 +366,13 @@ private:
     // transform-only commits reuse the result instead of walking the indices.
     bool IsSubMeshBoundsValid(const sg::SubMesh& subMesh);
 
+    // glTF has no per-primitive shadow flag, so a lamp's emitting surface is inferred, once per
+    // scene: an emissive triangle primitive whose world bounds, grown by their own diagonal,
+    // contain an imported point or spot light. Engines leave such bulb meshes out of shadow
+    // casting because the punctual light stands in for them; otherwise a light placed inside
+    // its bulb is fully blocked. Sets sg::SubMesh::castsShadows and returns the fixtures found.
+    uint32_t MarkLightFixtures();
+
     bool ComputeGeometryBounds(sg::AABB&                 bounds,
                                sg::AABB                  (&classBounds)[2],
                                HeapVector<ShadowCaster>& shadowCasters,

@@ -27,6 +27,8 @@ struct SceneMeshDraw
     uint32_t firstTriangle{0};
 
     sg::MeshTopology topology{sg::MeshTopology::Triangles};
+
+    bool castsShadows{true}; // sg::SubMesh::castsShadows; shadow maps skip light fixtures.
 };
 
 class HybridGIRenderer;
@@ -63,7 +65,7 @@ inline HeapVector<SceneMeshDraw> SnapshotSceneDraws(const RenderScene& scene,
                 && (!trianglesOnly || (mesh->topology == sg::MeshTopology::Triangles && (!opaqueCoverage || solidCoverage))))
             {
                 draws.push_back({node->GetRenderableIndex(), mesh->GetMaterial()->index, mesh->GetIndexCount(),
-                                 mesh->GetFirstIndex(), firstTriangle, mesh->topology});
+                                 mesh->GetFirstIndex(), firstTriangle, mesh->topology, mesh->castsShadows});
             }
             firstTriangle += mesh->topology == sg::MeshTopology::Triangles ? mesh->GetIndexCount() / 3 : 0;
         }

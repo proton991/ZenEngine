@@ -9,6 +9,7 @@ layout(location = 0) rayPayloadEXT uvec4 occluderTriangle;
 #    define HYBRID_HARDWARE_PROVIDER
 #    include "../VoxelGI/hybrid_provider.glsl"
 #endif
+#include "Graphics/Shared/RayMasks.h"
 #define BUILD_LIGHT_OCCLUDERS
 #include "light_occluders.glsl"
 #include "../VoxelGI/gi_ray_totals.glsl"
@@ -19,6 +20,7 @@ layout(std430, set = 6, binding = 6) writeonly buffer LightOccluders
 {
     LightOccluder lightOccluders[];
 };
+// The nearest shadow caster seen from the light; its own fixture is not one.
 uvec4 TraceLightOccluder(vec3 origin, vec3 direction)
 {
     uvec4 triangle = uvec4(0xffffffffu);
@@ -30,11 +32,11 @@ uvec4 TraceLightOccluder(vec3 origin, vec3 direction)
         ++issuedHardwareRays[issuedRayFeature];
 #    endif
         occluderTriangle = triangle;
-        ZenTraceRay(sceneAccelerationStructure, 0u, 0xffu, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
+        ZenTraceRay(sceneAccelerationStructure, 0u, ZEN_RAY_MASK_SHADOW_CASTER, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
         triangle = occluderTriangle;
     }
 #else
-    HardwareRayHit hit = HardwareQuery(origin, direction, 1e20, true);
+    HardwareRayHit hit = HardwareMaskedQuery(origin, direction, 1e20, true, ZEN_RAY_MASK_SHADOW_CASTER);
     if (hit.ray.hit)
     {
         triangle = hit.ray.triangle;

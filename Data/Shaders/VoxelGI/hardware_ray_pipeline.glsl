@@ -40,7 +40,7 @@ HybridRayResult HardwareTraceRay(vec3 origin, vec3 direction, float maximumDista
             hitPayload.cacheCounts = uvec2(0);
 #        endif
 #    endif
-            ZenTraceRay(sceneAccelerationStructure, 0u, 0xffu, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
+            ZenTraceRay(sceneAccelerationStructure, 0u, ZEN_RAY_MASK_ALL, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
 #    ifdef HYBRID_COUNT_RAYS
             issuedHardwareRays += hitPayload.rays;
             traceBreakdown     += hitPayload.breakdown;

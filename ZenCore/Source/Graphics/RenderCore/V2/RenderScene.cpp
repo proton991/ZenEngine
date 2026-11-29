@@ -133,6 +133,12 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
         m_subMeshWorldBounds = std::move(subMeshBounds);
     }
 
+    const uint32_t fixtures = MarkLightFixtures();
+    if (fixtures != 0)
+    {
+        LOGI("Light fixtures: {} emissive surfaces around imported lights cast no shadows", fixtures);
+    }
+
     const asset::Vertex emptyVertex{};
 
     const uint32_t emptyIndex = 0;

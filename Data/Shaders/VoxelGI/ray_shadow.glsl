@@ -3,6 +3,7 @@
 #include "hybrid_ray_counts.glsl"
 #include "scene_ray_inputs.glsl"
 #include "hardware_visibility.glsl"
+#include "Graphics/Shared/RayMasks.h"
 // Plain tracing clears the low payload bit on a miss. Hit-object traversal reads
 // the hit directly; both paths retain any-hit candidate counts in the upper bits.
 layout(location = 1) rayPayloadEXT uint shadowed;
@@ -12,6 +13,7 @@ layout(location = 1) rayPayloadEXT uint shadowed;
 #ifndef RAY_SHADOW_HIT
 #    define RAY_SHADOW_HIT 0u
 #endif
+// Light fixtures (sg::SubMesh::castsShadows) never block visibility.
 bool HardwareOccluded(vec3 origin, vec3 direction, float maximumDistance)
 {
     float end;
@@ -27,15 +29,15 @@ bool HardwareOccluded(vec3 origin, vec3 direction, float maximumDistance)
         // Visibility needs no closest-hit or miss shader execution.
         ZenHitObject hit;
         ZenTraceHit(hit, sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-                    0xffu, RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
+                    ZEN_RAY_MASK_SHADOW_CASTER, RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
 #    ifdef ZEN_REORDER_VISIBILITY
         // ReSTIR's reservoir processing benefits from coherent visibility results.
         ZenReorderHit(hit);
 #    endif
         occluded = ZenHitIsHit(hit);
 #else
-        ZenTraceRay(sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xffu,
-                    RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
+        ZenTraceRay(sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                    ZEN_RAY_MASK_SHADOW_CASTER, RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
         occluded = (shadowed & 1u) != 0u;
 #endif
 #ifdef HYBRID_COUNT_RAYS

@@ -7,6 +7,7 @@
 #include "Graphics/RenderCore/V2/VoxelResourcePlanning.h"
 #include "Graphics/RenderCore/V2/RenderConfig.h"
 #include "Graphics/Shared/RayHitShading.h"
+#include "Graphics/Shared/RayMasks.h"
 #include "ZenFoundation/Templates/SmallVector.h"
 #include <bit>
 #include <cstring>
@@ -268,134 +269,145 @@ bool SceneRayQuery::PrepareMeshes(RenderScene& scene, HeapVector<glm::uvec4>& me
         }
         if (!present && scene.GetInstanceMask(node->GetRenderableIndex()) != 0)
         {
-            MeshBuild build;
-            build.mesh                      = mesh;
-            build.metadataOffset            = static_cast<uint32_t>(metadata.size());
-            const MeshBuild* coverageSource = nullptr;
-            for (const MeshBuild& candidate : m_active.meshes)
+            valid &= PrepareMesh(scene, *mesh, false, metadata);
+            valid &= PrepareMesh(scene, *mesh, true, metadata);
+        }
+    }
+    return valid;
+}
+
+bool SceneRayQuery::PrepareMesh(RenderScene& scene, const sg::Mesh& mesh, bool lightFixtures, HeapVector<glm::uvec4>& metadata)
+{
+    bool      valid = true;
+    MeshBuild build;
+    build.mesh                      = &mesh;
+    build.lightFixtures             = lightFixtures;
+    build.metadataOffset            = static_cast<uint32_t>(metadata.size());
+    const MeshBuild* coverageSource = nullptr;
+    for (const MeshBuild& candidate : m_active.meshes)
+    {
+        if (candidate.mesh == &mesh && candidate.lightFixtures == lightFixtures
+            && m_active.indexIdentity == scene.GetIndexBuffer()->GetStableId())
+        {
+            coverageSource = &candidate;
+            break;
+        }
+    }
+    bool primitivesValid = true;
+    for (const sg::SubMesh* primitive : mesh.GetSubMeshes())
+    {
+        if (primitive->topology == sg::MeshTopology::Triangles && primitive->castsShadows != lightFixtures
+            && primitive->GetIndexCount() != 0 && PrimitiveMayOcclude(scene, *primitive, primitive->GetMaterial()->index))
+        {
+            const uint32_t                   material = primitive->GetMaterial()->index;
+            RHIAccelerationStructureGeometry geometry;
+            geometry.pVertexBuffer = scene.GetVertexBuffer();
+            geometry.pIndexBuffer  = scene.GetIndexBuffer();
+            geometry.vertexStride  = sizeof(asset::Vertex);
+            geometry.vertexCount   = static_cast<uint32_t>(scene.GetVertices().size());
+            geometry.indexOffset   = uint64_t(primitive->GetFirstIndex()) * sizeof(uint32_t);
+            geometry.indexCount    = primitive->GetIndexCount();
+            // Only mask and blend candidates need the coverage test; every other surface,
+            // single-sided or not, blocks in both directions. Mode edits rebuild.
+            geometry.opaque =
+                material >= scene.GetMaterialsData().size()
+                || scene.GetMaterialsData()[material].surfaceProperties.y == static_cast<float>(sg::AlphaMode::Opaque);
+            SharedPtr<SceneOpacityMicromap> previousMicromap;
+            const size_t                    geometryIndex = build.geometries.size();
+            if (coverageSource != nullptr && geometryIndex < coverageSource->geometries.size()
+                && coverageSource->geometries[geometryIndex].indexOffset == geometry.indexOffset
+                && coverageSource->geometries[geometryIndex].indexCount == geometry.indexCount)
             {
-                if (candidate.mesh == mesh && m_active.indexIdentity == scene.GetIndexBuffer()->GetStableId())
-                {
-                    coverageSource = &candidate;
-                    break;
-                }
+                previousMicromap = coverageSource->micromaps[geometryIndex];
             }
-            bool primitivesValid = true;
-            for (const sg::SubMesh* primitive : mesh->GetSubMeshes())
+            const bool                      sameCoverage = m_active.vertexIdentity == scene.GetVertexBuffer()->GetStableId()
+                                                        && m_active.vertexGeneration == scene.GetVertexGeneration()
+                                                        && m_active.surfaceRevision == scene.GetSurfaceRevision();
+            SharedPtr<SceneOpacityMicromap> micromap =
+                previousMicromap && sameCoverage && !geometry.opaque
+                    ? previousMicromap
+                    : SceneOpacityMicromap::Prepare(m_device, scene, geometry, material, previousMicromap);
+            if (micromap)
             {
-                if (primitive->topology == sg::MeshTopology::Triangles && primitive->GetIndexCount() != 0
-                    && PrimitiveMayOcclude(scene, *primitive, primitive->GetMaterial()->index))
-                {
-                    const uint32_t                   material = primitive->GetMaterial()->index;
-                    RHIAccelerationStructureGeometry geometry;
-                    geometry.pVertexBuffer = scene.GetVertexBuffer();
-                    geometry.pIndexBuffer  = scene.GetIndexBuffer();
-                    geometry.vertexStride  = sizeof(asset::Vertex);
-                    geometry.vertexCount   = static_cast<uint32_t>(scene.GetVertices().size());
-                    geometry.indexOffset   = uint64_t(primitive->GetFirstIndex()) * sizeof(uint32_t);
-                    geometry.indexCount    = primitive->GetIndexCount();
-                    // Only mask and blend candidates need the coverage test; every other surface,
-                    // single-sided or not, blocks in both directions. Mode edits rebuild.
-                    geometry.opaque =
-                        material >= scene.GetMaterialsData().size()
-                        || scene.GetMaterialsData()[material].surfaceProperties.y == static_cast<float>(sg::AlphaMode::Opaque);
-                    SharedPtr<SceneOpacityMicromap> previousMicromap;
-                    const size_t                    geometryIndex = build.geometries.size();
-                    if (coverageSource != nullptr && geometryIndex < coverageSource->geometries.size()
-                        && coverageSource->geometries[geometryIndex].indexOffset == geometry.indexOffset
-                        && coverageSource->geometries[geometryIndex].indexCount == geometry.indexCount)
-                    {
-                        previousMicromap = coverageSource->micromaps[geometryIndex];
-                    }
-                    const bool sameCoverage = m_active.vertexIdentity == scene.GetVertexBuffer()->GetStableId()
-                                           && m_active.vertexGeneration == scene.GetVertexGeneration()
-                                           && m_active.surfaceRevision == scene.GetSurfaceRevision();
-                    SharedPtr<SceneOpacityMicromap> micromap =
-                        previousMicromap && sameCoverage && !geometry.opaque
-                            ? previousMicromap
-                            : SceneOpacityMicromap::Prepare(m_device, scene, geometry, material, previousMicromap);
-                    if (micromap)
-                    {
-                        micromap->Attach(geometry);
-                    }
-                    build.micromaps.push_back(std::move(micromap));
-                    build.geometries.push_back(geometry);
-                    metadata.push_back({primitive->GetFirstIndex(), material, geometry.indexCount / 3, 0});
-                    primitivesValid &= geometry.indexCount % 3 == 0 && primitive->GetFirstIndex() <= scene.GetIndices().size()
-                                    && geometry.indexCount <= scene.GetIndices().size() - primitive->GetFirstIndex();
-                }
+                micromap->Attach(geometry);
             }
-            valid &= primitivesValid;
-            if (!build.geometries.empty() && primitivesValid)
+            build.micromaps.push_back(std::move(micromap));
+            build.geometries.push_back(geometry);
+            metadata.push_back({primitive->GetFirstIndex(), material, geometry.indexCount / 3, 0});
+            primitivesValid &= geometry.indexCount % 3 == 0 && primitive->GetFirstIndex() <= scene.GetIndices().size()
+                            && geometry.indexCount <= scene.GetIndices().size() - primitive->GetFirstIndex();
+        }
+    }
+    valid &= primitivesValid;
+    if (!build.geometries.empty() && primitivesValid)
+    {
+        RHIAccelerationStructureBuildDesc desc;
+        desc.geometries            = MakeVecView(build.geometries);
+        desc.allowUpdate           = true;
+        build.sizes                = GDynamicRHI->GetAccelerationStructureBuildSizes(desc);
+        valid                     &= build.sizes.IsValid();
+        const MeshBuild* previous  = nullptr;
+        for (const MeshBuild& candidate : m_active.meshes)
+        {
+            if (candidate.mesh == &mesh && candidate.lightFixtures == lightFixtures
+                && m_active.indexIdentity == scene.GetIndexBuffer()->GetStableId()
+                && SameGeometry(MakeVecView(candidate.geometries), MakeVecView(build.geometries)))
             {
-                RHIAccelerationStructureBuildDesc desc;
-                desc.geometries            = MakeVecView(build.geometries);
-                desc.allowUpdate           = true;
-                build.sizes                = GDynamicRHI->GetAccelerationStructureBuildSizes(desc);
-                valid                     &= build.sizes.IsValid();
-                const MeshBuild* previous  = nullptr;
-                for (const MeshBuild& candidate : m_active.meshes)
-                {
-                    if (candidate.mesh == mesh && m_active.indexIdentity == scene.GetIndexBuffer()->GetStableId()
-                        && SameGeometry(MakeVecView(candidate.geometries), MakeVecView(build.geometries)))
-                    {
-                        previous = &candidate;
-                        break;
-                    }
-                }
-                const bool sameVertices = m_active.vertexIdentity == scene.GetVertexBuffer()->GetStableId()
-                                       && m_active.vertexGeneration == scene.GetVertexGeneration();
-                if (previous != nullptr && (sameVertices || !scene.HasUncommittedVertices()))
-                {
-                    // The BLAS holds its own copy of the positions, so an unchanged mesh
-                    // keeps it even when another mesh's deformation replaced the buffer.
-                    build.vertexBegin  = previous->vertexBegin;
-                    build.vertexEnd    = previous->vertexEnd;
-                    build.positionHash = sameVertices ? previous->positionHash
-                                                      : HashPositions(scene.GetVertices(), build.vertexBegin, build.vertexEnd);
-                    build.structure    = previous->structure;
-                    build.structure->AddReference();
-                    build.refits     = previous->refits;
-                    build.needsBuild = build.positionHash != previous->positionHash;
-                    // Refit in place; rebuild after kMaxRefits to bound BVH degradation.
-                    build.update = build.needsBuild && previous->refits < kMaxRefits;
-                    build.refits = build.needsBuild ? (build.update ? previous->refits + 1 : 0) : previous->refits;
-                }
-                else if (previous != nullptr)
-                {
-                    // CPU vertices are ahead of the committed buffer, so they cannot prove
-                    // this mesh unchanged: refit unconditionally and record no hash.
-                    build.vertexBegin = previous->vertexBegin;
-                    build.vertexEnd   = previous->vertexEnd;
-                    build.structure   = previous->structure;
-                    build.structure->AddReference();
-                    build.update = previous->refits < kMaxRefits;
-                    build.refits = build.update ? previous->refits + 1 : 0;
-                }
-                else
-                {
-                    build.vertexBegin = UINT32_MAX;
-                    for (const sg::SubMesh* primitive : mesh->GetSubMeshes())
-                    {
-                        if (primitive->topology == sg::MeshTopology::Triangles)
-                        {
-                            for (uint32_t i = 0; i < primitive->GetIndexCount(); ++i)
-                            {
-                                const uint32_t vertex = scene.GetIndices()[primitive->GetFirstIndex() + i];
-                                build.vertexBegin     = std::min(build.vertexBegin, vertex);
-                                build.vertexEnd       = std::max(build.vertexEnd, vertex + 1);
-                            }
-                        }
-                    }
-                    valid &= build.vertexEnd <= scene.GetVertices().size();
-                    // A zero hash forces the next comparison to refit; it never proves equality.
-                    build.positionHash = valid && !scene.HasUncommittedVertices()
-                                           ? HashPositions(scene.GetVertices(), build.vertexBegin, build.vertexEnd)
-                                           : 0;
-                }
-                m_pending.meshes.push_back(std::move(build));
+                previous = &candidate;
+                break;
             }
         }
+        const bool sameVertices = m_active.vertexIdentity == scene.GetVertexBuffer()->GetStableId()
+                               && m_active.vertexGeneration == scene.GetVertexGeneration();
+        if (previous != nullptr && (sameVertices || !scene.HasUncommittedVertices()))
+        {
+            // The BLAS holds its own copy of the positions, so an unchanged mesh
+            // keeps it even when another mesh's deformation replaced the buffer.
+            build.vertexBegin = previous->vertexBegin;
+            build.vertexEnd   = previous->vertexEnd;
+            build.positionHash =
+                sameVertices ? previous->positionHash : HashPositions(scene.GetVertices(), build.vertexBegin, build.vertexEnd);
+            build.structure = previous->structure;
+            build.structure->AddReference();
+            build.refits     = previous->refits;
+            build.needsBuild = build.positionHash != previous->positionHash;
+            // Refit in place; rebuild after kMaxRefits to bound BVH degradation.
+            build.update = build.needsBuild && previous->refits < kMaxRefits;
+            build.refits = build.needsBuild ? (build.update ? previous->refits + 1 : 0) : previous->refits;
+        }
+        else if (previous != nullptr)
+        {
+            // CPU vertices are ahead of the committed buffer, so they cannot prove
+            // this mesh unchanged: refit unconditionally and record no hash.
+            build.vertexBegin = previous->vertexBegin;
+            build.vertexEnd   = previous->vertexEnd;
+            build.structure   = previous->structure;
+            build.structure->AddReference();
+            build.update = previous->refits < kMaxRefits;
+            build.refits = build.update ? previous->refits + 1 : 0;
+        }
+        else
+        {
+            build.vertexBegin = UINT32_MAX;
+            for (const sg::SubMesh* primitive : mesh.GetSubMeshes())
+            {
+                if (primitive->topology == sg::MeshTopology::Triangles && primitive->castsShadows != lightFixtures)
+                {
+                    for (uint32_t i = 0; i < primitive->GetIndexCount(); ++i)
+                    {
+                        const uint32_t vertex = scene.GetIndices()[primitive->GetFirstIndex() + i];
+                        build.vertexBegin     = std::min(build.vertexBegin, vertex);
+                        build.vertexEnd       = std::max(build.vertexEnd, vertex + 1);
+                    }
+                }
+            }
+            valid &= build.vertexEnd <= scene.GetVertices().size();
+            // A zero hash forces the next comparison to refit; it never proves equality.
+            build.positionHash = valid && !scene.HasUncommittedVertices()
+                                   ? HashPositions(scene.GetVertices(), build.vertexBegin, build.vertexEnd)
+                                   : 0;
+        }
+        m_pending.meshes.push_back(std::move(build));
     }
     return valid;
 }
@@ -426,6 +438,7 @@ bool SceneRayQuery::Prepare(RenderScene& scene, uint64_t budgetBytes)
     {
         if (scene.GetInstanceMask(node->GetRenderableIndex()) != 0)
         {
+            // A mesh with light fixtures has two structures, so its node gets two instances.
             for (size_t meshIndex = 0; meshIndex < m_pending.meshes.size(); ++meshIndex)
             {
                 const MeshBuild& mesh = m_pending.meshes[meshIndex];
@@ -441,6 +454,7 @@ bool SceneRayQuery::Prepare(RenderScene& scene, uint64_t budgetBytes)
                         }
                     }
                     instance.customIndex = static_cast<uint32_t>(instances.size());
+                    instance.mask        = mesh.lightFixtures ? ZEN_RAY_MASK_LIGHT_FIXTURE : ZEN_RAY_MASK_SHADOW_CASTER;
                     // Culling is evaluated with the raster material in the candidate shader.
                     instance.flags.SetFlag(RHIAccelerationStructureInstanceFlagBits::eDisableTriangleCulling);
                     // A singular transform is invalid in a TLAS and covers no area, so no ray
@@ -451,7 +465,6 @@ bool SceneRayQuery::Prepare(RenderScene& scene, uint64_t budgetBytes)
                         instanceMeshes.push_back(meshIndex);
                         instanceMetadata.push_back({node->GetRenderableIndex(), mesh.metadataOffset, 0, 0});
                     }
-                    break;
                 }
             }
         }

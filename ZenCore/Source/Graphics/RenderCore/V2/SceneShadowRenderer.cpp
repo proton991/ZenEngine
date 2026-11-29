@@ -363,8 +363,9 @@ void SceneShadowRenderer::BuildFace(const RenderScene& scene, uint32_t layer, co
         const ShadowPlanes planes = GetShadowPlanes(face.viewProjection);
         for (const SceneMeshDraw& draw : sceneDraws)
         {
-            if (draw.nodeIndex >= m_recordedCasters.size()
-                || IntersectsShadowFace(m_recordedCasters[draw.nodeIndex].bounds, planes))
+            if (draw.castsShadows
+                && (draw.nodeIndex >= m_recordedCasters.size()
+                    || IntersectsShadowFace(m_recordedCasters[draw.nodeIndex].bounds, planes)))
             {
                 draws.push_back(draw);
             }

@@ -104,6 +104,49 @@ sg::AABB RenderScene::GetSubMeshWorldBounds(uint32_t instance, uint32_t subMeshI
     return bounds;
 }
 
+uint32_t RenderScene::MarkLightFixtures()
+{
+    // Reset first: an instance near a light marks a shared primitive for every instance.
+    for (const sg::Node* node : m_pScene->GetRenderableNodes())
+    {
+        for (sg::SubMesh* subMesh : node->GetComponent<sg::Mesh>()->GetSubMeshes())
+        {
+            subMesh->castsShadows = true;
+        }
+    }
+
+    uint32_t fixtures = 0;
+    for (const sg::Node* node : m_pScene->GetRenderableNodes())
+    {
+        const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+        for (uint32_t index = 0; index < subMeshes.size(); ++index)
+        {
+            // Shared primitives another instance already marked are skipped.
+            sg::SubMesh* subMesh   = subMeshes[index];
+            const bool   candidate = subMesh->castsShadows && subMesh->topology == sg::MeshTopology::Triangles
+                                  && glm::any(glm::greaterThan(Vec3(subMesh->GetMaterial()->data.emissiveFactor), Vec3(0.0f)));
+            const sg::AABB bounds  = candidate ? GetSubMeshWorldBounds(node->GetRenderableIndex(), index) : sg::AABB();
+            if (IsFiniteBounds(bounds))
+            {
+                // Lamps hang their light just outside the bulb as often as inside it.
+                const Vec3 minimum = bounds.GetMin() - Vec3(bounds.GetScale());
+                const Vec3 maximum = bounds.GetMax() + Vec3(bounds.GetScale());
+                for (const LightEntry& entry : m_lights.GetEntries())
+                {
+                    if (entry.light.type != SceneLightType::eDirectional
+                        && glm::all(glm::greaterThanEqual(entry.light.position, minimum))
+                        && glm::all(glm::lessThanEqual(entry.light.position, maximum)))
+                    {
+                        subMesh->castsShadows = false;
+                    }
+                }
+                fixtures += subMesh->castsShadows ? 0 : 1;
+            }
+        }
+    }
+    return fixtures;
+}
+
 bool RenderScene::IsSubMeshBoundsValid(const sg::SubMesh& subMesh)
 {
     // A new entry holds empty bounds, whose answer is already correct: they are never valid.

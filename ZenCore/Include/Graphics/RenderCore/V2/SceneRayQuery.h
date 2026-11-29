@@ -64,7 +64,10 @@ public:
 private:
     struct MeshBuild
     {
-        const sg::Mesh*                              mesh{nullptr};
+        const sg::Mesh* mesh{nullptr};
+        // A mesh's light-fixture primitives get a structure of their own, so their instances
+        // can carry ZEN_RAY_MASK_LIGHT_FIXTURE instead of the shadow-caster bit.
+        bool                                         lightFixtures{false};
         HeapVector<RHIAccelerationStructureGeometry> geometries;
         HeapVector<SharedPtr<SceneOpacityMicromap>>  micromaps;
         RHIAccelerationStructureBuildSizes           sizes;
@@ -107,6 +110,7 @@ private:
     bool Prepare(RenderScene& scene, uint64_t budgetBytes);
     bool PrepareHitShading(RenderScene& scene, uint64_t budgetBytes);
     bool PrepareMeshes(RenderScene& scene, HeapVector<glm::uvec4>& metadata);
+    bool PrepareMesh(RenderScene& scene, const sg::Mesh& mesh, bool lightFixtures, HeapVector<glm::uvec4>& metadata);
     bool UpdateInput(RHIBuffer*& buffer, HeapVector<uint8_t>& payload, NameID name, uint32_t size, const void* data);
     void RecordBuilds(RenderScene& scene);
     // Callers bracket releases with GetMemoryBytes()/RetireReleasedMemory().

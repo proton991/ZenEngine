@@ -18,14 +18,19 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
         }
         sg::Scene source;
         source.GetAABB() = sg::AABB(Vec3(-1), Vec3(3, 1, 1));
-        asset::Vertex                   vertices[9]{};
-        uint32_t                        indices[9];
+        asset::Vertex                   vertices[12]{};
+        uint32_t                        indices[12];
         HeapVector<UniquePtr<sg::Node>> nodes;
-        const Vec3                      colors[] = {Vec3(1, 0.25f, 0), Vec3(0, 0.5f, 1), Vec3(1)};
-        for (uint32_t part = 0; part < 3; ++part)
+        sg::SubMesh*                    primitives[4]{};
+        // Two receivers, an occluder and a light fixture: an emissive surface above receiver 1
+        // around an imported light. Shadow rays pass through the fixture; surface rays hit it.
+        const Vec3  colors[]  = {Vec3(1, 0.25f, 0), Vec3(0, 0.5f, 1), Vec3(1), Vec3(1)};
+        const Vec3  centers[] = {Vec3(0), Vec3(2, 0, 0), Vec3(0.5f, 0, 0.5f), Vec3(2, 0, 0.75f)};
+        const float radii[]   = {0.5f, 0.5f, 0.25f, 0.25f};
+        for (uint32_t part = 0; part < 4; ++part)
         {
-            const float center = part == 2 ? 0.5f : float(part) * 2.0f;
-            const float radius = part == 2 ? 0.25f : 0.5f;
+            const float center = centers[part].x;
+            const float radius = radii[part];
             for (uint32_t corner = 0; corner < 3; ++corner)
             {
                 const uint32_t index   = part * 3 + corner;
@@ -33,7 +38,7 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
                                                   + (corner == 0   ? -radius
                                                      : corner == 1 ? radius
                                                                    : 0),
-                                              corner == 2 ? radius : -radius, part == 2 ? 0.5f : 0.0f, 1);
+                                              corner == 2 ? radius : -radius, centers[part].z, 1);
                 vertices[index].normal = Vec4(0, 0, 1, 0);
                 vertices[index].color  = Vec4(1);
                 indices[index]         = index;
@@ -43,9 +48,11 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
             material->data.baseColorFactor      = Vec4(colors[part], 1);
             material->data.metallicFactor       = 0;
             material->data.materialProperties.z = 1;
+            material->data.emissiveFactor       = Vec4(part == 3 ? Vec3(1) : Vec3(0), 0);
             UniquePtr<sg::Mesh> mesh            = MakeUnique<sg::Mesh>("hit triangle");
-            mesh->SetAABB(Vec3(center - radius, -radius, 0), Vec3(center + radius, radius, 0.5f));
+            mesh->SetAABB(Vec3(center - radius, -radius, 0), Vec3(center + radius, radius, std::max(0.5f, centers[part].z)));
             UniquePtr<sg::SubMesh> primitive = MakeUnique<sg::SubMesh>("surface", part * 3, 3, 3);
+            primitives[part]                 = primitive.Get();
             primitive->SetMaterial(part, material.Get());
             mesh->AddSubMesh(primitive.Get());
             UniquePtr<sg::Node> node = MakeUnique<sg::Node>(part, "surface instance");
@@ -57,17 +64,28 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
             source.AddComponent(std::move(mesh));
             source.AddComponent(std::move(material));
         }
+        // Only the emissive surface around a light becomes a fixture; the plain occluder keeps blocking.
+        for (uint32_t part = 2; part < 4; ++part)
+        {
+            sg::LightProperties properties;
+            properties.position = centers[part];
+            source.AddComponent(sg::Light::CreatePointLight("imported light", properties));
+        }
         source.SetNodes(std::move(nodes));
         sg::Camera camera(Vec3(0, 0, 0.25f), Vec3(0), 1);
         SceneData  data{};
         data.pScene      = &source;
         data.pVertices   = vertices;
-        data.numVertices = 9;
+        data.numVertices = 12;
         data.pIndices    = indices;
-        data.numIndices  = 9;
+        data.numIndices  = 12;
         data.pCamera     = &camera;
         asset::PrepareScenePlacement(source, asset::ScenePlacement::PreserveAuthored);
         RenderScene scene(device, data);
+        for (uint32_t part = 0; part < 4; ++part)
+        {
+            EXPECT_EQ(primitives[part]->castsShadows, part != 3) << part;
+        }
         scene.LoadSceneMaterials();
         scene.PrepareBuffers();
         ASSERT_TRUE(scene.SetVoxelBounds(sg::AABB(Vec3(10), Vec3(11))));
@@ -91,9 +109,9 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
                    RHIFlags<RHIBufferUsageFlagBits>(RHIBufferUsageFlagBits::eStorageBuffer), zeros.data());
         RHIFlags<RHIBufferUsageFlagBits> outputUsage;
         outputUsage.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eTransferSrcBuffer);
-        RHIBuffer* output = Buffer(4 * sizeof(Vec4), outputUsage, nullptr, RHIBufferAllocateType::eGPU);
+        RHIBuffer* output = Buffer(6 * sizeof(Vec4), outputUsage, nullptr, RHIBufferAllocateType::eGPU);
         RHIBuffer* readback =
-            Buffer(4 * sizeof(Vec4), RHIFlags<RHIBufferUsageFlagBits>(RHIBufferUsageFlagBits::eTransferDstBuffer), nullptr,
+            Buffer(6 * sizeof(Vec4), RHIFlags<RHIBufferUsageFlagBits>(RHIBufferUsageFlagBits::eTransferDstBuffer), nullptr,
                    RHIBufferAllocateType::eCPURead);
         RHISampler*      sampler = device->CreateSampler({});
         HeapVector<Vec4> queryResults(12);
@@ -179,7 +197,7 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
                     encoder.Dispatch(2, 1, 1);
                 });
             }
-            graph.AddTransferPass("ReadHitLighting").CopyBuffer(output, readback, {0, 0, 4 * sizeof(Vec4)}).NeverCull();
+            graph.AddTransferPass("ReadHitLighting").CopyBuffer(output, readback, {0, 0, 6 * sizeof(Vec4)}).NeverCull();
             ASSERT_TRUE(graph.End()) << graph.GetResult().message;
             const bool succeeded = device->ExecuteRenderGraph(graph);
             queries.OnRenderGraphExecuted(succeeded ? RenderFrameResult::eSubmitted : RenderFrameResult::eFailed);
@@ -202,8 +220,12 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
                 }
                 EXPECT_EQ(values[receiver].w, float(receiver));
                 // Visibility rays after a shaded primary must retain their independent payload.
+                // Upward visibility from receiver 1 passes through the fixture above it.
                 EXPECT_EQ(values[receiver + 2u],
                           Vec4(1, scenario == 4 || (scenario == 2 && receiver == 0) ? 1.0f : 0.0f, 0, 1));
+                // A surface query upward still hits that fixture, or the occluder below it.
+                const float above = scenario == 4 || (scenario == 2 && receiver == 0) ? 0.5f : receiver == 1 ? 0.75f : -1.0f;
+                EXPECT_NEAR(values[receiver + 4u].x, above, 1e-5f);
                 if (!pipeline)
                 {
                     queryResults[scenario * 2 + receiver] = values[receiver];
