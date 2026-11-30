@@ -89,8 +89,6 @@ void HybridGIRenderer::Prepare(const RenderView& view, RenderScene& scene)
 
     m_preparedResetReason               = m_resetReason;
 
-    m_preparedResponsiveFrames          = m_bounceResponsiveFrames;
-
     const sg::CameraUniformData& camera = *reinterpret_cast<const sg::CameraUniformData*>(scene.GetCameraUniformData());
     m_recordedProjection                = camera.proj;
     m_recordedVertices                  = scene.GetVertexBuffer();
@@ -981,11 +979,11 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
     const bool       probeRequested = settings.screenProbeGI && !reference && !countRequested
                                    && (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal());
     const glm::uvec2 outputExtent(view.width, view.height);
-    // World-space transport survives camera cuts and screen-history resets.
-    // Reset it when its environment or traced representation changes.
-    const bool localEnvironment   = probeRequested && voxelGI.UsesRayTracingPipeline() && settings.localHistoryResponse;
-    const bool environmentChanged = localEnvironment ? m_environmentTexture != m_scene->GetEnvironmentTextureRevision()
-                                                     : m_environment != m_scene->GetEnvironmentRevision();
+    // World-space transport survives camera cuts and screen-history resets. Reset it when its traced representation
+    // or the environment texture changes; an environment intensity or rotation edit fades through the histories.
+    const bool hardwareProbes     = probeRequested && voxelGI.UsesRayTracingPipeline();
+    const bool environmentChanged = hardwareProbes ? m_environmentTexture != m_scene->GetEnvironmentTextureRevision()
+                                                   : m_environment != m_scene->GetEnvironmentRevision();
     const bool worldReset         = environmentChanged || settings.environmentLighting != m_previousSettings.environmentLighting
                                  || settings.worldCacheFeedback != m_previousSettings.worldCacheFeedback
                                  || settings.rayProvider != m_previousSettings.rayProvider
@@ -1002,7 +1000,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
     }
     const bool probes = probeRequested && cacheReady
                      && m_screenProbes.Prepare(outputExtent, settings.specularOcclusion, voxelGI.UsesRayTracingPipeline(),
-                                               m_worldCache.HasMovingLights(), settings.temporal);
+                                               settings.temporal);
     if (!probes && m_probePath)
     {
         m_screenProbes.Destroy();
@@ -1066,8 +1064,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
         {
             InvalidateHistory("camera_cut_or_projection");
         }
-        else if (settings.localHistoryResponse != m_previousSettings.localHistoryResponse
-                 || settings.dataDrivenAntiLag != m_previousSettings.dataDrivenAntiLag
+        else if (settings.dataDrivenAntiLag != m_previousSettings.dataDrivenAntiLag
                  || settings.bicubicHistory != m_previousSettings.bicubicHistory
                  || settings.footprintReceivers != m_previousSettings.footprintReceivers
                  || settings.youngReceiverSamples != m_previousSettings.youngReceiverSamples
@@ -1114,30 +1111,18 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
             settings.indirectIntensity != m_previousSettings.indirectIntensity || radianceSteps > 1 || missingPrevious;
         const bool hardwareBounce     = (hardwareMask & 8u) != 0;
         const bool hardwareReflection = (hardwareMask & 16u) != 0;
-        // Traced hit lighting has no previous-frame cache to measure a correlated lighting delta.
-        // Restart only those hit histories when lights or secondary-surface materials change.
-        const bool localHistory          = probes && voxelGI.UsesRayTracingPipeline() && settings.localHistoryResponse;
-        const bool tracedLightingChanged = (!localHistory && m_lighting != m_scene->GetLightingRevision())
-                                        || (!localHistory && m_surface != m_scene->GetSurfaceRevision())
-                                        || settings.analyticLighting != m_previousSettings.analyticLighting
+        // Traced hit lighting keeps its history through light and material edits, which fade through the constant
+        // windows. A renderer lighting toggle changes what the histories estimate, as a Lumen settings change does.
+        const bool tracedLightingChanged = settings.analyticLighting != m_previousSettings.analyticLighting
                                         || settings.emissiveLighting != m_previousSettings.emissiveLighting
                                         || settings.shadows != m_previousSettings.shadows;
         const bool bounceReset           = m_frame == 0 || radianceReset || (hardwareBounce && tracedLightingChanged);
         const bool reflectionReset =
             reflections != m_previousReflections || radianceReset || (hardwareReflection && tracedLightingChanged);
-        if (bounceReset || reflectionReset || radianceSteps != 0)
-        {
-            m_bounceResponsiveFrames = 8;
-        }
-        m_uniforms.bounce = glm::uvec4(1u, m_valid && !bounceReset ? 1u : 0u, m_bounceResponsiveFrames != 0 ? 1u : 0u,
-                                       !relax && radianceSteps == 1 && !missingPrevious && !hardwareBounce ? 1u : 0u);
-        m_uniforms.reflection =
-            glm::uvec4(reflections ? 1u : 0u, m_valid && !reflectionReset ? 1u : 0u, m_bounceResponsiveFrames != 0 ? 1u : 0u,
-                       !relax && radianceSteps == 1 && !missingPrevious && !hardwareReflection ? 1u : 0u);
-        if (localHistory)
-        {
-            m_uniforms.reflection.w = 2u;
-        }
+        m_uniforms.bounce     = glm::uvec4(1u, m_valid && !bounceReset ? 1u : 0u, 0u,
+                                           !relax && radianceSteps == 1 && !missingPrevious && !hardwareBounce ? 1u : 0u);
+        m_uniforms.reflection = glm::uvec4(reflections ? 1u : 0u, m_valid && !reflectionReset ? 1u : 0u, 0u,
+                                           !relax && radianceSteps == 1 && !missingPrevious && !hardwareReflection ? 1u : 0u);
         const bool hardwareTrace = voxelGI.UsesHardwareQueries();
         // Only geometry-dependent weights survive an unchanged receiver image.
         // Lighting and guide values are always read from this frame's inputs.
@@ -1173,11 +1158,9 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
         if (probes)
         {
             // Only enabled reflections store intensity-scaled hit radiance in the probe history.
-            const bool probeReset = !m_valid || m_worldCache.MovingLayoutChanged() || reflections != m_previousReflections
+            const bool probeReset = !m_valid || reflections != m_previousReflections
                                  || (reflections && settings.indirectIntensity != m_previousSettings.indirectIntensity);
-            // Probes rescale or predict an environment edit; the pixel history has no such prediction.
-            const bool pixelReset = settings != m_previousSettings || (!localHistory && tracedLightingChanged)
-                                 || m_environment != m_scene->GetEnvironmentRevision();
+            const bool pixelReset = settings != m_previousSettings;
             m_screenProbes.Record(voxelGI, *m_scene, m_worldCache, m_uniforms, m_recordedProjectionView, m_sampler, probeReset,
                                   pixelReset, skyLight);
             m_outputSky            = m_screenProbes.GetSky();
@@ -1750,25 +1733,17 @@ void HybridGIRenderer::OnRenderGraphExecuted(RenderFrameResult result)
         m_surface                         = m_scene->GetSurfaceRevision();
         m_environment                     = m_scene->GetEnvironmentRevision();
         m_environmentTexture              = m_scene->GetEnvironmentTextureRevision();
-        m_lighting                        = m_scene->GetLightingRevision();
         m_radianceGeneration              = m_recordedRadianceGeneration;
         m_previousSettings                = m_recordedSettings;
         m_previousReflections             = m_uniforms.reflection.x != 0;
         m_previousHardwareMask            = m_uniforms.provider.z;
         m_previousVisibility              = m_recordedVisibility;
         m_previousGuideWritten            = m_recordedGuideWritten;
-        if (m_bounceResponsiveFrames != 0)
-        {
-            --m_bounceResponsiveFrames;
-        }
     }
     else if (result == RenderFrameResult::eDeclined && m_prepared)
     {
-        m_valid                  = m_preparedHistoryValid;
-
-        m_resetReason            = m_preparedResetReason;
-
-        m_bounceResponsiveFrames = m_preparedResponsiveFrames;
+        m_valid       = m_preparedHistoryValid;
+        m_resetReason = m_preparedResetReason;
     }
     else if (result != RenderFrameResult::eDeclined)
     {

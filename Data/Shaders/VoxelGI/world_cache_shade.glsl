@@ -13,7 +13,6 @@ layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
 #    include "hybrid_provider.glsl"
 #    include "ray_hit_lighting.glsl"
 #    include "ray_hit_bounce.glsl"
-#    include "moving_light.glsl"
 #endif
 #include "world_cache_sampling.glsl"
 layout(push_constant) uniform WorldBounce
@@ -21,20 +20,9 @@ layout(push_constant) uniform WorldBounce
     uint bounce;
 };
 layout(local_size_x = 8, local_size_y = 8) in;
-// Frames after a light edit that only added light during which feedback passes on its full change
-// evidence. That is enough for the bounce to refill. An edit that took light away keeps the whole
-// history window, since current radiance cannot bound the energy that disappeared.
-const uint kWorldLightAddedTransitionFrames = 16u;
-
-// Whether an edit in the last `window` frames took light away anywhere (WorldEditTakesLight).
-bool WorldLightRemoved(uint window)
-{
-    return editKindLog.x != 0u && worldCache.schedule.x - editKindLog.x < window;
-}
-
 // Importance across the six records depends on incident power. The cosine
 // projection for each signed axis is applied only after selecting the light.
-vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, uint slot, out vec3 direction)
+vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, out vec3 direction)
 {
     vec3 radiance = vec3(0);
     direction     = vec3(0);
@@ -43,15 +31,11 @@ vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, uint slot, out v
     for (int i = 0; gi.lighting.x != 0.0 && i <= int(sceneUbo.lightInfo.x); ++i)
     {
         SceneLight light = i == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[i];
-        if (worldCache.lightCount.w != 0u && light.coneShadow.w != 0.0)
-        {
-            continue;
-        }
-        vec3  axis;
-        float distance;
-        vec3  power  = EvaluateLight(light, position, axis, distance);
-        float w      = dot(geometric, axis) > 0.0 ? HybridLuminance(power) : 0.0;
-        sum         += w;
+        vec3       axis;
+        float      distance;
+        vec3       power  = EvaluateLight(light, position, axis, distance);
+        float      w      = dot(geometric, axis) > 0.0 ? HybridLuminance(power) : 0.0;
+        sum              += w;
         if (w > 0.0 && float(HybridHash(seed ^ uint(i)) >> 8u) / 16777216.0 * sum < w)
         {
             chosen         = i;
@@ -71,13 +55,6 @@ vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, uint slot, out v
 #else
             visibility = HardwareLightVisibility(position, geometric, light);
 #endif
-        }
-        if (slot != kNoWorldCell
-            && WorldSurfaceChanged(position, direction,
-                                   light.directionType.w > .5 ? distance(light.positionRange.xyz, position) : 1e20, 0xffffffffu,
-                                   WorldSampleInterval(slot)))
-        {
-            WorldRecordResponse(slot, 1.0);
         }
         radiance *= visibility * sum / (HYBRID_PI * selectedWeight);
         if (visibility > 0.0 && light.directionType.w > .5)
@@ -126,111 +103,13 @@ vec3 WorldMissIndirect(HybridRayResult surface, vec4 cacheNormal, uint seed)
             if (!usable)
             {
                 vec3 axis;
-                vec3 power = WorldSampleLight(hit.position, hit.normal, HybridHash(seed ^ 0xe1172cd5u), kNoWorldCell, axis);
+                vec3 power = WorldSampleLight(hit.position, hit.normal, HybridHash(seed ^ 0xe1172cd5u), axis);
                 irradiance = power * max(dot(nextNormal.xyz, axis), 0.0) * nextNormal.w;
             }
             radiance = emission + reflectance * irradiance;
         }
     }
     return radiance * (cosine * cacheNormal.w * weight);
-}
-// Mature directional records can use the otherwise idle parent snapshot word until resolve.
-void WorldProjectCorrection(uint slot, vec3 oldAxis, vec3 oldPower, vec3 newAxis, vec3 newPower)
-{
-    if (slot == kNoWorldCell || cacheResolved[slot * GI_CACHE_RECORDS].z == 0u)
-    {
-        return;
-    }
-    for (uint face = 0u; face < 6u; ++face)
-    {
-        float sign  = (face & 1u) == 0u ? 1.0 : -1.0;
-        vec3  delta = WorldBoundRecord(newPower * max(0.0, newAxis[face / 2u] * sign))
-                    - WorldBoundRecord(oldPower * max(0.0, oldAxis[face / 2u] * sign));
-        if (any(notEqual(delta, vec3(0))))
-        {
-            uint address = slot * GI_CACHE_RECORDS + face;
-            uint word    = atomicAdd(cacheAccumulation[address].w, 0u);
-            uint observed;
-            do
-            {
-                observed     = word;
-                uint updated = HybridPackSignedRGBE(HybridUnpackSignedRGBE(observed) + delta);
-                word         = atomicCompSwap(cacheAccumulation[address].w, observed, updated);
-            } while (word != observed);
-        }
-    }
-}
-#    define WORLD_PROJECT_CORRECTION
-#    include "world_light_response.glsl"
-void WorldMeasureSky(uint slot, vec3 direction, vec3 geometric, vec3 current, float weight)
-{
-    if (slot == kNoWorldCell || editLog.w == 0u || envLog.y == 0u)
-    {
-        return;
-    }
-    uint elapsed = WorldSampleInterval(slot);
-    if (worldCache.schedule.x - envLog.w < elapsed)
-    {
-        uint past = (envLog.x + 7u) % 8u;
-        for (uint i = 1u; i < envLog.y; ++i)
-        {
-            uint next = (past + 7u) % 8u;
-            if (worldCache.schedule.x - envFrames[next / 4u][next % 4u] >= elapsed)
-            {
-                break;
-            }
-            past = next;
-        }
-        vec4  env      = envBefore[past];
-        vec3  previous = textureLod(coneEnvironmentMap, EnvironmentDirection(direction, env.y, orientationBefore[past]), 0).rgb
-                       * (env.x * gi.lighting.y);
-        bool  found;
-        float residual;
-        vec3  cached     = WorldEvaluate(slot, geometric, geometric, found, residual);
-        float projection = weight * max(dot(geometric, direction), 0.0);
-        float reference  = max(HybridLuminance(cached), max(HybridLuminance(previous), HybridLuminance(current)) * projection);
-        float change     = HybridLuminance(abs(previous - current)) * projection / max(reference, 1e-6);
-        if (envLog.z != 0u && worldCache.schedule.x - envLog.z < elapsed)
-        {
-            change = 1.0;
-        }
-        else
-        {
-            WorldProjectCorrection(slot, direction, previous * weight, direction, current * weight);
-        }
-        WorldRecordResponse(slot, change);
-    }
-}
-void WorldMeasureLights(uint slot, vec3 position, vec3 geometric)
-{
-    if (slot != kNoWorldCell && responseLog.x != 0u && editLog.w != 0u
-        && worldCache.schedule.x - responseLog.x < WorldSampleInterval(slot))
-    {
-        bool  found;
-        float residual;
-        vec3  previous = WorldEvaluate(slot, geometric, geometric, found, residual);
-        vec3  delta;
-        float change = WorldLightResponse(WorldSampleInterval(slot), position, geometric, previous, slot, delta);
-        if (change > 0.0)
-        {
-            WorldRecordResponse(slot, change);
-        }
-    }
-    // The prediction covers only the changed sources' direct light. The bounce they add to or take from this cell,
-    // and from the cells it reads, fills or drains through feedback (kWorldEditHold).
-    if (slot != kNoWorldCell && editLog.w != 0u && responseLog.x != 0u && responseLog.y - responseLog.x < kWorldEditHold)
-    {
-        bool  found;
-        float residual;
-        vec3  value = WorldEvaluate(slot, geometric, geometric, found, residual);
-        bvec2 held =
-            found ? WorldHoldsEditedLight(position, HybridLuminance(value), worldCache.lightCount.w != 0u) : bvec2(false);
-        if (held.x)
-        {
-            bool floor = held.y && responseLog.y - editKindLog.y < kWorldAddedFloorFrames;
-            atomicOr(worldCells[slot].parentAge, floor ? kWorldEditTransition | kWorldAddedTransition : kWorldEditTransition);
-        }
-    }
 }
 #endif
 void main()
@@ -251,11 +130,8 @@ void main()
     {
         vec3 geometric = DecodeGBufferNormal(unpackUnorm2x16(floatBitsToUint(path.origin.w)));
         vec3 axis;
-        vec3 power = WorldSampleLight(path.origin.xyz, geometric, seed ^ 0x77254u, path.state.x, axis);
-        WorldProject(path.state.x, axis, power);
-#ifndef HYBRID_FIELD_TRAVERSAL
-        WorldMeasureLights(path.state.x, path.origin.xyz, geometric);
-#endif
+        vec3 power = WorldSampleLight(path.origin.xyz, geometric, seed ^ 0x77254u, axis);
+        WorldProjectDirect(path.state.x, axis, power);
     }
     if (path.state.w != kDead)
     {
@@ -275,19 +151,11 @@ void main()
             }
         }
 #endif
-        vec3  emission = vec3(0), reflectance = vec3(0), normal = hit.normal;
-        vec3  incoming         = vec3(0);
-        float feedbackResponse = 0.0;
-        // After a settled source changes, current radiance cannot bound the energy that just disappeared.
-        // When light was only added, unattenuated evidence over the whole window kept circulating through
-        // feedback loops and reset screen-probe histories for ~100 frames, which showed as flicker.
-        uint sinceLightEdit   = worldCache.schedule.x - responseLog.x;
-        bool sourceTransition = responseLog.x != 0u && sinceLightEdit < giCache.limits.y
-                             && (sinceLightEdit < kWorldLightAddedTransitionFrames || WorldLightRemoved(giCache.limits.y));
-        sourceTransition      = sourceTransition || (envLog.w != 0u && worldCache.schedule.x - envLog.w < giCache.limits.y);
-        uint ordinal          = 0u;
-        uint nextSlot         = kNoWorldCell;
-        bool extend           = hit.hit && hit.valid && path.state.w != kTerminal;
+        vec3 emission = vec3(0), reflectance = vec3(0), normal = hit.normal;
+        vec3 incoming = vec3(0);
+        uint ordinal  = 0u;
+        uint nextSlot = kNoWorldCell;
+        bool extend   = hit.hit && hit.valid && path.state.w != kTerminal;
         if (hit.hit && hit.valid)
         {
             vec4 cacheNormal = vec4(normal, 1.0);
@@ -296,26 +164,21 @@ void main()
 #else
             reflectance = WorldHitReflectance(hit, -path.ray.xyz, normal, emission, cacheNormal);
 #endif
-            bool  exact, usable;
-            float residual;
-            uint  sampledSlot;
-            vec3  lighting = WorldLookup(hit.position, hit.normal, cacheNormal.xyz, true, WorldFeedbackSelection(seed), exact,
-                                         usable, residual, sampledSlot)
-                           * cacheNormal.w;
+            bool exact, usable;
+            vec3 lighting =
+                WorldLookup(hit.position, hit.normal, cacheNormal.xyz, true, WorldFeedbackSelection(seed), exact, usable)
+                * cacheNormal.w;
             if (extend)
             {
                 nextSlot = WorldBeginSample(hit.position, hit.normal, ordinal);
             }
             // A terminal vertex can still reflect direct light when neither cache level has a usable record.
-            bool localMiss = !usable && editLog.w != 0u && giCache.grid.z > 0.0;
+            bool localMiss = !usable && giCache.grid.z > 0.0;
             if (extend || localMiss)
             {
                 vec3 axis;
-                vec3 power = WorldSampleLight(hit.position, hit.normal, seed, nextSlot, axis);
-                WorldProject(nextSlot, axis, power);
-#ifndef HYBRID_FIELD_TRAVERSAL
-                WorldMeasureLights(nextSlot, hit.position, hit.normal);
-#endif
+                vec3 power = WorldSampleLight(hit.position, hit.normal, seed, axis);
+                WorldProjectDirect(nextSlot, axis, power);
                 if (!usable)
                 {
                     lighting = power * max(dot(normal, axis), 0.0);
@@ -328,57 +191,15 @@ void main()
 #endif
                 }
             }
-#ifndef HYBRID_FIELD_TRAVERSAL
-            if (worldCache.lightCount.w != 0u && path.state.x != kNoWorldCell && giCache.grid.z != 0.0)
-            {
-                vec3 moving         = MovingDirect(hit.position, hit.normal, normal)
-                                    + WorldMovingIndirect(hit.position, hit.normal, sampledSlot, exact);
-                vec3 receiverNormal = DecodeGBufferNormal(unpackUnorm2x16(path.state.y));
-                WorldAddRecord(path.state.x * GI_CACHE_RECORDS + WORLD_MOVING_RECORD,
-                               reflectance * moving * path.ray.w * max(0.0, dot(receiverNormal, path.ray.xyz)));
-            }
-#endif
             incoming = emission + reflectance * lighting;
-            if (editLog.w != 0u && giCache.grid.z != 0.0 && path.state.x != kNoWorldCell && usable && residual > .005
-                && WorldSampleInterval(path.state.x) != 0u
-                && worldCache.schedule.x - worldCells[sampledSlot].lastSample <= WorldSampleInterval(path.state.x))
-            {
-                // Only reflected illumination carried the upstream edit. An emitter's own
-                // radiance and the part absorbed by this surface cannot propagate its uncertainty.
-                float reflected  = HybridLuminance(reflectance * lighting);
-                float incident   = max(HybridLuminance(lighting), HybridLuminance(incoming));
-                feedbackResponse = sourceTransition ? residual : residual * clamp(reflected / max(incident, 1e-6), 0.0, 1.0);
-            }
         }
         else if (hit.valid)
         {
             incoming = WorldSkyRadiance(path.ray.xyz);
-#ifndef HYBRID_FIELD_TRAVERSAL
-            WorldMeasureSky(path.state.x, path.ray.xyz, DecodeGBufferNormal(unpackUnorm2x16(floatBitsToUint(path.origin.w))),
-                            incoming, path.ray.w);
-#endif
         }
         if (path.state.x != kNoWorldCell)
         {
             vec3 weighted = incoming * path.ray.w;
-#ifndef HYBRID_FIELD_TRAVERSAL
-            bool surfaceChange =
-                WorldSurfaceChanged(path.origin.xyz, path.ray.xyz, hit.hit ? distance(hit.position, path.origin.xyz) : 1e20,
-                                    hit.hit ? hit.triangle.z : 0xffffffffu, WorldSampleInterval(path.state.x));
-            if (surfaceChange || feedbackResponse > 0.0)
-            {
-                // A changed sample represents only its share of the cell integral. An atomic maximum
-                // lets a single weak secondary path shorten every observation in a busy cell.
-                vec3  geometric = DecodeGBufferNormal(unpackUnorm2x16(floatBitsToUint(path.origin.w)));
-                bool  found;
-                float residual;
-                vec3  previous       = WorldEvaluate(path.state.x, geometric, geometric, found, residual);
-                float contribution   = HybridLuminance(weighted) * max(dot(geometric, path.ray.xyz), 0.0);
-                float share          = contribution / max(HybridLuminance(previous), 1e-5);
-                float reflectedShare = sourceTransition ? share : min(share, 1.0);
-                WorldRecordResponse(path.state.x, surfaceChange ? max(.25, share) : feedbackResponse * reflectedShare);
-            }
-#endif
             WorldProject(path.state.x, path.ray.xyz, weighted * (hit.hit ? giCache.grid.z : 1.0));
             if (WORLD_HAS_SEED && hit.hit)
             {

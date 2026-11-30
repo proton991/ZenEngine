@@ -16,61 +16,35 @@ layout(std140, set = 1, binding = 80) uniform uScreenProbeData
     // Nonzero when per-pixel rays light the environment's source tiles (screen_probe_sources.comp).
     // Probes then sample and integrate only the residual environment.
     uint  residualEnvironment;
-    uint  localResponse;
-    uvec4 layoutInfo;
+    uint  padding;
+    uvec4 layoutInfo;                                   // probe lighting vectors, unused, unused, probe sampling pattern
     vec4  environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]; // effective intensity, rotation, source-tile mask enabled
     vec4  orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES];
 }
 screenProbe;
-// Appending the optional moving-light records keeps the settled history stride constant. Each probe has
-// three SH channels, irradiance (w: age), statistics (mean, mean square, age, per-frame estimate variance)
-// and its response state (held unpredicted change, predicted-change variance, prediction-limited age).
-const uint kProbeMovingVectors    = 6u;
-const uint kProbeSource           = 10u;
-const uint kProbeMovingStatistics = uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 4u;
-const uint kProbeMovingResponse   = uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 5u;
-uint       ProbeMovingBase(uint index)
+// Every probe signal blends at most this many frames of history, whatever changed in the scene. A probe's maturity
+// (statistics age) still counts every frame it has been observed.
+const float kProbeHistoryFrames = 32.0;
+const uint  kProbeSource        = 10u;
+// The frames a probe's mean averages: its observed frames up to the window.
+float ProbeHistoryWindow(float maturity)
 {
-    return screenProbe.grid.w * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + index * kProbeMovingVectors;
+    return clamp(maturity, 1.0, kProbeHistoryFrames);
 }
 uint ProbeLightingAddress(uint index, uint item)
 {
-    return item < uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS)
-             ? index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + item
-             : ProbeMovingBase(index) + item - uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS);
+    return index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + item;
 }
 uint ProbeGatherStatisticsAddress(uint index)
 {
     return screenProbe.grid.w * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + index;
 }
-// The local response exists only with recorded hits. There the rays buffer holds just each probe's change
-// evidence, which the temporal integration writes for the specular prefilter.
-uint ProbeChangeAddress(uint index)
-{
-    return index;
-}
-
 struct ScreenProbe
 {
     vec4  position;
     vec4  normal; // accepted history length in w
     uvec4 source; // previous probe (high two bits: frame offset), pixel x/y, surface identity
 };
-uint ProbePastEnvironment(ScreenProbe probe)
-{
-    return probe.source.x != 0xffffffffu ? 1u + (probe.source.x >> 30u) : 0u;
-}
-float ProbeSkyScale(uint past)
-{
-    return screenProbe.environment[past].x > 0.0 ? screenProbe.environment[0].x / screenProbe.environment[past].x : 1.0;
-}
-bool ProbeNeedsSkyDelta(uint past)
-{
-    return screenProbe.layoutInfo.z != 0u
-        && (screenProbe.orientation[0] != screenProbe.orientation[past]
-            || screenProbe.environment[0].yz != screenProbe.environment[past].yz
-            || (screenProbe.environment[past].x == 0.0 && screenProbe.environment[0].x != 0.0));
-}
 #if defined(SCREEN_PROBE_READ_WRITE)
 #    define PROBE_ACCESS
 #elif defined(SCREEN_PROBE_WRITE)
@@ -172,7 +146,6 @@ vec4 PreviousLightingAt(uint source, uint index)
          : source >> 30u == 1u ? previousProbeLighting[1].values[index]
                                : previousProbeLighting[2].values[index];
 }
-// Items from ZEN_SCREEN_PROBE_LIGHTING_VECTORS on address the probe's moving-light records.
 vec4 PreviousProbeLighting(uint source, uint item)
 {
     return PreviousLightingAt(source, ProbeLightingAddress(source & 0x3fffffffu, item));
@@ -180,9 +153,7 @@ vec4 PreviousProbeLighting(uint source, uint item)
 #    ifdef SCREEN_SPECULAR_WRITE
 uvec2 PreviousProbeSpecular(uint source, uint texel)
 {
-    uint probe = source & 0x3fffffffu;
-    uint index = texel == ZEN_SCREEN_PROBE_ATLAS_CELLS ? screenProbe.grid.w * ZEN_SCREEN_PROBE_ATLAS_CELLS + probe
-                                                       : probe * ZEN_SCREEN_PROBE_ATLAS_CELLS + texel;
+    uint index = (source & 0x3fffffffu) * ZEN_SCREEN_PROBE_ATLAS_CELLS + texel;
     return source >> 30u == 0u ? previousProbeSpecularData[0].values[index]
          : source >> 30u == 1u ? previousProbeSpecularData[1].values[index]
                                : previousProbeSpecularData[2].values[index];
@@ -210,12 +181,6 @@ float ProbeSampleAge(float age, float batches)
 }
 // A young probe without coplanar support may exceed its brightest adjacent probe by this factor.
 const float kIsolatedProbeSlack = 2.0;
-// A light edit can shorten radiance history on an already observed thin surface. Its
-// neighbors can be other materials and only provide a ceiling while that surface is new.
-float ProbeIsolatedWindow(ScreenProbe probe, float young)
-{
-    return screenProbe.localResponse != 0u ? min(young, 1.0 - smoothstep(32.0, 192.0, probe.normal.w)) : young;
-}
 // Limit a young estimate only when three independently weighted groups of taps support the comparison.
 float ProbeSpatialOutlierScale(vec3 groupLuma, vec3 groupWeight, float total, float mean, float young)
 {
@@ -469,9 +434,9 @@ vec4 ProbePastValue(ScreenProbe probe, uint item, out float radianceVariance)
                 lumaOffset   += weight * luma * offset;
                 offsetSecond += weight * vec3(offset.x * offset.x, offset.x * offset.y, offset.y * offset.y);
                 squares      += weight * weight;
-                // A tap's estimate varies by its per-frame variance over its age.
+                // A tap's estimate varies by its per-frame variance over the frames its mean averages.
                 vec4 statistics  = PreviousProbeLighting(index, 8u + (item >> 2u));
-                tapNoise        += weight * max(statistics.w, 0.0) / max(statistics.z, 1.0);
+                tapNoise        += weight * max(statistics.w, 0.0) / ProbeHistoryWindow(statistics.z);
             }
             value += sampleValue * weight;
         }
@@ -508,7 +473,7 @@ vec4 ProbePastValue(ScreenProbe probe, uint item)
 float ProbeRelocatedBatches(vec4 statistics, float measuredBatches, float spatialVariance)
 {
     float frameVariance = max(statistics.w, statistics.y - statistics.x * statistics.x);
-    float priorVariance = frameVariance + max(statistics.z, 1.0) * spatialVariance;
+    float priorVariance = frameVariance + ProbeHistoryWindow(statistics.z) * spatialVariance;
     float fraction      = priorVariance > 0.0 ? frameVariance / priorVariance : 1.0;
     return measuredBatches * pastSupport * fraction;
 }

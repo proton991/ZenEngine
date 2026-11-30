@@ -1470,18 +1470,17 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalSearchesNeighboursWhenOnlyNorm
 
 TEST_P(HybridDenoiseIntegrationTest, RelaxSpatialFastClampPreservesColorVarianceAndRejectsForeignSurfaces)
 {
-    HeapVector<HeapVector<Vec4>> baseline(15);
-    for (uint32_t iteration = 0; iteration < 15; ++iteration)
+    HeapVector<HeapVector<Vec4>> baseline(12);
+    for (uint32_t iteration = 0; iteration < 12; ++iteration)
     {
-        const uint32_t scenario   = iteration % 5;
-        const bool     validation = iteration >= 5;
-        const bool     antiLag    = iteration >= 10;
+        const uint32_t scenario   = iteration % 4;
+        const bool     validation = iteration >= 4;
+        const bool     antiLag    = iteration >= 8;
         SCOPED_TRACE(iteration);
         RenderGraph graph("RelaxSpatialClamp");
         ASSERT_TRUE(graph.Begin());
         Receivers(graph);
         hybrid.resolution = glm::uvec4(Width, Height, 1, 0);
-        hybrid.bounce.z = hybrid.reflection.z = scenario == 3 ? 1u : 0u;
         HeapVector<Vec4>       fast(Pixels);
         HeapVector<glm::uvec2> surfaces(Pixels, glm::uvec2(0x80008000u, 1));
         for (uint32_t pixel = 0; pixel < Pixels; ++pixel)
@@ -1551,7 +1550,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxSpatialFastClampPreservesColorVariance
             const HeapVector<Vec4> diagnosticValues = ReadStaticBuffer<Vec4>(diagnosticReadback);
             const Vec4             movement         = diagnosticValues[4 * Width + 7];
             EXPECT_EQ(movement.x > 0.0f, !antiLag && (scenario == 1 || scenario == 2));
-            EXPECT_EQ(movement.y > 0.0f, scenario == 1 || scenario == 2 || scenario == 3);
+            EXPECT_EQ(movement.y > 0.0f, scenario == 1 || scenario == 2);
             EXPECT_EQ(diagnosticValues[Pixels + 4 * Width + 7], Vec4(0));
         }
         for (uint32_t signal = 0; signal < 3; ++signal)
@@ -1569,26 +1568,15 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxSpatialFastClampPreservesColorVariance
             for (uint32_t x = 7; x <= 8; ++x)
             {
                 const Vec4 value = values[4 * Width + x];
-                if (scenario == 3 && signal != 0)
-                {
-                    // A lighting revision must pull stale radiance toward the fast-history range,
-                    // including a gradient whose wide stable-history box still admits the old value.
-                    EXPECT_GT(value.r, 1.8f);
-                    EXPECT_LT(value.r, 2.0f);
-                    ExpectColor(Vec4(0, value.g, value.b, value.a), Vec4(0, 0, 0, .6f));
-                }
-                else
-                {
-                    // Without the response flag the same mature estimate is retained; sky is independent.
-                    // The anti-lag fixture's sky alpha is its own young age (.6), while
-                    // bounce/reflection are mature. It must not borrow their clamp eligibility.
-                    const float expected = scenario >= 3           ? 3.0f
-                                         : antiLag && signal == 0  ? 1.0f
-                                         : scenario == 0           ? 1.0f
-                                         : scenario == 2 && x == 8 ? 100.0f
-                                                                   : 0.0f;
-                    ExpectColor(value, Vec4(expected, 0, 0, .6f));
-                }
+                // A mature estimate inside the fast history's wide box is retained; sky is independent.
+                // The anti-lag fixture's sky alpha is its own young age (.6), while
+                // bounce/reflection are mature. It must not borrow their clamp eligibility.
+                const float expected = scenario >= 3           ? 3.0f
+                                     : antiLag && signal == 0  ? 1.0f
+                                     : scenario == 0           ? 1.0f
+                                     : scenario == 2 && x == 8 ? 100.0f
+                                                               : 0.0f;
+                ExpectColor(value, Vec4(expected, 0, 0, .6f));
             }
         }
     }

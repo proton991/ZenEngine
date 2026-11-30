@@ -23,9 +23,8 @@ void main()
         {
             cacheResolved[parent * GI_CACHE_RECORDS + axis] = uvec4(CachePack(vec3(axis == 4u ? 2.0 : 0.0)), 128u, 128u);
         }
-        cacheResolved[parent * GI_CACHE_RECORDS + WORLD_MOVING_RECORD] = uvec4(CachePack(vec3(4)), 2u, 2u);
-        cacheStats.z                                                   = 1u;
-        worldCells[parent].lastSample                                  = worldCache.schedule.x;
+        cacheStats.z                  = 1u;
+        worldCells[parent].lastSample = worldCache.schedule.x;
         memoryBarrierBuffer();
         bool exact, usable;
         vec3 prior = WorldLookup(point, normal, normal, exact, usable);
@@ -33,9 +32,7 @@ void main()
         uint ordinal;
         uint slot = WorldBeginSample(point, normal, ordinal);
         WorldAddRecord(slot * GI_CACHE_RECORDS + WORLD_SEED_RECORD, vec3(2, 0, 0));
-        WorldAddRecord(slot * GI_CACHE_RECORDS + WORLD_MOVING_RECORD, vec3(2));
         WorldProject(slot, vec3(1, 0, 0), vec3(4, 0, 0));
-        WorldRecordResponse(slot, .0625);
         uint same    = WorldBeginSample(point + normal * CacheCellSize(0) * .2, normal, ordinal);
         results[0].w = float(slot == same && slot != kNoWorldCell);
         // A directional beam and a uniform hemisphere remain distinguishable at
@@ -69,19 +66,6 @@ void main()
             bool parentUsed;
             bool warm  = WorldIndirect(point, normal, normal, 3u, seedValue, parentUsed);
             results[5] = vec4(seedValue.x, float(warm), float(parentUsed), 0);
-            editLog.w  = 1u;
-            memoryBarrierBuffer();
-            uint  fineSlot    = WorldFind(point, normal, 0, ivec3(0));
-            float freshMoving = WorldMovingIndirect(point, normal, fineSlot, true).x;
-            movingLog.z       = worldCache.schedule.x;
-            responseLog.y     = worldCache.schedule.x;
-            memoryBarrierBuffer();
-            float change;
-            vec3  settled = WorldLookup(point, normal, normal, false, vec2(0), exact, usable, change, fineSlot);
-            results[7]    = vec4(freshMoving, WorldMovingIndirect(point, normal, fineSlot, exact).x, settled.x, change);
-            vec3 origin = vec3(-2, 0, 0), ray = vec3(1, 0, 0);
-            results[6] = vec4(WorldSurfaceChanged(origin, ray, 4.0, 0u, 1u), WorldSurfaceChanged(origin, ray, .5, 0u, 1u),
-                              WorldSurfaceChanged(origin, -ray, 1.0, 11u, 1u), WorldSurfaceChanged(origin, ray, 4.0, 11u, 0u));
         }
         uint slot  = WorldFind(point, normal, 0, ivec3(0));
         results[2] = slot == kNoWorldCell

@@ -1,5 +1,5 @@
 #define SCREEN_CDF_READ
-#if !defined(SCREEN_PROBE_PREFILTER_HITS) || defined(PROBE_STATIC_HITS)
+#ifndef SCREEN_PROBE_PREFILTER_HITS
 #    define SCREEN_RAYS_READ
 #endif
 #define SCREEN_SPECULAR_WRITE
@@ -14,33 +14,7 @@ layout(local_size_x = 64) in;
 shared uint  sampleCells[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 shared float sampleWeights[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 shared vec4  radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-#include "history_response.glsl"
-shared float response[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-shared float acceptedAge;
 shared float densities[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-#if defined(SCREEN_PROBE_PREFILTER_HITS) && !defined(PROBE_STATIC_HITS)
-#    define PROBE_ROUGH_PREDICTION
-// Each moving-light hit's change since the history frame, evaluated on the same surface, and its direction.
-shared vec3 deltas[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-shared vec3 sampleDirections[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-shared vec2 laneShares[64];
-// Sum one value per lane across the 64-lane workgroup; every lane receives the total.
-vec2 ProbeReduceLanes(vec2 value, uint lane)
-{
-    barrier();
-    laneShares[lane] = value;
-    for (uint stride = 32u; stride != 0u; stride >>= 1u)
-    {
-        barrier();
-        if (lane < stride)
-        {
-            laneShares[lane] += laneShares[lane + stride];
-        }
-    }
-    barrier();
-    return laneShares[0];
-}
-#endif
 // A non-negative value rounded to one of its two neighbouring halves, choosing the farther one with
 // probability proportional to its closeness. The stored value is exact on average: a long running
 // mean in round-to-nearest halves drops every update below about 1/2048 of the value, so it stops
@@ -89,10 +63,6 @@ void main()
         ScreenProbe probe = probes[index];
         if (probe.position.w == 0.0)
         {
-            if (lane == 0u && screenProbe.localResponse != 0u)
-            {
-                probeSpecularData[screenProbe.grid.w * ZEN_SCREEN_PROBE_ATLAS_CELLS + index] = uvec2(0);
-            }
             for (uint texel = lane; texel < ZEN_SCREEN_PROBE_ATLAS_CELLS; texel += 64u)
             {
                 probeSpecularData[index * ZEN_SCREEN_PROBE_ATLAS_CELLS + texel] = uvec2(0);
@@ -109,40 +79,9 @@ void main()
             uint address = ProbeRecordAddress(
                 ProbeRecordSlot(index, sampleIndex % ZEN_SCREEN_PROBE_RAYS, sampleIndex / ZEN_SCREEN_PROBE_RAYS));
             // The trace has already resolved these samples for diffuse lighting.
-            bool sky = (probeHits[address] & (kHitValid | kHitSurface)) == kHitValid;
-            vec4 ray = ProbeHitSample(address);
-#    ifdef PROBE_STATIC_HITS
-            vec3 incoming = uintBitsToFloat(uvec3(probeHits[address + 1u], probeHits[address + 2u], probeHits[address + 3u]));
-#    else
-            vec3  incoming = ProbeHitRadiance(address);
-            float change   = float((probeHits[address] >> 8u) & 255u) / 255.0;
-            vec3  delta    = vec3(0);
-            if ((probeHits[address] & kHitMoving) != 0u)
-            {
-                incoming += ProbeUnpackRGBE(probeHits[address + 2u]);
-                delta     = HybridUnpackSignedRGBE(probeHits[address + 3u]);
-                // The predicted change moves the texel history. Only the cache's moving record is unexplained.
-                float cached = float(probeHits[address] >> 24u) / 255.0;
-                change = max(change, cached * min(1.0, HybridLuminance(abs(delta)) / max(HybridLuminance(incoming), 1e-6)));
-            }
-            deltas[sampleIndex]           = sky ? vec3(0) : delta * hitGain;
-            sampleDirections[sampleIndex] = ray.xyz;
-            if (sky)
-            {
-                uint past = ProbePastEnvironment(probe);
-                if ((probeHits[address] & kHitSkyDelta) != 0u)
-                {
-                    change = max(change, min(1.0, HybridLuminance(abs(HybridUnpackSignedRGBE(probeHits[address + 2u])))
-                                                      / max(HybridLuminance(incoming), 1e-6)));
-                }
-                else if (screenProbe.environment[0].x != screenProbe.environment[past].x)
-                {
-                    change = max(change, abs(screenProbe.environment[0].x - screenProbe.environment[past].x)
-                                             / max(screenProbe.environment[0].x, screenProbe.environment[past].x));
-                }
-            }
-            response[sampleIndex] = change;
-#    endif
+            bool sky      = (probeHits[address] & (kHitValid | kHitSurface)) == kHitValid;
+            vec4 ray      = ProbeHitSample(address);
+            vec3 incoming = ProbeHitRadiance(address);
 #else
             uint address = ProbeSpecularRayAddress(index, sampleIndex);
             vec2 rg = screenRays[address], blueDensity = screenRays[address + 1u];
@@ -163,65 +102,6 @@ void main()
         if (relocated)
         {
             ProbeHistoryFootprint(probe, lane);
-        }
-#endif
-#ifdef SCREEN_PROBE_PREFILTER_HITS
-        if (screenProbe.localResponse != 0u)
-        {
-#    ifdef PROBE_ROUGH_PREDICTION
-            // A changed ray restarts its share of the hemisphere, weighted by its energy. A ray that is
-            // dark now still counts at the density-weighted mean radiance, since its previous radiance is
-            // unknown. Each lane holds at most one sample, so both sums reduce across the workgroup.
-            bool  sampled  = lane < sampleCount;
-            float luma     = sampled ? HybridLuminance(radiance[lane].rgb) : 0.0;
-            float density  = sampled ? densities[lane] : 0.0;
-            vec2  sums     = ProbeReduceLanes(vec2(luma * density, density), lane);
-            float meanLuma = sums.x / max(sums.y, 1e-20);
-            float share    = density * max(luma, meanLuma);
-            sums           = ProbeReduceLanes(vec2(share * (sampled ? response[lane] : 0.0), share), lane);
-#    endif
-            if (lane == 0u)
-            {
-#    ifdef PROBE_STATIC_HITS
-                vec2  evidence = unpackUnorm2x16(floatBitsToUint(screenRays[ProbeChangeAddress(index)].x));
-                float change   = max(evidence.x, evidence.y);
-#    else
-                float change = sums.x / max(sums.y, 1e-20);
-#    endif
-                vec2 previous = vec2(0);
-                if (probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0 && hybrid.reflection.y != 0u)
-                {
-                    previous = uintBitsToFloat(PreviousProbeSpecular(probe.source.x, ZEN_SCREEN_PROBE_ATLAS_CELLS));
-                }
-#    ifdef PROBE_ROUGH_FOOTPRINT
-                if (relocated && hybrid.reflection.y != 0u)
-                {
-                    previous = vec2(0);
-                    for (uint tap = 0u; tap < 18u; ++tap)
-                    {
-                        if (pastWeights[tap] > 0.0)
-                        {
-                            previous += pastWeights[tap]
-                                      * uintBitsToFloat(PreviousProbeSpecular(pastIndices[tap], ZEN_SCREEN_PROBE_ATLAS_CELLS));
-                        }
-                    }
-                    previous   /= max(pastWeightSum, 1e-20);
-                    previous.x *= pastSupport;
-                }
-#    endif
-                // A rare bright hit must not choose its own weight in the rough radiance mean.
-                acceptedAge = WorldHistoryCap(previous.y, .266, min(1.0 + previous.x, probe.normal.w));
-#    ifdef PROBE_ROUGH_PREDICTION
-                // Predicted moving-light changes add their own noise. Use the probe's measured balance.
-                if (screenProbe.layoutInfo.y != 0u)
-                {
-                    acceptedAge = min(acceptedAge, max(1.0, probeLighting[ProbeMovingBase(index) + 5u].z));
-                }
-#    endif
-                probeSpecularData[screenProbe.grid.w * ZEN_SCREEN_PROBE_ATLAS_CELLS + index] =
-                    floatBitsToUint(vec2(acceptedAge, change));
-            }
-            barrier();
         }
 #endif
         // The cosine-weighted mean radiance of this frame's samples, the probe's irradiance over pi. It stands
@@ -248,9 +128,6 @@ void main()
             float solidAngle = 1.0 / ProbeOctDensity(axis);
             vec4  sum        = vec4(0);
             float weight     = 0.0;
-#ifdef PROBE_ROUGH_PREDICTION
-            vec3 shift = vec3(0);
-#endif
             for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
             {
                 if (sampleCells[sampleIndex] == cell)
@@ -258,9 +135,6 @@ void main()
                     float inverse  = sampleWeights[sampleIndex];
                     sum           += radiance[sampleIndex] * inverse;
                     weight        += inverse;
-#ifdef PROBE_ROUGH_PREDICTION
-                    shift += deltas[sampleIndex] * inverse;
-#endif
                 }
             }
             // A cell's samples have unit expected weight per frame. One expected frame of weight reproduces
@@ -280,30 +154,10 @@ void main()
                     history = ProbeRelocatedRoughHistory(cell, axis, supported);
                 }
 #endif
-#ifdef PROBE_ROUGH_PREDICTION
-                // The ratio estimate of this cell's change in mean radiance. A cell without samples this frame takes
-                // the change its nearby directions saw: each sample at its inverse PDF times cos^8 of its angle to
-                // the cell's axis. A moving light's reflection must not wait for a ray to land in every cell. The
-                // final clamp follows the blend.
-                vec3 predicted = weight > 0.0 ? shift / weight : vec3(0);
-                if (weight == 0.0)
-                {
-                    float near = 0.0;
-                    for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
-                    {
-                        float cosine  = max(dot(axis, sampleDirections[sampleIndex]), 0.0);
-                        float fourth  = (cosine * cosine) * (cosine * cosine);
-                        float lobe    = sampleWeights[sampleIndex] * fourth * fourth;
-                        predicted    += deltas[sampleIndex] * lobe;
-                        near         += lobe;
-                    }
-                    predicted /= max(near, 1e-20);
-                }
-                history.rgb += predicted;
-#endif
-                float age    = min(probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 8u].z,
-                                   probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 9u].z);
-                age          = screenProbe.localResponse != 0u ? acceptedAge : age;
+                // The atlas keeps the probe's constant window (kProbeHistoryFrames) of its observed frames.
+                float age    = min(min(probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 8u].z,
+                                       probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 9u].z),
+                                   kProbeHistoryFrames);
                 float prior  = (max(age, 1.0) - 1.0) * supported;
                 current     += history * prior;
                 totalWeight += prior;

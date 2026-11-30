@@ -19,7 +19,7 @@ class ScreenProbeGI
 public:
     explicit ScreenProbeGI(RenderDevice* device);
     ~ScreenProbeGI();
-    bool       Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool movingLights, bool temporal);
+    bool       Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal);
     bool       InitializeHistories();
     void       Record(VoxelGIRenderer&           voxelGI,
                       RenderScene&               scene,
@@ -79,7 +79,6 @@ private:
     void              DestroyPixelHistory();
     void              RecordPixelHistory(VoxelGIRenderer&           voxelGI,
                                          RenderScene&               scene,
-                                         const WorldRadianceCache&  cache,
                                          const HybridGIUniformData& receiver,
                                          RHISampler*                sampler,
                                          RDGBuffer                  filtered,
@@ -139,8 +138,8 @@ private:
         alignas(16) uint32_t spacing{0};
         uint32_t   adaptiveTiles{0};
         uint32_t   residualEnvironment{0};
-        uint32_t   localResponse{0};
-        glm::uvec4 layoutInfo{}; // lighting stride, split moving light signal
+        uint32_t   padding{0};
+        glm::uvec4 layoutInfo{}; // lighting stride, unused, unused, probe sampling pattern
         Vec4       environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
         Vec4       orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     } m_uniforms;

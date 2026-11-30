@@ -93,10 +93,9 @@ bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes)
     return ready;
 }
 
-bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool movingLights, bool temporal)
+bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal)
 {
-    // Moving-light SH, irradiance, statistics and response state (screen_probe.glsl kProbeMovingVectors).
-    const uint32_t lightingStride = ZEN_SCREEN_PROBE_LIGHTING_VECTORS + (movingLights ? 6u : 0u);
+    const uint32_t lightingStride = ZEN_SCREEN_PROBE_LIGHTING_VECTORS;
     // Spend the diffuse-only memory headroom on uncovered surfaces within each base tile.
     const uint32_t    spacing       = ZEN_SCREEN_PROBE_SPACING;
     const uint32_t    adaptiveTiles = useSpecular ? ZEN_SCREEN_PROBE_ADAPTIVE_TILES : 1u;
@@ -126,8 +125,8 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
                 m_device->CreateStorageBuffer(uint32_t(count * lightingStride * sizeof(Vec4)), nullptr, "ScreenProbeLighting");
             if (useSpecular)
             {
-                m_specular[side] = m_device->CreateStorageBuffer(uint32_t(count * (ZEN_SCREEN_PROBE_ATLAS_CELLS + 1u) * 8u),
-                                                                 nullptr, "ScreenProbeSpecular");
+                m_specular[side] = m_device->CreateStorageBuffer(uint32_t(count * ZEN_SCREEN_PROBE_ATLAS_CELLS * 8u), nullptr,
+                                                                 "ScreenProbeSpecular");
             }
             m_cdf[side] = m_device->CreateStorageBuffer(uint32_t(count * ZEN_SCREEN_PROBE_PROPOSAL_WORDS * sizeof(uint32_t)),
                                                         nullptr, "ScreenProbeCDF");
@@ -147,7 +146,7 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
         if (ready)
         {
             m_pixelHistoryRequested  = pixelHistory;
-            m_uniforms.layoutInfo    = glm::uvec4(lightingStride, uint32_t(movingLights), 0, 0);
+            m_uniforms.layoutInfo    = glm::uvec4(lightingStride, 0, 0, 0);
             m_useSpecular            = useSpecular;
             m_extent                 = extent;
             m_uniforms.grid          = glm::uvec4(tiles, uint32_t(base), uint32_t(count));
@@ -313,7 +312,6 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
 
 void ScreenProbeGI::RecordPixelHistory(VoxelGIRenderer&           voxelGI,
                                        RenderScene&               scene,
-                                       const WorldRadianceCache&  cache,
                                        const HybridGIUniformData& receiver,
                                        RHISampler*                sampler,
                                        RDGBuffer                  filtered,
@@ -334,7 +332,6 @@ void ScreenProbeGI::RecordPixelHistory(VoxelGIRenderer&           voxelGI,
     pass.SetShaderProgramName(m_recordedResidual ? "ScreenProbeHistorySourcesSP" : "ScreenProbeHistorySP");
     pass.SetPassTag("ScreenProbeHistory");
     Bind(pass, uniforms, sampler);
-    cache.BindLighting(pass);
     voxelGI.BindLightingInputs(pass);
     pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     pass.BindValue("uScreenProbeHistory", BuildGBufferUniformData(receiver.previousProjectionView));
@@ -452,41 +449,37 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
                               settings.filter ? 1 : 0);
     // Hardware probes leave the environment's compact sources to per-pixel rays (RecordSources).
     const bool recordedHits          = voxelGI.UsesRayTracingPipeline();
-    m_uniforms.localResponse         = recordedHits && settings.localHistoryResponse ? 1u : 0u;
     m_uniforms.residualEnvironment   = recordedHits && skyLight ? 1u : 0u;
     const SceneUniformData& lighting = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
     m_environmentHistory[m_current] =
         Vec4(lighting.environment.x * lighting.environment.z, lighting.environment.y, float(m_uniforms.residualEnvironment), 0);
     m_orientationHistory[m_current] = lighting.environmentOrientation;
-    bool environmentChanged         = false;
     for (uint32_t age = 0; age < ZEN_SCREEN_PROBE_HISTORY_FRAMES; ++age)
     {
-        const uint32_t side          = (m_current + ZEN_SCREEN_PROBE_HISTORY_FRAMES - age) % ZEN_SCREEN_PROBE_HISTORY_FRAMES;
-        m_uniforms.environment[age]  = m_environmentHistory[side];
-        m_uniforms.orientation[age]  = m_orientationHistory[side];
-        environmentChanged          |= age <= m_validHistory
-                                    && (m_uniforms.environment[age] != m_uniforms.environment[0]
-                                        || m_uniforms.orientation[age] != m_uniforms.orientation[0]);
+        const uint32_t side         = (m_current + ZEN_SCREEN_PROBE_HISTORY_FRAMES - age) % ZEN_SCREEN_PROBE_HISTORY_FRAMES;
+        m_uniforms.environment[age] = m_environmentHistory[side];
+        m_uniforms.orientation[age] = m_orientationHistory[side];
     }
-    const bool predictEnvironment = m_uniforms.localResponse != 0u && !reset && environmentChanged;
-    m_uniforms.layoutInfo.z       = uint32_t(predictEnvironment);
-    m_uniforms.layoutInfo.w       = m_uniforms.localResponse != 0u ? settings.probeSamplingPattern : 0u;
+    m_uniforms.layoutInfo.w = recordedHits ? settings.probeSamplingPattern : 0u;
     if (m_needsClear)
     {
         RecordClear(graph);
     }
     RDGBufferDesc buffer;
     buffer.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    buffer.name = "screen_probe_rays";
-    // Recorded hits are accumulated by the temporal integration, which leaves only each probe's change
-    // evidence here for the specular prefilter.
-    buffer.size              = uint64_t(count) * (recordedHits ? sizeof(Vec2) : ProbeTraceBytesPerProbe(m_useSpecular));
-    const RDGBuffer rays     = resources.CreateBuffer(buffer);
-    buffer.name              = "screen_probe_filtered";
-    buffer.size              = uint64_t(count) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);
-    const RDGBuffer filtered = resources.CreateBuffer(buffer);
-    buffer.name              = "screen_probe_horizontal";
-    buffer.size = uint64_t(count) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 4u * m_uniforms.layoutInfo.y) * sizeof(Vec4);
+    // Field-traced probes pack their samples here; recorded hits are accumulated by the temporal integration.
+    RDGBuffer rays;
+    if (!recordedHits)
+    {
+        buffer.name = "screen_probe_rays";
+        buffer.size = uint64_t(count) * ProbeTraceBytesPerProbe(m_useSpecular);
+        rays        = resources.CreateBuffer(buffer);
+    }
+    buffer.name                = "screen_probe_filtered";
+    buffer.size                = uint64_t(count) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);
+    const RDGBuffer filtered   = resources.CreateBuffer(buffer);
+    buffer.name                = "screen_probe_horizontal";
+    buffer.size                = uint64_t(count) * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS * sizeof(Vec4);
     const RDGBuffer horizontal = resources.CreateBuffer(buffer);
 
 
@@ -506,7 +499,6 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     proposal.SetShaderProgramName("ScreenProbeProposalSP");
     proposal.SetPassTag("ScreenProbeProposal");
     Bind(proposal, receiver, sampler);
-    cache.BindLighting(proposal);
     BindHistory(proposal, "ScreenProbeCDF", "PreviousScreenProbeCDF", m_cdf);
     proposal.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     Dispatch(graph, std::move(proposal), count);
@@ -556,37 +548,13 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         Dispatch(graph, std::move(trace), count);
     }
     RDGComputePassDesc integrate;
-    integrate.SetShaderProgramName(predictEnvironment               ? "ScreenProbeIntegrateSkySP"
-                                   : m_uniforms.localResponse != 0u ? "ScreenProbeIntegrateLocalSP"
-                                   : recordedHits                   ? "ScreenProbeIntegrateHitsSP"
-                                                                    : "ScreenProbeIntegrateSP");
+    integrate.SetShaderProgramName(recordedHits ? "ScreenProbeIntegrateHitsSP" : "ScreenProbeIntegrateSP");
     integrate.SetPassTag("ScreenProbeTemporal");
     Bind(integrate, receiver, sampler);
-    cache.BindLighting(integrate);
     integrate.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
-    if (recordedHits)
-    {
-        // The integration accumulates the shaded hits itself and writes the change evidence.
-        integrate.BindStorageBuffer("ScreenProbeHits", hits);
-        integrate.BindStorageBuffer("ScreenProbeRays", rays, RDGContentGuarantee::eFullWrite);
-    }
-    else
-    {
-        integrate.BindStorageBuffer("ScreenProbeRays", rays);
-    }
+    integrate.BindStorageBuffer(recordedHits ? "ScreenProbeHits" : "ScreenProbeRays", recordedHits ? hits : rays);
     Dispatch(graph, std::move(integrate), count);
-    if (m_uniforms.layoutInfo.y != 0u)
-    {
-        RDGComputePassDesc moving;
-        moving.SetShaderProgramName("ScreenProbeMovingSP");
-        moving.SetPassTag("ScreenProbeMoving");
-        Bind(moving, receiver, sampler);
-        cache.BindLighting(moving);
-        moving.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
-        moving.BindStorageBuffer("ScreenProbeHits", hits);
-        Dispatch(graph, std::move(moving), count);
-    }
-    if (m_uniforms.localResponse != 0u && settings.worldCacheSeed)
+    if (recordedHits && settings.worldCacheSeed)
     {
         RDGComputePassDesc prior;
         prior.SetShaderProgramName(NameID(fmt::format("ScreenProbePrior{}SP", bits)));
@@ -603,9 +571,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     for (uint32_t axis = 0; axis < 2; ++axis)
     {
         RDGComputePassDesc filter;
-        filter.SetShaderProgramName(m_uniforms.layoutInfo.y != 0
-                                        ? (axis == 0 ? "ScreenProbeMovingFilterSP" : "ScreenProbeMovingFilterVerticalSP")
-                                        : (axis == 0 ? "ScreenProbeFilterSP" : "ScreenProbeFilterVerticalSP"));
+        filter.SetShaderProgramName(axis == 0 ? "ScreenProbeFilterSP" : "ScreenProbeFilterVerticalSP");
         filter.SetPassTag(axis == 0 ? "ScreenProbeSpatialHorizontal" : "ScreenProbeSpatial");
         Bind(filter, receiver, sampler);
         if (axis != 0)
@@ -642,10 +608,8 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     if (m_useSpecular)
     {
         RDGComputePassDesc specular;
-        const bool         footprint  = m_uniforms.localResponse != 0u && settings.roughFootprintHistory;
-        const bool         staticHits = recordedHits && !predictEnvironment && !cache.HasMovingLights() && !footprint;
+        const bool         footprint = recordedHits && settings.roughFootprintHistory;
         specular.SetShaderProgramName(footprint      ? "ScreenProbeSpecularFootprintSP"
-                                      : staticHits   ? "ScreenProbeSpecularStaticSP"
                                       : recordedHits ? "ScreenProbeSpecularHitsSP"
                                                      : "ScreenProbeSpecularSP");
         specular.SetPassTag("ScreenProbePrefilter");
@@ -654,18 +618,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         voxelGI.BindLightingInputs(specular);
         specular.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
         BindHistory(specular, "ScreenProbeSpecular", "PreviousScreenProbeSpecular", m_specular);
-        if (recordedHits)
-        {
-            specular.BindStorageBuffer("ScreenProbeHits", hits);
-            if (staticHits)
-            {
-                specular.BindStorageBuffer("ScreenProbeRays", rays);
-            }
-        }
-        else
-        {
-            specular.BindStorageBuffer("ScreenProbeRays", rays);
-        }
+        specular.BindStorageBuffer(recordedHits ? "ScreenProbeHits" : "ScreenProbeRays", recordedHits ? hits : rays);
         Dispatch(graph, std::move(specular), count);
         buffer.name                         = "screen_probe_specular_filtered";
         buffer.size                         = uint64_t(count) * ZEN_SCREEN_PROBE_SPECULAR_TEXELS * 8u;
@@ -704,7 +657,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     m_gatheredDiffuse[1] = m_output[1];
     if (m_pixelHistory[0].guide != nullptr)
     {
-        RecordPixelHistory(voxelGI, scene, cache, receiver, sampler, filtered, reset || pixelReset);
+        RecordPixelHistory(voxelGI, scene, receiver, sampler, filtered, reset || pixelReset);
     }
     if (m_useSpecular)
     {

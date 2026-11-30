@@ -12,13 +12,16 @@ layout(local_size_x = 64) in;
 // the probe's horizon).
 shared vec4 cellValues[64];
 shared vec4 cellAxes[64];
-float       SpecularHistoryWeight(uint index)
+// The frames a probe has been observed, its maturity (screen_probe_integrate.glsl).
+float ProbeObservedFrames(uint index)
 {
-    float age = screenProbe.localResponse != 0u
-                  ? uintBitsToFloat(probeSpecularData[screenProbe.grid.w * ZEN_SCREEN_PROBE_ATLAS_CELLS + index].x)
-                  : min(probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 8u].z,
-                        probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 9u].z);
-    return max(age, 1.0);
+    return min(probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 8u].z,
+               probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 9u].z);
+}
+// The frames of history a probe's radiance atlas holds (screen_probe_prefilter.glsl).
+float SpecularHistoryWeight(uint index)
+{
+    return max(min(ProbeObservedFrames(index), kProbeHistoryFrames), 1.0);
 }
 // One reflection texel: the GGX lobe of its level around its reflect(-V,N) axis, integrated over the filtered
 // cells above the horizon. The weights are deterministic, so a lobe cannot hang on one sample.
@@ -75,7 +78,7 @@ void main()
         bool  upper = probe.position.w != 0.0 && dot(axis, probe.normal.xyz) > 0.0;
         vec4  value = vec4(0);
         float total = SpecularHistoryWeight(index);
-        float young = 1.0 - smoothstep(32.0, 192.0, total);
+        float young = 1.0 - smoothstep(32.0, 192.0, ProbeObservedFrames(index));
         if (upper)
         {
             uvec2 packed      = probeSpecularData[index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
@@ -133,7 +136,7 @@ void main()
             float level  = HybridLuminance(value.rgb);
             float scale  = ProbeSpatialOutlierScale(groupLuma, groupWeight, total, level, young);
             // A new probe on a thin feature can lack coplanar taps for the three-group check.
-            float isolated = ProbeIsolatedWindow(probe, young);
+            float isolated = young;
             if (isolated > 0.0 && nearestPeak >= 0.0 && min(min(groupWeight.x, groupWeight.y), groupWeight.z) <= .05 * total)
             {
                 scale = min(scale, mix(1.0, clamp(kIsolatedProbeSlack * nearestPeak / max(level, 1e-20), 0.0, 1.0), isolated));

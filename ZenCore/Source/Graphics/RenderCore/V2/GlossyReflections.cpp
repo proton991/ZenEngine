@@ -175,7 +175,7 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
     RDGResourceManager&    resources = *graph.GetResourceManager();
     const VoxelGISettings& settings  = voxelGI.GetSettings();
     m_uniforms.extent                = glm::uvec4(m_extent, m_valid && !reset ? 1u : 0u, 0u);
-    const bool dualHistory           = receiver.reflection.w == 2u && settings.glossySurfaceHistory;
+    const bool dualHistory           = settings.glossySurfaceHistory;
     m_uniforms.control               = Vec4(settings.temporal ? (dualHistory ? 2 : 1) : 0, settings.filter ? 1 : 0, .4f, .08f);
     RDGBufferDesc desc;
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
@@ -194,7 +194,8 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
     Bind(temporal, receiver, sampler, scene);
     temporal.BindStorageBuffer("GlossyRaw", raw);
     Dispatch(std::move(temporal), m_extent);
-    if (receiver.reflection.w == 2u && settings.temporal)
+    // The history keeps a constant window (glossy_reflection_temporal.comp); a neighbourhood clamp bounds its lag.
+    if (settings.temporal)
     {
         RDGComputePassDesc clamp;
         clamp.SetShaderProgramName("GlossyClampSP");

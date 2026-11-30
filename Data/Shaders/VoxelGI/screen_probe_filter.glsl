@@ -16,13 +16,8 @@ layout(std430, set = 1, binding = 99) writeonly buffer ScreenProbeClipped
     vec4 clippedProbeLighting[];
 };
 #endif
-#ifdef PROBE_MOVING_FILTER
-#    define PROBE_SIGNALS 3u
-#    define SignalValues  vec3
-#else
-#    define PROBE_SIGNALS 2u
-#    define SignalValues  vec2
-#endif
+#define PROBE_SIGNALS 2u
+#define SignalValues  vec2
 
 // Bit i selects a tile offset of magnitude i. At the minimum supported spacing
 // the 192-pixel footprint covers 24 tiles on each side.
@@ -47,11 +42,7 @@ uint ProbeFilterSupport(float radius, float age)
 }
 uint SignalStatistics(uint signal)
 {
-    return signal < 2u ? 8u + signal : kProbeMovingStatistics;
-}
-uint RawCoefficient(uint item)
-{
-    return item < 8u ? item : item + 4u;
+    return 8u + signal;
 }
 
 vec4 ProbeFilterInput(uint index, uint item)
@@ -59,11 +50,11 @@ vec4 ProbeFilterInput(uint index, uint item)
 #ifdef PROBE_FILTER_VERTICAL
     return horizontalLighting[index * (4u * PROBE_SIGNALS) + item];
 #else
-    return probeLighting[ProbeLightingAddress(index, RawCoefficient(item))];
+    return probeLighting[ProbeLightingAddress(index, item)];
 #endif
 }
 // The output coefficients for one scale per signal: normalized, and in the vertical pass with the normal
-// response separated from the anchor and the moving signal merged into the bounce.
+// response separated from the anchor.
 void ProbeFilterFinish(vec4         sums[4u * PROBE_SIGNALS],
                        SignalValues scale,
                        SignalValues total,
@@ -86,16 +77,6 @@ void ProbeFilterFinish(vec4         sums[4u * PROBE_SIGNALS],
         }
         finished[base + 3u] = anchor;
     }
-#if defined(PROBE_FILTER_VERTICAL) && defined(PROBE_MOVING_FILTER)
-    for (uint item = 0u; item < 4u; ++item)
-    {
-        finished[4u + item].rgb += finished[8u + item].rgb;
-        if (item != 3u)
-        {
-            finished[4u + item].w += finished[8u + item].w;
-        }
-    }
-#endif
 }
 layout(local_size_x = 64) in;
 void main()
@@ -126,31 +107,17 @@ void main()
 #ifdef PROBE_FILTER_VERTICAL
             // Gather needs the temporal moments before the spatial filter replaces their mean.
             vec4 raw            = statistics[signal];
-            gatherNoise[signal] = max(raw.w, raw.y - raw.x * raw.x) / max(raw.z, 1.0);
+            gatherNoise[signal] = max(raw.w, raw.y - raw.x * raw.x) / ProbeHistoryWindow(raw.z);
 #endif
-            total[signal]          = max(probeLighting[ProbeLightingAddress(index, RawCoefficient(signal * 4u + 3u))].w, 1.0);
+            total[signal]          = max(probeLighting[ProbeLightingAddress(index, signal * 4u + 3u)].w, 1.0);
             float centerLuma       = HybridLuminance(ProbeFilterInput(index, signal * 4u + 3u).rgb);
             statistics[signal].x   = centerLuma;
             groupWeight[0][signal] = total[signal];
             groupLuma[0][signal]   = centerLuma * total[signal];
         }
 #ifdef PROBE_FILTER_VERTICAL
-        float age = min(statistics[0].z, statistics[1].z), change = 0.0;
-        if (screenProbe.localResponse != 0u)
-        {
-            float sky    = unpackHalf2x16(floatBitsToUint(probeLighting[ProbeLightingAddress(index, kProbeSource)].x)).x;
-            float bounce = unpackHalf2x16(floatBitsToUint(probeLighting[ProbeLightingAddress(index, kProbeSource + 1u)].x)).x;
-            change       = max(sky, bounce);
-        }
-#    ifdef PROBE_MOVING_FILTER
-        gatherNoise.y += gatherNoise.z;
-        if (gatherNoise.z > 0.0)
-        {
-            age = min(age, statistics[2].z);
-        }
-        change = max(change, probeLighting[ProbeLightingAddress(index, kProbeMovingResponse)].x);
-#    endif
-        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(gatherNoise.xy, age, change);
+        float age                                                  = min(statistics[0].z, statistics[1].z);
+        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(gatherNoise.xy, age, 0.0);
 #endif
         for (uint item = 0u; item < 4u * PROBE_SIGNALS; ++item)
         {
@@ -168,44 +135,22 @@ void main()
             // samples accumulate instead of changing the image at an age threshold.
             SignalValues radii = clamp(512.0 * inversesqrt(max(sampleAge, SignalValues(1))), SignalValues(8), SignalValues(192))
                                / float(screenProbe.spacing);
-            float        radius = max(radii.x, radii.y);
-#ifdef PROBE_MOVING_FILTER
-            // A moving signal that stayed dark through a mature history needs no wider footprint. A young
-            // probe whose current rays missed a small lit patch still borrows from its lit neighbors.
-            vec4 movingHistory = probeLighting[ProbeLightingAddress(index, SignalStatistics(2u))];
-            if (movingHistory.x <= 0.0 && movingHistory.z >= 16.0)
-            {
-                radii.z = min(radii.z, 2.0);
-            }
-            radius = max(radius, radii.z);
-#endif
-            if (screenProbe.localResponse == 0u)
-            {
-                radii = SignalValues(radius);
-            }
-            float        cold   = 1.0 - smoothstep(1.5, 8.0, min(sampleAge.x, sampleAge.y));
-            int          reach  = min(int(ceil(radius)), 12);
-            SignalValues spread = .5 * (radii + 1.0) * (radii + 1.0);
-            // A sparse uniform stride can skip every tile next to a new receiver. Put the
-            // first three taps one tile apart while cold, distributing the spare width outside.
-            float extra      = max(radius - float(reach), 0.0);
-            float stride     = 1.0 + (1.0 - cold) * extra / float(reach);
-            float outer      = cold * extra / max(float(reach - 3), 1.0);
-            float coldSky    = screenProbe.localResponse == 0u ? cold : 1.0 - smoothstep(1.5, 8.0, sampleAge.x);
-            float skyFalloff = mix(.5, .10, coldSky);
-            uint  support[PROBE_SIGNALS];
-            bool  local    = screenProbe.localResponse != 0u;
-            uint  combined = 0u;
+            float        radius     = max(radii.x, radii.y);
+            SignalValues spread     = .5 * (radii + 1.0) * (radii + 1.0);
+            float        coldSky    = 1.0 - smoothstep(1.5, 8.0, sampleAge.x);
+            float        skyFalloff = mix(.5, .10, coldSky);
+            // Each signal's taps follow its own radius; a sparse stride spreads the outer ones (ProbeFilterSupport).
+            uint support[PROBE_SIGNALS];
+            uint combined = 0u;
             for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
             {
-                support[signal]  = local ? ProbeFilterSupport(radii[signal], sampleAge[signal]) : 0xffffffffu;
+                support[signal]  = ProbeFilterSupport(radii[signal], sampleAge[signal]);
                 combined        |= support[signal];
             }
-            int lastTap = local ? int(ceil(radius)) : reach;
+            int lastTap = int(ceil(radius));
             for (int tap = -lastTap; tap <= lastTap; ++tap)
             {
-                float distance = abs(float(tap));
-                int  offset = local ? tap : int(sign(float(tap)) * round(distance * stride + max(distance - 3.0, 0.0) * outer));
+                int  offset = tap;
                 uint bit    = 1u << uint(abs(offset));
                 if ((combined & bit) == 0u)
                 {
@@ -227,13 +172,12 @@ void main()
                         {
                             continue;
                         }
-                        if ((local || min(statistics[0].z, statistics[1].z) < 192.0) && abs(offset) <= 2 && other != index
-                            && adjacent.position.w != 0.0)
+                        if (abs(offset) <= 2 && other != index && adjacent.position.w != 0.0)
                         {
                             vec3 delta = ProbeNormalOffset(adjacent.normal.xyz, probe.normal.xyz);
                             for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
                             {
-                                if (local && (statistics[signal].z >= 192.0 || (support[signal] & bit) == 0u))
+                                if (statistics[signal].z >= 192.0 || (support[signal] & bit) == 0u)
                                 {
                                     continue;
                                 }
@@ -266,10 +210,10 @@ void main()
                                 {
                                     value[3][channel] += dot(value[channel].yzw, delta);
                                 }
-                                vec4  a = statistics[signal];
-                                vec4  b = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
-                                float variance =
-                                    max(a.w, a.y - a.x * a.x) / max(a.z, 1.0) + max(b.w, b.y - b.x * b.x) / max(b.z, 1.0);
+                                vec4  a          = statistics[signal];
+                                vec4  b          = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
+                                float variance   = max(a.w, a.y - a.x * a.x) / ProbeHistoryWindow(a.z)
+                                                 + max(b.w, b.y - b.x * b.x) / ProbeHistoryWindow(b.z);
                                 float difference = dot(value[3].rgb, vec3(.2126, .7152, .0722)) - a.x;
                                 // A fresh probe has few rays; a stable neighbor can have
                                 // thousands. Preserve resolved lighting edges while using that
@@ -278,7 +222,7 @@ void main()
                                 // resolve within a few frames and must not spread across sun shadows.
                                 // Full edge stopping from 32 sample frames: a later ramp kept newly
                                 // exposed probes blurred across lighting edges for over two seconds.
-                                float batches = probeLighting[ProbeLightingAddress(other, RawCoefficient(signal * 4u + 3u))].w;
+                                float batches = probeLighting[ProbeLightingAddress(other, signal * 4u + 3u)].w;
                                 float confidence =
                                     clamp((min(sampleAge[signal], ProbeSampleAge(b.z, batches)) - 4.0) / 28.0, 0.0, 1.0);
                                 if (signal == 0u)
@@ -302,8 +246,8 @@ void main()
                                 {
                                     result[signal * 4u + item] += value[item] * weight;
                                 }
-                                int  ordinal = local ? sign(offset) * bitCount(support[signal] & (bit - 1u)) : tap;
-                                uint group   = uint(ordinal + 24) % 3u;
+                                int  ordinal                = sign(offset) * bitCount(support[signal] & (bit - 1u));
+                                uint group                  = uint(ordinal + 24) % 3u;
                                 groupWeight[group][signal] += weight;
                                 groupLuma[group][signal]   += (difference + a.x) * weight;
                                 total[signal]              += weight;
@@ -341,7 +285,7 @@ void main()
             // The interleaved test needs coplanar support, which a probe on a narrow face or thin
             // detail lacks: its one-frame estimate would otherwise reach the screen unfiltered.
             // Use adjacent probes as a ceiling while the isolated receiver is new.
-            float isolated = ProbeIsolatedWindow(probe, young);
+            float isolated = young;
             if (isolated > 0.0 && nearestPeak[signal] >= 0.0 && min(min(w.x, w.y), w.z) <= .05 * total[signal])
             {
                 float level   = HybridLuminance(result[item].rgb) / total[signal];
@@ -380,13 +324,8 @@ void main()
         // The spread recovers what clipping ordinary two- to four-fold tail samples removes; conserving a rare
         // spike would spread it into a wide halo. The limit scales a signal uniformly, so its clipped light is
         // (1 - scale) / scale times what it keeps. Hand out at most kProbeSpreadMaximumRatio times the kept light
-        // and drop the rest. The bounce output also carries the moving signal, so it uses the stronger clip.
-#    ifdef PROBE_MOVING_FILTER
-        vec2 outputScale = vec2(scale.x, min(scale.y, scale.z));
-#    else
-        vec2 outputScale = scale;
-#    endif
-        vec2 spreadable = min(vec2(1), kProbeSpreadMaximumRatio * outputScale / max(vec2(1) - outputScale, vec2(1e-20)));
+        // and drop the rest.
+        vec2 spreadable = min(vec2(1), kProbeSpreadMaximumRatio * scale / max(vec2(1) - scale, vec2(1e-20)));
         for (uint item = 0u; item < stride; ++item)
         {
             clippedProbeLighting[clippedBase + item] =

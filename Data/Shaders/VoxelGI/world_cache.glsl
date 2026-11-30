@@ -1,27 +1,27 @@
 #ifndef ZEN_WORLD_CACHE
 #define ZEN_WORLD_CACHE
-#include "world_surface_edits.glsl"
-// Six directional records of irradiance/pi. The optional seventh holds only the indirect part along
-// the cell's shading normal, which seeds disoccluded pixel histories (WorldIndirect).
-#define WORLD_SEED_RECORD   6u
-#define GI_CACHE_RECORDS    max(6u, worldCache.lightCount.y)
-#define WORLD_HAS_SEED      (GI_CACHE_RECORDS - worldCache.lightCount.w == 7u)
-#define WORLD_MOVING_RECORD (GI_CACHE_RECORDS - 1u)
+#include "world_cache_data.glsl"
+// Six directional records of indirect irradiance/pi (sky and bounce), then six of direct irradiance/pi from the scene's
+// lights. The optional last record holds only the indirect part along the cell's shading normal, which seeds
+// disoccluded pixel histories (WorldIndirect).
+#define WORLD_DIRECT_RECORD 6u
+#define WORLD_SEED_RECORD   12u
+#define GI_CACHE_RECORDS    max(12u, worldCache.lightCount.y)
+#define WORLD_HAS_SEED      (GI_CACHE_RECORDS == 13u)
 #include "../Common/gbuffer.glsl"
 #include "gi_radiance_cache.glsl"
+// A cell's indirect history is a running mean over at most giCache.limits.y resolves, Lumen's world-cache window
+// (MaxFramesAccumulated). Its direct light keeps at most kWorldDirectHistory resolves: it is one light sample per path
+// vertex, not a chain of bounces, so a short window costs little noise and lets the first bounce of any lighting change
+// arrive within a few frames, as Lumen's surface cache recomputes direct lighting instead of accumulating it. Nothing
+// tracks light changes.
+const uint kWorldDirectHistory = 4u;
 struct WorldCellState
 {
     uint samples;
     uint lastSample;
-    uint parentAge; // settled parent observations in the low byte, moving observations in the next, flags above
-    uint change;    // sum of normalized per-path evidence in kWorldScale units
-    uint response;  // FP16 held evidence and change published in the last resolved mean
+    uint parentAge; // resolves a new cell inherits with its parent's records
 };
-// parentAge flags (WorldHoldsEditedLight): light edits still on hold may have changed all of the cell's value, so
-// its next resolve keeps at most kWorldEditWindow observations; light they added may make up all of it, so the
-// resolve keeps exactly WorldAddedWindow.
-const uint kWorldEditTransition  = 1u << 16u;
-const uint kWorldAddedTransition = 1u << 17u;
 #ifdef GI_CACHE_WRITE
 layout(std430, set = 1, binding = 76) buffer WorldCacheCells
 #else
@@ -30,7 +30,6 @@ layout(std430, set = 1, binding = 76) readonly buffer WorldCacheCells
 {
     WorldCellState worldCells[];
 };
-#include "world_cache_lighting.glsl"
 // Bound spatial variation from inverse-square light sources. Camera distance
 // alone can put an entire bright reflector in one cell when seen across a room.
 int WorldLevel(vec3 position)
@@ -57,39 +56,29 @@ uint WorldFind(vec3 position, vec3 geometric, int level, ivec3 offset)
     ivec3 cell = ivec3(floor(position / CacheCellSize(level))) + offset;
     return CacheFind(CacheSpatialKey(cell, CacheNormalBin(geometric), level));
 }
-// A sparse cell may miss every sample during a light edit. Only read records resolved
-// since the last global change, including when a later local change has occurred.
-bool WorldHistoryUsable(uint slot)
-{
-    return slot != 0xffffffffu && worldCache.schedule.x - worldCells[slot].lastSample <= worldCache.schedule.x - lookupCounts.w;
-}
-uint WorldSampleInterval(uint slot)
-{
-    // A first observation has no stored light or visibility state to invalidate.
-    return slot != 0xffffffffu && cacheResolved[slot * GI_CACHE_RECORDS].z != 0u
-             ? worldCache.schedule.x - worldCells[slot].lastSample
-             : 0u;
-}
-vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found, out float change)
+vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found)
 {
     vec3 value = vec3(0);
     found      = false;
-    change     = 0.0;
-    if (WorldHistoryUsable(slot))
+    if (slot != 0xffffffffu)
     {
-        change = unpackHalf2x16(worldCells[slot].response).y;
         vec3 total[3], moment[3];
         vec3 ambient = vec3(1e30), axial = vec3(0);
         for (uint axis = 0u; axis < 3u; ++axis)
         {
-            uvec4 positive  = cacheResolved[slot * GI_CACHE_RECORDS + axis * 2u];
-            uvec4 negative  = cacheResolved[slot * GI_CACHE_RECORDS + axis * 2u + 1u];
-            vec3  a         = positive.z != 0u ? CacheUnpack(positive) : vec3(0);
-            vec3  b         = negative.z != 0u ? CacheUnpack(negative) : vec3(0);
-            found           = found || positive.z != 0u || negative.z != 0u;
-            total[axis]     = a + b;
-            moment[axis]    = a - b;
-            axial          += moment[axis] * geometric[axis];
+            // Each face's irradiance is its indirect record plus its direct record.
+            vec3 a = vec3(0), b = vec3(0);
+            for (uint set = 0u; set <= WORLD_DIRECT_RECORD; set += WORLD_DIRECT_RECORD)
+            {
+                uvec4 positive  = cacheResolved[slot * GI_CACHE_RECORDS + set + axis * 2u];
+                uvec4 negative  = cacheResolved[slot * GI_CACHE_RECORDS + set + axis * 2u + 1u];
+                a              += positive.z != 0u ? CacheUnpack(positive) : vec3(0);
+                b              += negative.z != 0u ? CacheUnpack(negative) : vec3(0);
+                found           = found || positive.z != 0u || negative.z != 0u;
+            }
+            total[axis]   = a + b;
+            moment[axis]  = a - b;
+            axial        += moment[axis] * geometric[axis];
             // The six face measurements bound the common uniform hemisphere.
             // A collimated component contributes nothing to its three opposite faces.
             float pa = .25 * (1.0 + geometric[axis]), pb = .25 * (1.0 - geometric[axis]);
@@ -118,39 +107,6 @@ vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found, out f
     }
     return max(value, vec3(0));
 }
-// A cell last resolved before edits took away light that may make up all of its value, net of light they added back,
-// still holds that light. Every reader takes it as missing until the cell's next resolve. A rarely sampled cell, such
-// as the inside of a lantern seen through its gaps, otherwise kept passing the removed light to probes and to other
-// cells for as long as no path reached it. Its readers keep their own histories: the change it reports is the one it
-// measured.
-bool WorldHoldsStaleRemovedLight(uint slot, vec3 position, vec3 value)
-{
-    bool stale = false;
-    // Without a removal on hold, no cell state is read.
-    if (editKindLog.x != 0u && responseLog.y - editKindLog.x < kWorldEditHold)
-    {
-        uint elapsed = responseLog.y - worldCells[slot].lastSample;
-        stale        = responseLog.y - editKindLog.x < elapsed
-                    && WorldChangedIrradiance(position, worldCache.lightCount.w != 0u, elapsed).z
-                           >= dot(value, vec3(.2126, .7152, .0722));
-    }
-    return stale;
-}
-#ifdef WORLD_CACHE_UPDATE
-// For this many frames after an edit takes light away, the cache's own paths also read a resolved cell that the
-// removed light (net of light added back) may make up as missing, and light that vertex directly instead. Cells read
-// each other's stale bounce, so through that feedback the removed light drained over window / (1 - loop gain)
-// resolves instead of about one window. Screen probes and every other reader keep reading resolved cells, which drain
-// through their windows.
-const uint kWorldRemovalCut = 24u;
-bool       WorldFeedsRemovedLight(uint slot, vec3 position, vec3 value)
-{
-    return WorldHoldsStaleRemovedLight(slot, position, value)
-        || (editKindLog.x != 0u && responseLog.y - editKindLog.x < kWorldRemovalCut
-            && WorldChangedIrradiance(position, worldCache.lightCount.w != 0u, kWorldEditHold).z
-                   >= dot(value, vec3(.2126, .7152, .0722)));
-}
-#endif
 // Reconstruct incoming radiance on the surface before it enters another bounce.
 // A cell stores an area mean; nearest-cell feedback broadcasts the noise of
 // one record to every path that lands anywhere in that footprint.
@@ -158,14 +114,13 @@ bool       WorldFeedsRemovedLight(uint slot, vec3 position, vec3 value)
 // expected value is the bilinear reconstruction. A neighbor costs up to four
 // hash probes; this way a path pays for at most one instead of three.
 // A missing neighbor's weight stays with the center cell.
-vec3 WorldSurfaceIrradiance(vec3        position,
-                            vec3        geometric,
-                            vec3        normal,
-                            int         level,
-                            vec3        centerValue,
-                            vec2        selection,
-                            inout float change,
-                            inout uint  sampledSlot)
+vec3 WorldSurfaceIrradiance(vec3       position,
+                            vec3       geometric,
+                            vec3       normal,
+                            int        level,
+                            vec3       centerValue,
+                            vec2       selection,
+                            inout uint sampledSlot)
 {
     float size = CacheCellSize(level);
     vec3  grid = position / size;
@@ -183,18 +138,11 @@ vec3 WorldSurfaceIrradiance(vec3        position,
         // Intersect this receiver's tangent plane with the neighboring column.
         vec2 shift = vec2(offset[x], offset[y]) - phase;
         offset[z]  = int(floor(fract(grid[z]) - dot(vec2(geometric[x], geometric[y]), shift) / geometric[z]));
-        bool  found;
-        float neighborChange;
-        uint  neighbor   = WorldFind(position, geometric, level, offset);
-        vec3  irradiance = WorldEvaluate(neighbor, geometric, normal, found, neighborChange);
-#ifdef WORLD_CACHE_UPDATE
-        found = found && !WorldFeedsRemovedLight(neighbor, position, irradiance);
-#else
-        found = found && !WorldHoldsStaleRemovedLight(neighbor, position, irradiance);
-#endif
-        sampledSlot = found ? neighbor : sampledSlot;
-        change      = found ? neighborChange : change;
-        value       = found ? irradiance : centerValue;
+        bool found;
+        uint neighbor   = WorldFind(position, geometric, level, offset);
+        vec3 irradiance = WorldEvaluate(neighbor, geometric, normal, found);
+        sampledSlot     = found ? neighbor : sampledSlot;
+        value           = found ? irradiance : centerValue;
     }
     return value;
 }
@@ -203,66 +151,37 @@ vec2 WorldFeedbackSelection(uint seed)
 {
     return vec2(uvec2(HybridHash(seed ^ 0x7f4a7c15u), HybridHash(seed ^ 0x94d049bbu)) >> 8u) / 16777216.0;
 }
-vec3 WorldLookup(vec3      position,
-                 vec3      geometric,
-                 vec3      normal,
-                 bool      feedback,
-                 vec2      selection,
-                 out bool  found,
-                 out bool  usable,
-                 out float change,
-                 out uint  sampledSlot)
+// `found`: the receiver's own cell has a record. `usable`: it or its parent has one.
+vec3 WorldLookup(vec3     position,
+                 vec3     geometric,
+                 vec3     normal,
+                 bool     feedback,
+                 vec2     selection,
+                 out bool found,
+                 out bool usable,
+                 out uint sampledSlot)
 {
     int  level  = WorldLevel(position);
     uint slot   = WorldFind(position, geometric, level, ivec3(0));
-    vec3 value  = WorldEvaluate(slot, geometric, normal, found, change);
+    vec3 value  = WorldEvaluate(slot, geometric, normal, found);
     sampledSlot = slot;
     usable      = found;
-#ifdef WORLD_CACHE_UPDATE
-    usable = usable && !WorldFeedsRemovedLight(slot, position, value);
-#else
-    usable = usable && !WorldHoldsStaleRemovedLight(slot, position, value);
-#endif
-    if (usable && feedback && giCache.grid.z > 0.0)
+    if (found && feedback && giCache.grid.z > 0.0)
     {
-        value = WorldSurfaceIrradiance(position, geometric, normal, level, value, selection, change, sampledSlot);
+        value = WorldSurfaceIrradiance(position, geometric, normal, level, value, selection, sampledSlot);
     }
     if (!found)
     {
         uint parent = WorldFind(position, geometric, level + 1, ivec3(0));
         sampledSlot = parent;
-        value       = WorldEvaluate(parent, geometric, normal, usable, change);
-        // Preserve the exact-cell outcome for diagnostics.
-#ifdef WORLD_CACHE_UPDATE
-        usable = usable && !WorldFeedsRemovedLight(parent, position, value);
-#else
-        usable = usable && !WorldHoldsStaleRemovedLight(parent, position, value);
-#endif
-    }
-    if (feedback && usable)
-    {
-        // Feedback carries the uncertainty still present upstream. Screen and glossy receivers
-        // see the fraction that has reached the published mean, including signed corrections.
-        change = unpackHalf2x16(worldCells[sampledSlot].response).x;
+        value       = WorldEvaluate(parent, geometric, normal, usable);
     }
     return value;
 }
-vec3 WorldLookup(vec3      position,
-                 vec3      geometric,
-                 vec3      normal,
-                 bool      feedback,
-                 vec2      selection,
-                 out bool  found,
-                 out bool  usable,
-                 out float change)
-{
-    uint sampledSlot;
-    return WorldLookup(position, geometric, normal, feedback, selection, found, usable, change, sampledSlot);
-}
 vec3 WorldLookup(vec3 position, vec3 geometric, vec3 normal, bool feedback, vec2 selection, out bool found, out bool usable)
 {
-    float change;
-    return WorldLookup(position, geometric, normal, feedback, selection, found, usable, change);
+    uint sampledSlot;
+    return WorldLookup(position, geometric, normal, feedback, selection, found, usable, sampledSlot);
 }
 vec3 WorldLookup(vec3 position, vec3 geometric, vec3 normal, out bool found, out bool usable)
 {
@@ -277,28 +196,6 @@ vec3 WorldLookup(vec3 position, vec3 geometric, vec3 normal)
 {
     bool found;
     return WorldLookup(position, geometric, normal, found);
-}
-bool WorldReadMoving(uint slot, out vec3 value)
-{
-    value = vec3(0);
-    if (!WorldHistoryUsable(slot) || !WorldMovingHistoryComplete(worldCache.schedule.x - worldCells[slot].lastSample))
-    {
-        return false;
-    }
-    uvec4 record = cacheResolved[slot * GI_CACHE_RECORDS + WORLD_MOVING_RECORD];
-    value        = CacheUnpack(record);
-    return record.z != 0u;
-}
-vec3 WorldMovingIndirect(vec3 position, vec3 geometric, uint slot, bool fine)
-{
-    // The settled lookup already selected the surface cell, including its bilinear feedback tap.
-    vec3 value;
-    if (!WorldReadMoving(slot, value) && fine)
-    {
-        uint parent = WorldFind(position, geometric, WorldLevel(position) + 1, ivec3(0));
-        WorldReadMoving(parent, value);
-    }
-    return value;
 }
 #ifdef WRC_LIGHTING_WRITE
 // One in 64 first-hit probe samples across the hardware and field traversal paths.
@@ -342,7 +239,7 @@ bool WorldIndirect(vec3 position, vec3 geometric, vec3 normal, uint minimumUpdat
         for (int offset = 0; offset < 2 && !found; ++offset)
         {
             uint slot = WorldFind(position, geometric, level + offset, ivec3(0));
-            if (WorldHistoryUsable(slot) && unpackHalf2x16(worldCells[slot].response).x < .05)
+            if (slot != 0xffffffffu)
             {
                 uvec4 record = cacheResolved[slot * GI_CACHE_RECORDS + WORLD_SEED_RECORD];
                 found        = record.z >= minimumUpdates;

@@ -142,10 +142,6 @@ public:
     {
         return m_rawBounce;
     }
-    bool HasMovingLightHistory() const
-    {
-        return m_worldCache.HasMovingLights();
-    }
     uint32_t GetWorldCacheCapacity() const
     {
         return m_worldCache.GetCapacity();
@@ -311,9 +307,8 @@ private:
     bool                      m_previousGuideWritten{false};
     bool                      m_recordedGuideWritten{false};
     glm::uvec2                m_extent{0};
-    uint64_t                  m_geometry{0}, m_environment{0}, m_environmentTexture{0}, m_surface{0}, m_lighting{0};
+    uint64_t                  m_geometry{0}, m_environment{0}, m_environmentTexture{0}, m_surface{0};
     uint64_t                  m_radianceGeneration{0}, m_recordedRadianceGeneration{0};
-    uint32_t                  m_bounceResponsiveFrames{0}; // Shared responsive window for both hit-radiance signals.
     uint32_t                  m_frame{0}, m_current{0};
     bool                      m_valid{false}, m_prepared{false}, m_recorded{false};
     const char*               m_resetReason{"initial"};
@@ -321,6 +316,5 @@ private:
     // Recording may invalidate history for changed settings without consuming it.
     bool        m_preparedHistoryValid{false};
     const char* m_preparedResetReason{"initial"};
-    uint32_t    m_preparedResponsiveFrames{0};
 };
 } // namespace zen::rc

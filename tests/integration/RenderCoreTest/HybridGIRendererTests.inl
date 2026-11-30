@@ -85,7 +85,7 @@ TEST(HybridGIRenderer, SkyLightNeedsEnvironmentLightingAndALitEnvironment)
     EXPECT_FALSE(HybridGIRenderer::HasSkyLight(settings, scene));
 }
 
-TEST_F(RenderCoreTest, ReSTIRHistoriesFollowLightingRevisionsAndDeclinedModeChanges)
+TEST_F(RenderCoreTest, ReSTIRHistoriesSurviveLightEditsAndFollowDeclinedModeChanges)
 {
     rhi->info.rayQuery              = {true, true, true, true, true, 256, 1024, 1024, 1024};
     rhi->info.maxStorageBufferRange = UINT32_MAX;
@@ -177,7 +177,9 @@ TEST_F(RenderCoreTest, ReSTIRHistoriesFollowLightingRevisionsAndDeclinedModeChan
                 {
                     HybridGIUniformData uniforms;
                     std::memcpy(&uniforms, rhi->graphics.values[i].data(), sizeof(uniforms));
-                    const uint32_t valid = frame == 1 || frame == 3 || frame == 7 || frame == 9 || frame == 12 ? 1u : 0u;
+                    // The light moved on frame 2 keeps every history: edits fade through the constant windows.
+                    const uint32_t valid =
+                        frame == 1 || frame == 2 || frame == 3 || frame == 7 || frame == 9 || frame == 12 ? 1u : 0u;
                     EXPECT_EQ(uniforms.bounce.y, valid);
                     EXPECT_EQ(uniforms.reflection.y, valid);
                     EXPECT_EQ(uniforms.reservoir.x, frame == 14 ? 0u : 3u);
@@ -471,7 +473,8 @@ TEST_F(RenderCoreTest, HybridHistoriesPublishOnlySuccessfulFramesAndResizePerVie
                         // None of them touches sky.
                         EXPECT_EQ(uniforms.sampling.w, settingsReset ? 0u : 1u);
                         EXPECT_EQ(uniforms.bounce.y, frame == 11 || settingsReset ? 0u : 1u);
-                        EXPECT_EQ(uniforms.bounce.z, 1u);
+                        // No responsive window follows a radiance change: the histories keep their constant length.
+                        EXPECT_EQ(uniforms.bounce.z, 0u);
                         // Only the reference mean measures the change between the caches, and no
                         // injection happens during it.
                         EXPECT_EQ(uniforms.bounce.w, 0u);

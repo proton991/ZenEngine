@@ -628,17 +628,6 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "WorldCacheLightingSP", "VoxelGI/world_cache_lighting.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClearSP", "VoxelGI/glossy_reflection_clear.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyTemporalSP", "VoxelGI/glossy_reflection_temporal.comp.spv"));
-    StoreProgram(ZEN_NEW()
-                     ComputeFileSP(pRenderDevice, "ScreenProbeMovingFilterSP", "VoxelGI/screen_probe_filter_moving.comp.spv"));
-    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeMovingFilterVerticalSP",
-                                         "VoxelGI/screen_probe_filter_moving_vertical.comp.spv"));
-    StoreProgram(
-        ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularStaticSP", "VoxelGI/screen_probe_specular_static.comp.spv"));
-    StoreProgram(
-        ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeIntegrateLocalSP", "VoxelGI/screen_probe_integrate_local.comp.spv"));
-    StoreProgram(ZEN_NEW()
-                     ComputeFileSP(pRenderDevice, "ScreenProbeIntegrateSkySP", "VoxelGI/screen_probe_integrate_sky.comp.spv"));
-    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeMovingSP", "VoxelGI/screen_probe_moving.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClampSP", "VoxelGI/glossy_reflection_clamp.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterSP", "VoxelGI/glossy_reflection_filter.comp.spv"));
     StoreProgram(ZEN_NEW()

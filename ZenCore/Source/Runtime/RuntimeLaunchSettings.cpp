@@ -101,7 +101,7 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("probeSamplingPattern", value.probeSamplingPattern, false);
     archive.Field("glossySurfaceHistory", value.glossySurfaceHistory, false);
     archive.Field("roughFootprintHistory", value.roughFootprintHistory, false);
-    archive.Field("localHistoryResponse", value.localHistoryResponse, false);
+    archive.LegacyField("localHistoryResponse");
     archive.Field("worldCacheSeed", value.worldCacheSeed, false);
     archive.Field("worldCacheTileSize", value.worldCacheTileSize, false);
     archive.Field("worldCacheHistory", value.worldCacheHistory, false);

@@ -53,20 +53,21 @@ struct VoxelGISettings
     // The GI denoiser (GIDenoise passes) always runs outside reference diagnostics. Off skips its
     // three spatial a-trous passes and the output stabilizer; temporal accumulation and history
     // fix still run.
-    bool filter{true};
-    bool radianceCache{false};        // Experimental HW secondary-hit cache; exact shading at zero capacity.
-    bool nativeProbeBenchmark{false}; // Diagnostic: 64 cache-only rays per 16x16 tile, plus 25% extra probes.
-    bool worldRadianceCache{false};   // Directional multi-bounce cache; retained pixel GI stays available for comparison.
-    bool worldCacheFeedback{true};    // Disable only for matching the one-bounce reference contract.
-    // HW RT probes shorten history only where measured lighting changed (global: every change resets all).
-    bool     localHistoryResponse{true};
-    uint32_t probeSamplingPattern{0}; // World anchor, current screen tile, or retained birth tile.
+    bool     filter{true};
+    bool     radianceCache{false};        // Experimental HW secondary-hit cache; exact shading at zero capacity.
+    bool     nativeProbeBenchmark{false}; // Diagnostic: 64 cache-only rays per 16x16 tile, plus 25% extra probes.
+    bool     worldRadianceCache{false};   // Directional multi-bounce cache; retained pixel GI stays available for comparison.
+    bool     worldCacheFeedback{true};    // Disable only for matching the one-bounce reference contract.
+    uint32_t probeSamplingPattern{0};     // World anchor, current screen tile, or retained birth tile.
     bool     glossySurfaceHistory{false};
     bool     roughFootprintHistory{false};
     // One additional indirect record per cell seeds new pixel or experimental probe histories.
     bool     worldCacheSeed{false};
     uint32_t worldCacheTileSize{8};
-    uint32_t worldCacheHistory{128};
+    // Resolves a cell's indirect running mean keeps. Lumen keeps 16 (MaxFramesAccumulated); 8 drains light that
+    // circulates between cells twice as fast after a large edit, with no measured image flicker cost
+    // (Doc/HybridGI/LumenHistories.md). Light edits fade through it; nothing shortens or resets it.
+    uint32_t worldCacheHistory{8};
     uint32_t worldCacheUnusedFrames{240};
     bool     screenProbeGI{false}; // Native-resolution gather from world-anchored screen probes.
     // RT-pipeline direct shadows from a 4x4 coarse grid, with exact rays where neighbours disagree.

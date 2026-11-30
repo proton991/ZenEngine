@@ -134,7 +134,8 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             "WorldCacheResolve, ScreenProbePlacement, ScreenProbeAdaptive, ScreenProbeProposal, "
             "ScreenProbeTrace, ScreenProbeTemporal, ScreenProbeSpatialHorizontal, ScreenProbeSpatial, ScreenProbeSpread, "
             "ScreenProbePrefilter, "
-            "ScreenProbeSpecularSpatial, GlossyTrace, GlossyTemporal, GlossyHistoryFix, GlossySpatial, ScreenProbeGather, "
+            "ScreenProbeSpecularSpatial, GlossyTrace, GlossyTemporal, GlossyClamp, GlossyHistoryFix, GlossySpatial, "
+            "ScreenProbeGather, "
             "ScreenProbeHistory, GlossyUncovered, ";
         std::string fillHardware = "WorldCacheLighting, WorldCacheStart, ", fillField = fillHardware;
         for (uint32_t bounce = 0; bounce < 4; ++bounce)
@@ -159,8 +160,9 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
         const bool        budgetAvailable     = device->GetGPUMemoryStats().budgetAvailable;
         for (uint32_t tier = 0; tier < 13; ++tier)
         {
-            const bool local = tier == 12;
-            if (local)
+            // A movable light is an ordinary light for GI; the seed record adds the new-probe prior pass.
+            const bool seeded = tier == 12;
+            if (seeded)
             {
                 light.movable = true;
                 ASSERT_TRUE(fixture.scene->GetLights().Update(lightId, light));
@@ -184,9 +186,8 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             settings.cone.worldRadianceCache     = native || pixelWorldCache;
             settings.cone.screenProbeGI          = native;
             settings.cone.temporal               = temporal;
-            settings.cone.localHistoryResponse   = local;
-            settings.cone.worldCacheSeed         = local;
-            settings.cone.glossySurfaceHistory   = local;
+            settings.cone.worldCacheSeed         = seeded;
+            settings.cone.glossySurfaceHistory   = seeded;
             settings.cone.specularOcclusion      = !diffuseOnly;
             settings.cone.environmentLighting    = !noSky;
             settings.cone.restirGI               = hardware;
@@ -275,14 +276,14 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 EXPECT_EQ(hybrid->GetWorldCacheCapacity() != 0u, budgetAvailable);
                 EXPECT_EQ(hybrid->GetScreenProbeCount(), 0u);
             }
-            if (local)
+            if (seeded)
             {
-                expected.insert(expected.find("ScreenProbeSpatialHorizontal"), "ScreenProbeMoving, ScreenProbePrior, ");
-                expected.insert(expected.find("GlossyHistoryFix"), "GlossyClamp, ");
+                expected.insert(expected.find("ScreenProbeSpatialHorizontal"), "ScreenProbePrior, ");
             }
             if (!temporal)
             {
                 expected.erase(expected.find("ScreenProbeHistory, "), std::string_view("ScreenProbeHistory, ").size());
+                expected.erase(expected.find("GlossyClamp, "), std::string_view("GlossyClamp, ").size());
                 if (expected.find("ScreenProbeSkySources, ") != std::string::npos)
                 {
                     expected.erase(expected.find("ScreenProbeSkySources, "),

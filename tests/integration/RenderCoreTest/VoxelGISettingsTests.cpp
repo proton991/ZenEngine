@@ -123,13 +123,14 @@ TEST(VoxelGIRuntimeSettings, LoadsHybridControlsTransactionally)
 {
     std::istringstream     stream("voxel_gi_samples=4\nvoxel_gi_history_frames=64\nvoxel_gi_ray_provider=hardware\n"
                                   "voxel_gi_temporal=false\nvoxel_gi_filter=false\nvoxel_gi_specular_occlusion=false\n"
-                                  "voxel_gi_reflections=false\nvoxel_gi_rt_shadows=false\nvoxel_gi_history_response=local\n");
+                                  "voxel_gi_reflections=false\nvoxel_gi_rt_shadows=false\n"
+                                  // Removed key: configs written before the constant history windows still load.
+                                  "voxel_gi_history_response=global\n");
     platform::ConfigLoader config(stream);
     VoxelGIRuntimeSettings settings;
     ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings));
     EXPECT_EQ(settings.cone.samples, 4u);
     EXPECT_EQ(settings.cone.historyFrames, 64u);
-    EXPECT_TRUE(settings.cone.localHistoryResponse);
     EXPECT_EQ(settings.cone.rayProvider, VoxelGISettings::RayProvider::Hardware);
     EXPECT_FALSE(settings.cone.temporal);
     EXPECT_FALSE(settings.cone.filter);
@@ -663,6 +664,8 @@ TEST(VoxelGIRuntimeSettings, OptionTableNamesAreUniqueAndFound)
     EXPECT_STREQ(FindGIConfigArgument("voxel-resolution")->key, "voxel_resolution");
     EXPECT_EQ(FindGIConfigArgument("mode"), nullptr);
     EXPECT_EQ(FindGIConfigArgument("rt-shadows"), nullptr);
+    // A removed option's argument still parses, so old command lines run.
+    EXPECT_STREQ(FindGIConfigArgument("history-response")->key, "voxel_gi_history_response");
 }
 
 TEST(VoxelGIRuntimeSettings, SavingReplacesOnlyTheGIOptionsOfAnEngineConfig)
@@ -671,7 +674,7 @@ TEST(VoxelGIRuntimeSettings, SavingReplacesOnlyTheGIOptionsOfAnEngineConfig)
     ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings));
     const std::string before = "model_base_path=Models\n# GI below\nvoxel_gi_enabled=true\nvoxel_gi_preset=balanced\n"
                                "# voxel_gi_backend=auto\nvoxel_gi_rt_shadows=false\nenvironment_intensity=1.0\n"
-                               "voxel_gi_mode=per-pixel\n";
+                               "voxel_gi_mode=per-pixel\nvoxel_gi_history_response=global\n";
     const std::string after  = UpdateGIConfigText(before, settings, true);
     EXPECT_EQ(after, "model_base_path=Models\n# GI below\n" + FormatGIConfig(settings, true)
                          + "# voxel_gi_backend=auto\nenvironment_intensity=1.0\n");

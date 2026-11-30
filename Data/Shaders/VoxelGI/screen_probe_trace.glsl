@@ -358,11 +358,11 @@ void main()
 }
 #elif defined(SCREEN_PROBE_TRACE_HITS)
 // Probes integrate the residual environment when per-pixel rays light the source tiles.
-vec3 ProbeMissRadiance(vec3 direction, bool valid, uint age)
+vec3 ProbeMissRadiance(vec3 direction, bool valid)
 {
     bool source        = false;
-    vec4 env           = screenProbe.environment[age];
-    vec3 cubeDirection = EnvironmentDirection(direction, env.y, screenProbe.orientation[age]);
+    vec4 env           = screenProbe.environment[0];
+    vec3 cubeDirection = EnvironmentDirection(direction, env.y, screenProbe.orientation[0]);
     if (env.z != 0.0)
     {
         uint  face;
@@ -400,28 +400,13 @@ void main()
             }
             else
             {
-                vec3 current = ProbeMissRadiance(direction, hit.valid, 0u);
-                ProbeWriteResolved(address, current, false, hit.valid);
-                uint past = ProbePastEnvironment(probe);
-                if (WorldSurfaceChanged(probe.position.xyz, direction, 1e20, 0xffffffffu, max(1u, past)))
-                {
-                    probeHits[address] |= 255u << 8u;
-                }
-                if (ProbeNeedsSkyDelta(past))
-                {
-                    probeHits[address]      |= kHitSkyDelta;
-                    probeHits[address + 1u]  = ProbePackRGBE(current);
-                    probeHits[address + 2u] =
-                        HybridPackSignedRGBE(current - ProbeSkyScale(past) * ProbeMissRadiance(direction, hit.valid, past));
-                }
+                ProbeWriteResolved(address, ProbeMissRadiance(direction, hit.valid), false, hit.valid);
             }
         }
     }
 }
 #elif defined(SCREEN_PROBE_SHADE_HITS)
 #    include "ray_hit_bounce.glsl"
-#    include "moving_light.glsl"
-#    include "world_light_response.glsl"
 // Shade recorded first hits from the world cache. A cold hit receives one sampled direct-light evaluation.
 void main()
 {
@@ -444,87 +429,19 @@ void main()
         Material material = LoadRayHitMaterial(triangle.z);
         vec3     emission;
         // Probe rays carry ray flag 1, so their hits shade with the interpolated vertex normal.
-        bool  flipped;
-        vec3  normal = RayHitVertexNormal(hit, vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics), flipped);
-        vec4  cacheNormal;
-        vec3  reflectance = RayHitBounceReflectance(hit, material, normal, -sampleRay.xyz, emission, cacheNormal);
-        bool  found, usable;
-        float change;
-        uint  sampledSlot;
-        vec3  diffuse =
-            WorldLookup(hit.position, hit.normal, cacheNormal.xyz, false, vec2(0), found, usable, change, sampledSlot);
-        ScreenProbe probe            = probes[index];
-        uint        previousInterval = max(1u, ProbePastEnvironment(probe));
-        float       confidence       = 1.0;
-        if (screenProbe.localResponse != 0u)
-        {
-            if (usable)
-            {
-                vec3  delta;
-                float stale = WorldLightResponse(worldCache.schedule.x - worldCells[sampledSlot].lastSample, hit.position,
-                                                 hit.normal, diffuse, 0xffffffffu, delta);
-                // Staleness lowers trust in the current sample. Only newly observed changes
-                // can shorten this probe's history again; a sparse cell can be read for many frames.
-                float uncertainty = max(change, stale);
-                if (worldCache.schedule.x - worldCells[sampledSlot].lastSample >= previousInterval)
-                {
-                    change = 0.0;
-                }
-                if (worldCache.schedule.x - responseLog.x < previousInterval)
-                {
-                    change = max(change, stale);
-                }
-                diffuse = max(vec3(0), diffuse + delta);
-                if (uncertainty > .005)
-                {
-                    float updates = float(cacheResolved[sampledSlot * GI_CACHE_RECORDS].w);
-                    confidence    = max(.125, min(1.0, updates / 16.0) * (1.0 - .75 * stale));
-                }
-            }
-        }
-        diffuse   *= cacheNormal.w;
-        uint seed  = ProbePathSeed(ProbeAnchorSeed(probes[index]), ray, batch);
+        bool flipped;
+        vec3 normal = RayHitVertexNormal(hit, vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics), flipped);
+        vec4 cacheNormal;
+        vec3 reflectance = RayHitBounceReflectance(hit, material, normal, -sampleRay.xyz, emission, cacheNormal);
+        bool found, usable;
+        vec3 diffuse = WorldLookup(hit.position, hit.normal, cacheNormal.xyz, false, vec2(0), found, usable) * cacheNormal.w;
+        uint seed    = ProbePathSeed(ProbeAnchorSeed(probes[index]), ray, batch);
         if (!usable)
         {
-            diffuse = WorldMissDiffuse(hit, normal, seed, screenProbe.layoutInfo.y != 0u);
+            diffuse = WorldMissDiffuse(hit, normal, seed);
         }
         WorldCountProbe(seed, hit.position, hit.normal, found, usable);
         ProbeWriteResolved(address, emission + reflectance * diffuse, true, true);
-        if (WorldSurfaceChanged(probe.position.xyz, sampleRay.xyz, distance(probe.position.xyz, hit.position), triangle.z,
-                                previousInterval))
-        {
-            change = 1.0;
-        }
-        probeHits[address] |= (uint(round(change * 255.0)) << 8u) | (uint(round((1.0 - confidence) * 255.0)) << 16u);
-        if (screenProbe.layoutInfo.y != 0u)
-        {
-            vec3 cachedMoving = WorldMovingIndirect(hit.position, hit.normal, sampledSlot, found);
-            vec3 moving       = cachedMoving;
-            vec3 delta        = vec3(0);
-            uint batchCount   = ProbeScheduledBatches(index);
-            // Cold probe batches occupy disjoint strata. Select one uniformly so the single
-            // live shadow observation covers the whole hemisphere, including on a new probe.
-            uint movingBatch =
-                HybridHash(ProbeAnchorSeed(probe) ^ HybridHash(ray) ^ HybridHash(hybrid.sampling.x)) % batchCount;
-            if (batch == movingBatch)
-            {
-                float batches = float(batchCount);
-                moving +=
-                    batches * MovingLighting(hit.position, hit.normal, normal, max(1u, ProbePastEnvironment(probe)), delta);
-                delta *= batches;
-            }
-            vec3 movingRadiance = reflectance * moving;
-            vec3 movingChange   = reflectance * delta;
-            if (any(greaterThan(movingRadiance, vec3(0.0))) || any(notEqual(movingChange, vec3(0.0))))
-            {
-                // Bits 24-31 hold the share of the cache's moving record, which has no same-ray prediction.
-                float cached        = HybridLuminance(reflectance * cachedMoving) / max(HybridLuminance(movingRadiance), 1e-20);
-                probeHits[address] |= kHitMoving | (uint(round(clamp(cached, 0.0, 1.0) * 255.0)) << 24u);
-                probeHits[address + 1u] = ProbePackRGBE(emission + reflectance * diffuse);
-                probeHits[address + 2u] = ProbePackRGBE(movingRadiance);
-                probeHits[address + 3u] = HybridPackSignedRGBE(movingChange);
-            }
-        }
     }
 }
 #else

@@ -207,21 +207,20 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadBool("voxel_gi_native_probe_benchmark", settings.nativeProbeBenchmark);
     valid &= config.ReadBool("voxel_gi_world_radiance_cache", settings.worldRadianceCache);
     valid &= config.ReadBool("voxel_gi_world_cache_feedback", settings.worldCacheFeedback);
-    const std::string response =
-        config.GetString("voxel_gi_history_response", settings.localHistoryResponse ? "local" : "global");
-    valid                         &= response == "local" || response == "global";
-    settings.localHistoryResponse  = response == "local";
-    valid                         &= config.ReadBool("voxel_gi_world_cache_seed", settings.worldCacheSeed);
-    valid                         &= config.ReadNumber("voxel_gi_world_cache_tile_size", settings.worldCacheTileSize);
-    valid                         &= config.ReadNumber("voxel_gi_world_cache_history", settings.worldCacheHistory);
-    valid                         &= config.ReadNumber("voxel_gi_world_cache_unused_frames", settings.worldCacheUnusedFrames);
-    valid                         &= config.ReadBool("voxel_gi_screen_probes", settings.screenProbeGI);
-    valid                         &= config.ReadBool("voxel_gi_native_shadow_reuse", settings.nativeShadowReuse);
-    valid                         &= config.ReadBool("voxel_gi_shadow_reuse", settings.shadowReuse);
-    valid                         &= config.ReadBool("voxel_gi_bicubic_history", settings.bicubicHistory);
-    valid                         &= config.ReadBool("voxel_gi_anti_firefly", settings.antiFirefly);
-    valid                         &= config.ReadBool("voxel_gi_footprint_receivers", settings.footprintReceivers);
-    valid                         &= config.ReadBool("voxel_gi_denoiser_validation", settings.denoiserValidation);
+    // Removed: every history keeps a constant window. Older configs still load.
+    const std::string response  = config.GetString("voxel_gi_history_response", "local");
+    valid                      &= response == "local" || response == "global";
+    valid                      &= config.ReadBool("voxel_gi_world_cache_seed", settings.worldCacheSeed);
+    valid                      &= config.ReadNumber("voxel_gi_world_cache_tile_size", settings.worldCacheTileSize);
+    valid                      &= config.ReadNumber("voxel_gi_world_cache_history", settings.worldCacheHistory);
+    valid                      &= config.ReadNumber("voxel_gi_world_cache_unused_frames", settings.worldCacheUnusedFrames);
+    valid                      &= config.ReadBool("voxel_gi_screen_probes", settings.screenProbeGI);
+    valid                      &= config.ReadBool("voxel_gi_native_shadow_reuse", settings.nativeShadowReuse);
+    valid                      &= config.ReadBool("voxel_gi_shadow_reuse", settings.shadowReuse);
+    valid                      &= config.ReadBool("voxel_gi_bicubic_history", settings.bicubicHistory);
+    valid                      &= config.ReadBool("voxel_gi_anti_firefly", settings.antiFirefly);
+    valid                      &= config.ReadBool("voxel_gi_footprint_receivers", settings.footprintReceivers);
+    valid                      &= config.ReadBool("voxel_gi_denoiser_validation", settings.denoiserValidation);
     if (!config.GetString("voxel_gi_relax_denoiser", "").empty())
     {
         LOGI("voxel_gi_relax_denoiser ignored; the GI denoiser no longer has an alternative");

@@ -263,7 +263,7 @@ struct RDGMetricsOptions
     bool              gpuTimings{false};         // Opt-in native GPU elapsed time for retained node details.
     uint32_t          maxPendingGPUCaptures{32}; // Oldest pending samples are dropped on overflow, never waited.
     bool              includeTransferNodes{false};
-    uint32_t          maxNodeDetails{32};
+    uint32_t          maxNodeDetails{128};
     uint32_t          maxDiagnosticDetails{16};
     uint32_t          maxSubmissionDetails{32};
     uint32_t          maxDependencyDetails{128}; // Total across the captured groups.

@@ -1040,7 +1040,7 @@ private:
         const rc::VoxelGIRenderer*    gi       = server.RequestVoxelGI();
         const glm::uvec2              giExtent = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
         const bool       probes = hybrid != nullptr && hybrid->GetScreenProbeCount() != 0u && hybrid->IsHistoryValid();
-        const bool       local  = probes && gi->UsesRayTracingPipeline() && gi->GetSettings().localHistoryResponse;
+        const bool       local  = probes && gi->UsesRayTracingPipeline();
         const bool       seed   = local && gi->GetSettings().worldCacheSeed;
         const glm::uvec4 seeds  = seed ? hybrid->ReadProbeSeedCounts() : glm::uvec4(0);
         std::ofstream    summary(std::filesystem::u8path(path));
@@ -1077,9 +1077,7 @@ private:
                 << ",\"radianceCacheCapacity\":" << (hybrid != nullptr ? hybrid->GetRadianceCacheCapacity() : 0u)
                 << ",\"nativeProbeRaySlots\":" << (hybrid != nullptr ? hybrid->GetNativeProbeRaySlots() : 0u)
                 << ",\"newProbeCache\":[" << seeds.x << "," << seeds.y << "," << seeds.z << "]"
-                << ",\"localHistoryResponse\":" << (local ? "true" : "false")
                 << ",\"worldCacheSeed\":" << (seed ? "true" : "false")
-                << ",\"movingLightHistory\":" << (probes && hybrid->HasMovingLightHistory() ? "true" : "false")
                 << ",\"probeSamplingPattern\":" << (local ? gi->GetSettings().probeSamplingPattern : 0u)
                 << ",\"roughFootprintHistory\":" << (local && gi->GetSettings().roughFootprintHistory ? "true" : "false")
                 << ",\"glossySurfaceHistory\":" << (local && gi->GetSettings().glossySurfaceHistory ? "true" : "false")

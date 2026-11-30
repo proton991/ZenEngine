@@ -2,7 +2,6 @@
 #include "gi_denoise_common.glsl"
 #include "gi_common.glsl"
 #include "screen_probe.glsl"
-#include "world_cache_lighting.glsl"
 #ifdef SCREEN_PROBE_HISTORY_SOURCES
 // The environment's compact sources are exact per pixel (screen_probe_sources.comp), and the gather adds
 // them to the sky. Resampling them with the history would blur their hard shadow edges during motion,
@@ -44,7 +43,8 @@ layout(std430, set = 1, binding = 141) writeonly buffer ScreenProbeHistoryGuide
 };
 
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
-const float kPixelHistoryLimit = 32.0;
+// Lumen's screen-space temporal filter keeps at most ten frames (MaxFramesAccumulated), whatever changed.
+const float kPixelHistoryLimit = 10.0;
 const int   kTileWidth         = int(ZEN_SCREEN_PROBE_SPACING);
 const int   kVarianceRadius    = 2;
 const int   kNeighborhoodWidth = kTileWidth + 2 * kVarianceRadius;
@@ -55,13 +55,10 @@ shared uint needsVariance;
 
 struct HistoryProbe
 {
-    vec3  position;
-    uint  identity;
-    vec3  normal;
-    float change;
-    vec2  noise;
-    float movingShare;
-    float movingAge;
+    vec3 position;
+    uint identity;
+    vec3 normal;
+    vec2 noise;
 };
 shared HistoryProbe historyProbes[18];
 
@@ -90,7 +87,7 @@ bool PixelHistoryInView(ivec2 p, ivec2 extent)
 void LoadHistoryProbe(uint lane)
 {
     ivec2        coordinate = ivec2(gl_WorkGroupID.xy) + ivec2(int(lane % 9u % 3u), int(lane % 9u / 3u)) - 1;
-    HistoryProbe value      = HistoryProbe(vec3(0), 0u, vec3(0), 0.0, vec2(0), 0.0, kPixelHistoryLimit);
+    HistoryProbe value      = HistoryProbe(vec3(0), 0u, vec3(0), vec2(0));
     if (PixelHistoryInView(coordinate, ivec2(screenProbe.grid.xy)))
     {
         uint        base     = uint(coordinate.y) * screenProbe.grid.x + uint(coordinate.x);
@@ -103,16 +100,7 @@ void LoadHistoryProbe(uint lane)
             value.position = probe.position.xyz;
             value.identity = probe.source.w;
             value.normal   = probe.normal.xyz;
-            value.change   = stats.w;
             value.noise    = max(stats.xy, vec2(0));
-            if (screenProbe.layoutInfo.y != 0u)
-            {
-                float moving      = max(probeLighting[ProbeLightingAddress(index, kProbeMovingStatistics)].x, 0.0);
-                float settled     = max(probeLighting[ProbeLightingAddress(index, 9u)].x, 0.0);
-                value.movingShare = moving / max(settled + moving, 1e-20);
-                value.movingAge =
-                    clamp(probeLighting[ProbeLightingAddress(index, kProbeMovingResponse)].z, 1.0, kPixelHistoryLimit);
-            }
         }
     }
     historyProbes[lane] = value;
@@ -125,40 +113,20 @@ bool PixelHistoryProbeMatches(HistoryProbe probe, GIDenoiseGuide guide, float pl
         && max(abs(dot(delta, probe.normal)), abs(dot(delta, guide.geometric))) <= planeLimit;
 }
 
-// The pixel history has no same-ray prediction for moving lights. Their unexplained lag error scales
-// with their share of the bounce, so the error-balanced length grows as share^(-2/3) beyond the
-// moving signal's own age. A small share no longer jumps to the full 32 frames at a threshold.
-float PixelHistoryMovingCap(float share, float age)
-{
-    return min(kPixelHistoryLimit, max(age, 1.0) * pow(max(share, 1e-3), -2.0 / 3.0));
-}
-
-void PixelHistoryStats(GIDenoiseGuide guide, ivec2 local, out vec2 noise, out float change, out float movingCap)
+// The gathered noise of the compatible probes around a pixel, for the neighbourhood clamp.
+vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 local)
 {
     vec2  coordinate = (vec2(local) + .5) / float(kTileWidth) + .5;
     ivec2 base       = ivec2(coordinate);
     vec2  fraction   = fract(coordinate);
     float planeLimit = DenoisePlaneLimit(guide.position);
-    float weight = 0.0, movingWeight = 0.0, movingAge = 0.0;
-    // A pixel with no compatible probe, such as fine detail or an edge, takes the strongest evidence of
-    // the nearby probes instead of none, so a light edit still shortens its history.
-    float nearbyChange = 0.0, nearbyMovingCap = kPixelHistoryLimit;
-    noise  = vec2(0);
-    change = 0.0;
+    float weight     = 0.0;
+    vec2  noise      = vec2(0);
     for (int tap = 0; tap < 4; ++tap)
     {
-        ivec2 offset = ivec2(tap & 1, tap >> 1);
-        ivec2 tile   = base + offset;
-        int   index  = tile.y * 3 + tile.x;
-        for (int kind = 0; kind < 2; ++kind)
-        {
-            HistoryProbe nearby = historyProbes[index + 9 * kind];
-            nearbyChange        = max(nearbyChange, nearby.change);
-            if (nearby.movingShare > 0.0)
-            {
-                nearbyMovingCap = min(nearbyMovingCap, PixelHistoryMovingCap(nearby.movingShare, nearby.movingAge));
-            }
-        }
+        ivec2        offset     = ivec2(tap & 1, tap >> 1);
+        ivec2        tile       = base + offset;
+        int          index      = tile.y * 3 + tile.x;
         HistoryProbe probe      = historyProbes[index];
         bool         compatible = PixelHistoryProbeMatches(probe, guide, planeLimit);
         if (!compatible)
@@ -171,21 +139,12 @@ void PixelHistoryStats(GIDenoiseGuide guide, ivec2 local, out vec2 noise, out fl
             vec2  axes  = mix(1.0 - fraction, fraction, vec2(offset));
             float w     = axes.x * axes.y;
             noise      += w * probe.noise;
-            // A changed patch can be visible even where it is only one of the eligible probes.
-            change        = max(change, probe.change);
-            movingWeight += w * probe.movingShare;
-            movingAge    += w * probe.movingShare * probe.movingAge;
-            weight       += w;
+            weight     += w;
         }
     }
-    noise     /= max(weight, 1e-20);
-    noise.y   *= gi.volume.w * gi.volume.w;
-    movingCap  = PixelHistoryMovingCap(movingWeight / max(weight, 1e-20), movingAge / max(movingWeight, 1e-20));
-    if (weight <= 0.0)
-    {
-        change    = nearbyChange;
-        movingCap = nearbyMovingCap;
-    }
+    noise   /= max(weight, 1e-20);
+    noise.y *= gi.volume.w * gi.volume.w;
+    return noise;
 }
 
 // The previous pixel shows the same surface: identity, then position and normals from its stored depth.
@@ -405,22 +364,8 @@ void main()
                 LoadPixelHistory(p, extent, guide, packed, oldSky, oldBounce);
                 if (oldSky.w > 0.0 || oldBounce.w > 0.0)
                 {
-                    float change, movingCap;
-                    PixelHistoryStats(guide, ivec2(gl_LocalInvocationID.xy), noise, change, movingCap);
-                    vec2 sigma = clamp(sqrt(noise) / max(current, vec2(.005)), vec2(.15), vec2(.75));
-                    vec2 cap =
-                        vec2(WorldHistoryCap(change, sigma.x, kPixelHistoryLimit), WorldHistoryCap(change, sigma.y, movingCap));
-                    if (screenProbe.localResponse == 0u)
-                    {
-                        // Global mode records the light signature's age instead of local evidence. Its probes
-                        // also keep at most 16 frames while geometry changes; the pixel history follows both.
-                        cap = min(cap, vec2(max(1u, sourceSignature.y)));
-                        if (sourceSignature.z < 64u)
-                        {
-                            cap = min(cap, vec2(16.0));
-                        }
-                    }
-                    age        = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), cap);
+                    noise      = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy));
+                    age        = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), vec2(kPixelHistoryLimit));
                     difference = abs(vec2(HybridLuminance(oldSky.rgb), HybridLuminance(oldBounce.rgb)) - current);
                     if (any(bvec2(age.x > 1.0 && difference.x > max(3.0 * sqrt(noise.x), floorTolerance.x),
                                   age.y > 1.0 && difference.y > max(3.0 * sqrt(noise.y), floorTolerance.y))))

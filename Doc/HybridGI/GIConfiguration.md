@@ -211,7 +211,7 @@ The cache starts one path from a sampled G-buffer pixel per tile. Hardware recor
 | Setup field | ZenApp argument | Default | Supported range |
 |---|---|---:|---:|
 | `worldCacheTileSize` | `--gi-world-cache-tile-size` | 8 pixels | 6–16 |
-| `worldCacheHistory` | `--gi-world-cache-history` | 128 updates | 1–128 |
+| `worldCacheHistory` | `--gi-world-cache-history` | 8 updates | 1–128 |
 | `worldCacheUnusedFrames` | `--gi-world-cache-unused-frames` | 240 frames | 1–4096 |
 
 A smaller tile launches more fill paths. The history cap counts frames that supplied samples to a cell. Lowering the eviction age frees hash slots for reuse within the allocated table.

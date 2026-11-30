@@ -132,7 +132,7 @@ def run_case(args, name, setup, moving):
         rows.append(dict(frame=int(frame), **noise(images[int(frame)], reference)))
     states = list(states.values())
     summary = {k: float(np.mean([r[k] for r in rows])) for k in ('rms', 'above4', 'above16', 'relative10')}
-    flags = {k: states[0].get(k) for k in ('localHistoryResponse', 'movingLightHistory', 'worldCacheCapacity')}
+    flags = {k: states[0].get(k) for k in ('worldCacheCapacity',)}
     return dict(timing=timing, noise=summary, frames=rows, state=flags)
 
 

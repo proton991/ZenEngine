@@ -190,15 +190,13 @@ void ClampSlowHistory(inout GIDenoiseSignals signals, GIDenoiseGuide center, vec
             signals.sky.rgb = ClampSlowColor(signals.sky.rgb, fastSky[centerLane], first[0], second[0], 4.0 DENOISE_SIGNAL(0u));
         }
 #endif
-        // Lighting changes tighten the fast-history bounds without discarding mature
-        // estimates that still fit them. Sky lighting has its own invalidation path.
-        signals.bounce.rgb = ClampSlowColor(signals.bounce.rgb, fastBounce[centerLane], first[1], second[1],
-                                            hybrid.bounce.z != 0u ? 1.0 : 4.0 DENOISE_SIGNAL(1u));
+        signals.bounce.rgb =
+            ClampSlowColor(signals.bounce.rgb, fastBounce[centerLane], first[1], second[1], 4.0 DENOISE_SIGNAL(1u));
     }
     if (age.z >= 4.0 && weightSum.z > 0.0)
     {
-        signals.specular.rgb = ClampSlowColor(signals.specular.rgb, fastSpecular[centerLane].rgb, first[2], second[2],
-                                              hybrid.reflection.z != 0u ? 1.0 : 4.0 DENOISE_SIGNAL(2u));
+        signals.specular.rgb =
+            ClampSlowColor(signals.specular.rgb, fastSpecular[centerLane].rgb, first[2], second[2], 4.0 DENOISE_SIGNAL(2u));
     }
 #ifdef DENOISE_ANTI_FIREFLY
     // Younger texels have no slow history to clamp, so one bright trace or ReSTIR sample would reach

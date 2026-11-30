@@ -36,7 +36,6 @@ constexpr GIConfigOption kOptions[]   = {
     {"voxel_gi_anti_firefly", "true|false", true},
     {"voxel_gi_young_receiver_samples", "true|false", true},
     {"voxel_gi_footprint_receivers", "true|false", true},
-    {"voxel_gi_history_response", "local|global", false},
     {"voxel_gi_world_cache_seed", "true|false", true},
     {"voxel_gi_world_cache_tile_size", "6..16", true},
     {"voxel_gi_world_cache_history", "1..128", true},
@@ -72,6 +71,22 @@ const char* const kLegacyConfigurationKeys[] = {"voxel_gi_mode",
                                                 "voxel_gi_shadow_reuse",
                                                 "voxel_gi_samples",
                                                 "voxel_gi_history_frames"};
+
+// Options that no longer change anything. Configs and ZenApp arguments that still set one load: LoadVoxelGISettings
+// validates the value and ignores it, and UpdateGIConfigText drops the line. Help and saved configs omit them.
+constexpr GIConfigOption kRemovedOptions[] = {
+    {"voxel_gi_history_response", "local|global", false},
+};
+
+bool HasOptionKey(std::span<const GIConfigOption> options, std::string_view key)
+{
+    bool found = false;
+    for (const GIConfigOption& option : options)
+    {
+        found = found || key == option.key;
+    }
+    return found;
+}
 
 template <size_t Count> int32_t FindName(const char* const (&names)[Count], const std::string& name)
 {
@@ -109,18 +124,14 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
 {
     VoxelGIRuntimeSettings optimal;
     CopyVoxelGIContent(settings, optimal);
-    optimal.cone.samplingPhase        = settings.cone.samplingPhase;
-    optimal.cone.localHistoryResponse = settings.cone.localHistoryResponse;
-    // Setup-only local-response experiments survive the optimal configuration. The world-cache seed is a
-    // configuration key: enabling it makes the settings custom, so a saved engine.cfg keeps it.
-    if (settings.cone.localHistoryResponse)
-    {
-        optimal.cone.probeSamplingPattern  = settings.cone.probeSamplingPattern;
-        optimal.cone.glossySurfaceHistory  = settings.cone.glossySurfaceHistory;
-        optimal.cone.roughFootprintHistory = settings.cone.roughFootprintHistory;
-    }
-    optimal.optimal    = true;
-    optimal.resolution = 128;
+    optimal.cone.samplingPhase = settings.cone.samplingPhase;
+    // Setup-only probe experiments survive the optimal configuration. The world-cache seed is a configuration key:
+    // enabling it makes the settings custom, so a saved engine.cfg keeps it.
+    optimal.cone.probeSamplingPattern  = settings.cone.probeSamplingPattern;
+    optimal.cone.glossySurfaceHistory  = settings.cone.glossySurfaceHistory;
+    optimal.cone.roughFootprintHistory = settings.cone.roughFootprintHistory;
+    optimal.optimal                    = true;
+    optimal.resolution                 = 128;
     SetGITracing(optimal.cone, GITracing::Automatic);
     SetGIMethod(optimal.cone, kOptimalMethod);
     optimal.cone.pixelResolutionDivisor = 1;
@@ -211,10 +222,6 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     {
         value = std::to_string(cone.worldCacheUnusedFrames);
     }
-    else if (key == "voxel_gi_history_response")
-    {
-        value = cone.localHistoryResponse ? "local" : "global";
-    }
     else if (key == "voxel_gi_world_cache_seed")
     {
         value = FormatBool(cone.worldCacheSeed);
@@ -270,12 +277,9 @@ bool WritesGIOption(const GIConfigOption& option, const VoxelGIRuntimeSettings& 
 
 bool IsGIConfigKey(std::string_view key)
 {
-    bool found = std::find(std::begin(kLegacyConfigurationKeys), std::end(kLegacyConfigurationKeys), key)
-              != std::end(kLegacyConfigurationKeys);
-    for (const GIConfigOption& option : kOptions)
-    {
-        found = found || key == option.key;
-    }
+    const bool found = std::find(std::begin(kLegacyConfigurationKeys), std::end(kLegacyConfigurationKeys), key)
+                        != std::end(kLegacyConfigurationKeys)
+                    || HasOptionKey(kOptions, key) || HasOptionKey(kRemovedOptions, key);
     return found;
 }
 
@@ -740,15 +744,29 @@ std::string GetGIConfigArgumentName(const GIConfigOption& option)
     return name;
 }
 
-const GIConfigOption* FindGIConfigArgument(std::string_view name)
+namespace
+{
+const GIConfigOption* FindOptionArgument(std::span<const GIConfigOption> options, std::string_view name)
 {
     const GIConfigOption* found = nullptr;
-    for (const GIConfigOption& option : kOptions)
+    for (const GIConfigOption& option : options)
     {
         if (found == nullptr && GetGIConfigArgumentName(option) == name)
         {
             found = &option;
         }
+    }
+    return found;
+}
+} // namespace
+
+// A removed option's argument is still accepted; its value reaches LoadVoxelGISettings, which ignores it.
+const GIConfigOption* FindGIConfigArgument(std::string_view name)
+{
+    const GIConfigOption* found = FindOptionArgument(kOptions, name);
+    if (found == nullptr)
+    {
+        found = FindOptionArgument(kRemovedOptions, name);
     }
     return found;
 }

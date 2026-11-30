@@ -19,7 +19,7 @@ float HitDiffuseVisibility(HybridRayResult hit, SceneLight light, int index)
     return visibility;
 }
 // Irradiance/pi from analytic lights and, at a path endpoint, visible sky.
-vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool includeSky, bool exactLights, bool settledOnly)
+vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool includeSky, bool exactLights)
 {
     vec3 diffuse = vec3(0);
     // Lights without a visibility query are summed exactly. Lights that need one share a single
@@ -37,14 +37,10 @@ vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool include
     for (int i = 0; i < lightCount; ++i)
     {
         SceneLight light = i == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[i];
-        if (settledOnly && light.coneShadow.w != 0.0)
-        {
-            continue;
-        }
-        vec3  direction;
-        float distanceToLight;
-        vec3  incoming = EvaluateLight(light, hit.position, direction, distanceToLight);
-        float cosine   = max(dot(normal, direction), 0.0);
+        vec3       direction;
+        float      distanceToLight;
+        vec3       incoming = EvaluateLight(light, hit.position, direction, distanceToLight);
+        float      cosine   = max(dot(normal, direction), 0.0);
         if (cosine > 0.0 && dot(hit.normal, direction) > 0.0 && any(greaterThan(incoming, vec3(0))))
         {
             vec3 radiance = incoming * cosine / HYBRID_PI;
@@ -116,13 +112,9 @@ vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool include
 #endif
     return diffuse;
 }
-vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool includeSky, bool exactLights)
-{
-    return SampledHitDiffuse(hit, normal, seed, includeSky, exactLights, false);
-}
 // Lighting at a world-cache miss, which stands in for the cell's records and takes their bound.
-vec3 WorldMissDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool settledOnly)
+vec3 WorldMissDiffuse(HybridRayResult hit, vec3 normal, uint seed)
 {
-    return WorldBoundRecord(SampledHitDiffuse(hit, normal, seed, false, false, settledOnly));
+    return WorldBoundRecord(SampledHitDiffuse(hit, normal, seed, false, false));
 }
 #endif

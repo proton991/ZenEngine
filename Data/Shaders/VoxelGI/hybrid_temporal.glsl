@@ -311,7 +311,7 @@ vec4 ReconstructReflection(ivec2      p,
         oldMoments  /= weight;
         float limit  = reference ? float(hybrid.sampling.z)
                                  : HybridHistoryLimit(min(float(hybrid.sampling.z), roughness < 0.2 ? 4.0 : 16.0));
-        if (observed && !reference && (hybrid.reflection.z != 0u || moving))
+        if (observed && !reference && moving)
         {
             // The box guards camera motion only. With one ray per pixel, dim reflections often leave a
             // whole 9x9 neighbourhood without a hit; after a cache change the box then emptied valid
@@ -319,8 +319,8 @@ vec4 ReconstructReflection(ivec2      p,
             HybridUpdateRadianceHistory(p, identity, position, ng, rawSpecular, rawReflectionPrevious,
                                         hybrid.reflection.w != 0u, moving, oldValue, oldMoments);
             // Camera motion alone does not invalidate a matched rough reflection. Keep the fast
-            // response for glossy parallax and lighting changes, without discarding coarse-GI history.
-            limit = min(limit, hybrid.reflection.z != 0u || roughness < 0.4 ? 8.0 : HybridHistoryLimit(8.0));
+            // response for glossy parallax, without discarding coarse-GI history.
+            limit = min(limit, roughness < 0.4 ? 8.0 : HybridHistoryLimit(8.0));
         }
         length      = min(oldValue.a + (observed ? 1.0 : 0.0), limit);
         float alpha = observed ? 1.0 / max(length, 1.0) : 0.0;
@@ -509,14 +509,8 @@ void main()
     {
         oldBounce        /= weight;
         oldBounceMoments /= weight;
-        // Steady diffuse bounce uses the configured history; cache changes still respond within eight frames.
-        float limit = HybridHistoryLimit(float(hybrid.sampling.z));
-        if (bounceSample && hybrid.bounce.z != 0u && hybrid.rejection.w < 0.5)
-        {
-            HybridUpdateRadianceHistory(p, identity.g, position, ng, rawBounce, rawBouncePrevious, hybrid.bounce.w != 0u, true,
-                                        oldBounce, oldBounceMoments);
-            limit = min(limit, 8.0);
-        }
+        // Diffuse bounce keeps the configured history, whatever changed.
+        float limit   = HybridHistoryLimit(float(hybrid.sampling.z));
         bounce.a      = min(oldBounce.a + (bounceSample ? 1.0 : 0.0), limit);
         float alpha   = bounceSample ? 1.0 / max(bounce.a, 1.0) : 0.0;
         bounce.rgb    = mix(oldBounce.rgb, bounce.rgb, alpha);

@@ -86,10 +86,7 @@ def main():
                 entry['light']['enabled'] = False
             rendering['gi']['optimal'] = False
             rendering['gi']['cone'].update(screenProbeGI=True, analyticLighting=False, emissiveLighting=False)
-        for local in (True, False):
-            rendering['gi']['cone']['localHistoryResponse'] = local
-            output = name if local else 'global' if name == 'local' else f'{name}-global'
-            write_json(args.output / f'{output}.zenrender', setup)
+        write_json(args.output / f'{name}.zenrender', setup)
 
 
 if __name__ == '__main__':

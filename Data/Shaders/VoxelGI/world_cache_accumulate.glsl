@@ -25,18 +25,12 @@ uint        WorldBeginSample(vec3 position, vec3 normal, out uint ordinal)
         {
             // Snapshot yesterday's parent in fill. Resolve must never read a
             // neighboring record another resolve invocation is updating.
+            // A new cell starts from its coarser parent's records and their resolve count, as Lumen's world cache does.
             uint parent = WorldFind(position, normal, level + 1, ivec3(0));
-            if (WorldHistoryUsable(parent)
-                && worldCache.schedule.x - worldCells[parent].lastSample <= min(sourceSignature.y, sourceSignature.z) + 1u)
+            if (parent != kNoWorldCell)
             {
-                uint age       = min(cacheResolved[parent * GI_CACHE_RECORDS].w, 15u);
-                uint movingAge = 0u;
-                if (worldCache.lightCount.w != 0u
-                    && WorldMovingHistoryComplete(worldCache.schedule.x - worldCells[parent].lastSample))
-                {
-                    movingAge = min(cacheResolved[parent * GI_CACHE_RECORDS + WORLD_MOVING_RECORD].w, 15u);
-                }
-                worldCells[slot].parentAge = age | (movingAge << 8u);
+                uint age                   = min(cacheResolved[parent * GI_CACHE_RECORDS].w, 255u);
+                worldCells[slot].parentAge = age;
                 for (uint axis = 0u; axis < GI_CACHE_RECORDS && age != 0u; ++axis)
                 {
                     cacheAccumulation[slot * GI_CACHE_RECORDS + axis].w =
@@ -78,15 +72,8 @@ void WorldAddRecord(uint address, vec3 value)
     atomicAdd(cacheAccumulation[address].y, encoded.y);
     atomicAdd(cacheAccumulation[address].z, encoded.z);
 }
-// At most three bounded contributions per accepted vertex fit in the 32-bit sum.
-void WorldRecordResponse(uint slot, float fraction)
-{
-    if (fraction > 0.0)
-    {
-        atomicAdd(worldCells[slot].change, uint(round(min(fraction, 16.0) * kWorldScale)));
-    }
-}
-void WorldProject(uint slot, vec3 direction, vec3 value)
+// Projects one sample onto the six directional records starting at `first`.
+void WorldProjectRecords(uint slot, uint first, vec3 direction, vec3 value)
 {
     if (slot != kNoWorldCell && any(greaterThan(value, vec3(0))))
     {
@@ -94,8 +81,19 @@ void WorldProject(uint slot, vec3 direction, vec3 value)
         {
             if (direction[axis] != 0.0)
             {
-                WorldAddRecord(slot * GI_CACHE_RECORDS + 2u * axis + uint(direction[axis] < 0.0), value * abs(direction[axis]));
+                WorldAddRecord(slot * GI_CACHE_RECORDS + first + 2u * axis + uint(direction[axis] < 0.0),
+                               value * abs(direction[axis]));
             }
         }
     }
+}
+// Indirect light arriving along `direction`: sky, or radiance leaving the next surface.
+void WorldProject(uint slot, vec3 direction, vec3 value)
+{
+    WorldProjectRecords(slot, 0u, direction, value);
+}
+// Direct light from a sampled scene light arriving along `direction`.
+void WorldProjectDirect(uint slot, vec3 direction, vec3 value)
+{
+    WorldProjectRecords(slot, WORLD_DIRECT_RECORD, direction, value);
 }
