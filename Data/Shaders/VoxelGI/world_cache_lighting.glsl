@@ -8,6 +8,16 @@ struct WorldLightEdit
     SceneLight after;
     uvec4      stamp;
 };
+// Whether an edit added light anywhere: an added, enabled, brightened, recoloured, moved or re-aimed source.
+bool WorldEditAddsLight(SceneLight before, SceneLight after)
+{
+    bool sameSource = after.positionRange == before.positionRange && after.directionType == before.directionType
+                   && after.coneShadow == before.coneShadow;
+    return after.colorIntensity.w > 0.0
+        && (!sameSource
+            || any(greaterThan(after.colorIntensity.rgb * after.colorIntensity.w,
+                               before.colorIntensity.rgb * before.colorIntensity.w)));
+}
 // Whether an edit took light away anywhere: a removed, disabled, dimmed, recoloured, moved or re-aimed source,
 // or one that changed estimator class.
 bool WorldEditTakesLight(SceneLight before, SceneLight after)
@@ -49,7 +59,9 @@ layout(std430, set = 1, binding = 78) readonly buffer WorldCacheLighting
     // cannot evict a settled edit that sparse cells still need to reconstruct.
     uvec4          movingLog; // next write index, valid entries, last overwritten frame, last moving edit frame
     WorldLightEdit movingEdits[kWorldEditCapacity];
-    uvec4          removalLog; // frame of the last settled edit that took light away
+    // Frames of the last settled edit that took light away (x) and that added light (y), and of the addition that
+    // started the current run (z): additions less than kWorldAddedFloorFrames apart share one window schedule.
+    uvec4 editKindLog;
     // Last, for the CPU seed-count readback.
     uvec4 seedCounts; // age-zero probes, exact warm hits, warm parent hits
 };
@@ -70,14 +82,37 @@ const uint kWorldEditWindow     = 4u;
 // happen on the edit's first frames; held for the whole added-light hold, the floor left the multi-bounce fill a
 // slow tail once it ended (LocalNativeProbesRecoverLighting read the relit cache 5% low 64 frames after an edit).
 const uint kWorldAddedFloorFrames = 16u;
-// Added light enters cache records and probes through a window of this many observations, which is also a floor.
-// The cache and the probes each average it, so their two windows together set how fast it fills in.
-const uint kWorldAddedWindow = 4u;
-// The share of an edit's added light that a record observed every frame since the edit has taken in through a window
-// of kWorldAddedWindow observations, `age` frames after the edit.
-float WorldAddedLightShare(uint age)
+// Added light enters cache records through a window, which is also a floor (kWorldAddedFloorFrames). It starts at
+// kWorldAddedStartWindow observations and shortens by one per frame to kWorldAddedWindow. On the first frames after
+// a light switches on, little of its light has arrived, so a short window put the most noise on screen relative to
+// the image; once the window is short, the light it averages is established. The cache and the probes each average
+// added light, so their two windows together set how fast it fills in.
+const uint kWorldAddedStartWindow = 12u;
+const uint kWorldAddedWindow      = 4u;
+uint       WorldAddedWindow(uint age)
 {
-    return 1.0 - pow(1.0 - 1.0 / float(kWorldAddedWindow), float(age + 1u));
+    return max(kWorldAddedWindow, kWorldAddedStartWindow - min(age, kWorldAddedStartWindow));
+}
+// Frames since the current run of additions started (editKindLog.z); the window schedule counts from there, so an
+// edit that only takes light away, or a later step of the same slider drag, does not restart it.
+uint WorldAddedRunAge()
+{
+    return responseLog.y - editKindLog.z;
+}
+// The share of an edit's added light that a record observed every frame since the edit has taken in through
+// WorldAddedWindow, `age` frames after the edit, which came `offset` frames into its run of additions.
+float WorldAddedLightShare(uint age, uint offset)
+{
+    uint  ramp = kWorldAddedStartWindow > kWorldAddedWindow ? kWorldAddedStartWindow - kWorldAddedWindow : 0u;
+    uint  last = offset + age;
+    float kept = 1.0;
+    for (uint frame = offset; frame <= last && frame < ramp; ++frame)
+    {
+        kept *= 1.0 - 1.0 / float(WorldAddedWindow(frame));
+    }
+    uint first  = max(offset, ramp);
+    kept       *= pow(1.0 - 1.0 / float(kWorldAddedWindow), float(last >= first ? last + 1u - first : 0u));
+    return 1.0 - kept;
 }
 // Unshadowed irradiance/pi, on a surface facing each source, that settled edits in the last `elapsed` frames and still
 // on hold took away here (x) and added here (y), and the light they took away net of the light they added back (z).

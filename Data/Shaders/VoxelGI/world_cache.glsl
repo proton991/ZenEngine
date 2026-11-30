@@ -19,7 +19,7 @@ struct WorldCellState
 };
 // parentAge flags (WorldHoldsEditedLight): light edits still on hold may have changed all of the cell's value, so
 // its next resolve keeps at most kWorldEditWindow observations; light they added may make up all of it, so the
-// resolve keeps exactly kWorldAddedWindow.
+// resolve keeps exactly WorldAddedWindow.
 const uint kWorldEditTransition  = 1u << 16u;
 const uint kWorldAddedTransition = 1u << 17u;
 #ifdef GI_CACHE_WRITE
@@ -127,10 +127,10 @@ bool WorldHoldsStaleRemovedLight(uint slot, vec3 position, vec3 value)
 {
     bool stale = false;
     // Without a removal on hold, no cell state is read.
-    if (removalLog.x != 0u && responseLog.y - removalLog.x < kWorldEditHold)
+    if (editKindLog.x != 0u && responseLog.y - editKindLog.x < kWorldEditHold)
     {
         uint elapsed = responseLog.y - worldCells[slot].lastSample;
-        stale        = responseLog.y - removalLog.x < elapsed
+        stale        = responseLog.y - editKindLog.x < elapsed
                     && WorldChangedIrradiance(position, worldCache.lightCount.w != 0u, elapsed).z
                            >= dot(value, vec3(.2126, .7152, .0722));
     }
@@ -146,7 +146,7 @@ const uint kWorldRemovalCut = 24u;
 bool       WorldFeedsRemovedLight(uint slot, vec3 position, vec3 value)
 {
     return WorldHoldsStaleRemovedLight(slot, position, value)
-        || (removalLog.x != 0u && responseLog.y - removalLog.x < kWorldRemovalCut
+        || (editKindLog.x != 0u && responseLog.y - editKindLog.x < kWorldRemovalCut
             && WorldChangedIrradiance(position, worldCache.lightCount.w != 0u, kWorldEditHold).z
                    >= dot(value, vec3(.2126, .7152, .0722)));
 }

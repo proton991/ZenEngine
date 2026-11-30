@@ -29,7 +29,7 @@ const uint kWorldLightAddedTransitionFrames = 16u;
 // Whether an edit in the last `window` frames took light away anywhere (WorldEditTakesLight).
 bool WorldLightRemoved(uint window)
 {
-    return removalLog.x != 0u && worldCache.schedule.x - removalLog.x < window;
+    return editKindLog.x != 0u && worldCache.schedule.x - editKindLog.x < window;
 }
 
 // Importance across the six records depends on incident power. The cosine
@@ -227,7 +227,7 @@ void WorldMeasureLights(uint slot, vec3 position, vec3 geometric)
             found ? WorldHoldsEditedLight(position, HybridLuminance(value), worldCache.lightCount.w != 0u) : bvec2(false);
         if (held.x)
         {
-            bool floor = held.y && responseLog.y - responseLog.x < kWorldAddedFloorFrames;
+            bool floor = held.y && responseLog.y - editKindLog.y < kWorldAddedFloorFrames;
             atomicOr(worldCells[slot].parentAge, floor ? kWorldEditTransition | kWorldAddedTransition : kWorldEditTransition);
         }
     }

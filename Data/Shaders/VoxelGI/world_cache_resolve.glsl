@@ -67,7 +67,7 @@ void main()
         uint flags = worldCells[slot].parentAge;
         if ((flags & kWorldAddedTransition) != 0u)
         {
-            cap = min(kWorldAddedWindow, giCache.limits.y);
+            cap = min(WorldAddedWindow(WorldAddedRunAge()), giCache.limits.y);
         }
         else if ((flags & kWorldEditTransition) != 0u)
         {

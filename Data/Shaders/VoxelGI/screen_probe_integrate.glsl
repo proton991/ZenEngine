@@ -26,8 +26,14 @@ const uint kStatistics = 8u, kSource = 10u;
 // Bounce-lane frames a probe keeps while the cache follows a light edit; the cache keeps kWorldEditWindow.
 const float kProbeEditWindow = 4.0;
 // Bounce-lane frames, and the floor, of a probe whose value added light may make up. The cache records it reads
-// already take added light in through kWorldAddedWindow, so a shorter probe window adds less lag than noise.
-const float kProbeAddedWindow = 2.0;
+// already take added light in through WorldAddedWindow, so a shorter probe window adds less lag than noise. Like the
+// cache's, it starts longer while little of the new light has arrived.
+const float kProbeAddedStartWindow = 6.0;
+const float kProbeAddedWindow      = 2.0;
+float       ProbeAddedWindow(uint age)
+{
+    return max(kProbeAddedWindow, kProbeAddedStartWindow - float(age));
+}
 shared vec4 pastIrradiance[2];
 // The trace already returns the directional first moment of every lane. Keep
 // separate angular sectors: a single mean can point between two bright surfaces.
@@ -343,7 +349,7 @@ void main()
                 // noise.
                 if (edited.x)
                 {
-                    accepted = min(accepted, edited.y ? kProbeAddedWindow : kProbeEditWindow);
+                    accepted = min(accepted, edited.y ? ProbeAddedWindow(WorldAddedRunAge()) : kProbeEditWindow);
                 }
                 uncapped = accepted;
                 age      = edited.y ? accepted : WorldHistoryCap(held, clamp(sigma, .15, .75) / sqrt(float(batches)), accepted);

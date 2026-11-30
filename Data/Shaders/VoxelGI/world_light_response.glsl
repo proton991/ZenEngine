@@ -55,7 +55,7 @@ float WorldLightResponse(uint elapsed, vec3 position, vec3 geometric, vec3 previ
             oldPower        *= before;
             newPower        *= after;
             // Light a source's edit takes away leaves the records at once. Light it adds enters through their window
-            // (kWorldAddedWindow): the cache's own samples bring it in, and a stale record is predicted at the share
+            // (WorldAddedWindow): the cache's own samples bring it in, and a stale record is predicted at the share
             // they would have brought by now. Adding it in full on the edit's first frame put the few rays and
             // samples of that frame on screen at full strength. A moved or reshaped source still swaps at once.
             bool sameSource = edit.before.positionRange == edit.after.positionRange
@@ -68,10 +68,12 @@ float WorldLightResponse(uint elapsed, vec3 position, vec3 geometric, vec3 previ
             // Predict the change the cell's bounded records will show once it is sampled again. An unbounded
             // prediction let a stale cell near a light turned up read far above its next resolve, so the
             // image overshot and then faded for as long as such cells took to be revisited.
-            oldPower    = WorldBoundRecord(oldPower);
-            newPower    = WorldBoundRecord(newPower);
-            vec3 added  = sameSource ? max(newPower - oldPower, vec3(0)) : vec3(0);
-            delta      += newPower - oldPower - added * (1.0 - WorldAddedLightShare(worldCache.schedule.x - edit.stamp.x));
+            oldPower   = WorldBoundRecord(oldPower);
+            newPower   = WorldBoundRecord(newPower);
+            vec3 added = sameSource ? max(newPower - oldPower, vec3(0)) : vec3(0);
+            // An addition from an earlier run started its own schedule.
+            uint offset = edit.stamp.x >= editKindLog.z ? edit.stamp.x - editKindLog.z : 0u;
+            delta += newPower - oldPower - added * (1.0 - WorldAddedLightShare(worldCache.schedule.x - edit.stamp.x, offset));
             // Normalize by the cell's previous illumination as well as the changed source.
             float reference  = max(HybridLuminance(previous), max(HybridLuminance(newPower), HybridLuminance(oldPower)));
             change          += HybridLuminance(abs(newPower - oldPower)) / max(reference, 1e-6);
