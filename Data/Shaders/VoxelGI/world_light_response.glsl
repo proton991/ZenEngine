@@ -54,16 +54,24 @@ float WorldLightResponse(uint elapsed, vec3 position, vec3 geometric, vec3 previ
             float after      = newShadow ? (sameRay ? before : HardwareLightVisibility(position, geometric, edit.after)) : 1.0;
             oldPower        *= before;
             newPower        *= after;
+            // Light a source's edit takes away leaves the records at once. Light it adds enters through their window
+            // (kWorldAddedWindow): the cache's own samples bring it in, and a stale record is predicted at the share
+            // they would have brought by now. Adding it in full on the edit's first frame put the few rays and
+            // samples of that frame on screen at full strength. A moved or reshaped source still swaps at once.
+            bool sameSource = edit.before.positionRange == edit.after.positionRange
+                           && edit.before.directionType == edit.after.directionType
+                           && edit.before.coneShadow == edit.after.coneShadow;
 #ifdef WORLD_PROJECT_CORRECTION
             WorldProjectCorrection(slot, oldAxis, oldPower / max(dot(geometric, oldAxis), 1e-8), newAxis,
-                                   newPower / max(dot(geometric, newAxis), 1e-8));
+                                   (sameSource ? min(newPower, oldPower) : newPower) / max(dot(geometric, newAxis), 1e-8));
 #endif
             // Predict the change the cell's bounded records will show once it is sampled again. An unbounded
             // prediction let a stale cell near a light turned up read far above its next resolve, so the
             // image overshot and then faded for as long as such cells took to be revisited.
-            oldPower  = WorldBoundRecord(oldPower);
-            newPower  = WorldBoundRecord(newPower);
-            delta    += newPower - oldPower;
+            oldPower    = WorldBoundRecord(oldPower);
+            newPower    = WorldBoundRecord(newPower);
+            vec3 added  = sameSource ? max(newPower - oldPower, vec3(0)) : vec3(0);
+            delta      += newPower - oldPower - added * (1.0 - WorldAddedLightShare(worldCache.schedule.x - edit.stamp.x));
             // Normalize by the cell's previous illumination as well as the changed source.
             float reference  = max(HybridLuminance(previous), max(HybridLuminance(newPower), HybridLuminance(oldPower)));
             change          += HybridLuminance(abs(newPower - oldPower)) / max(reference, 1e-6);

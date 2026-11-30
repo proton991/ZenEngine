@@ -58,6 +58,22 @@ void main()
     {
         cap = 1u;
     }
+    // A cell that a light edit may have changed keeps a short window while the change fills or drains, so a long
+    // history cannot lag it. Where added light may make up its value, the window is also a floor: the edit's evidence
+    // cannot restart it. Its history and published evidence stay continuous, so the cells and probes that read it
+    // keep theirs.
+    if (!stale && samples != 0u && cacheResolved[slot * GI_CACHE_RECORDS].z != 0u)
+    {
+        uint flags = worldCells[slot].parentAge;
+        if ((flags & kWorldAddedTransition) != 0u)
+        {
+            cap = min(kWorldAddedWindow, giCache.limits.y);
+        }
+        else if ((flags & kWorldEditTransition) != 0u)
+        {
+            cap = min(cap, kWorldEditWindow);
+        }
+    }
     bool corrected      = false;
     uint directionalAge = 1u;
     for (uint axis = 0u; axis < GI_CACHE_RECORDS; ++axis)
@@ -71,7 +87,7 @@ void main()
             uint  recordCap = cap;
             if (worldCache.lightCount.w != 0u && axis == WORLD_MOVING_RECORD)
             {
-                parentAge = worldCells[slot].parentAge >> 8u;
+                parentAge = (worldCells[slot].parentAge >> 8u) & 255u;
                 // The record has no prediction while a mover moves. Once every mover is still,
                 // its history grows by one frame per frame up to the settled limit.
                 uint still = movingLog.w != 0u ? responseLog.y - movingLog.w : cap;

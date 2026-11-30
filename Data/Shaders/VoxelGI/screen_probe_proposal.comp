@@ -11,6 +11,7 @@ shared float weights[64];
 shared float acceptedBatches[2];
 shared float retainedFrames[2];
 shared float previousChange[2];
+shared bool  editedProbe;
 // Schedule rays against the history that will actually enter the estimator.
 // Moving a world anchor across a lighting edge can invalidate most of its
 // radiance while its geometric match still reports dozens of frames of age.
@@ -31,6 +32,18 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge)
         {
             previousChange[lane] = unpackHalf2x16(floatBitsToUint(PreviousProbeLighting(probe.source.x, 10u + lane).x)).x;
         }
+        if (lane == 1u)
+        {
+            // A light edit that may have changed this probe's bounce light (WorldHoldsEditedLight). Its rays report the
+            // change only from the next frame, so the edit frame traced a settled probe's few batches, and their noise
+            // was the new light's first estimate. A re-placed probe is judged on its footprint's history, as the
+            // integrator judges it.
+            editedProbe = history && screenProbe.localResponse != 0u
+                       && WorldHoldsEditedLight(
+                              probe.position.xyz,
+                              relocated ? ProbePastValue(probe, 9u).x : PreviousProbeLighting(probe.source.x, 9u).x, true)
+                              .x;
+        }
         if (relocated)
         {
             vec4  statistics = ProbePastValue(probe, 8u + lane);
@@ -47,7 +60,8 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge)
         // response to the current lighting. Convert the prior to units of one
         // observation today. More rays cannot make the cache respond sooner.
         float confidence = lane == 1u && screenProbe.localResponse == 0u ? uintBitsToFloat(sourceSignature.w) : 1.0;
-        if (lane == 1u && screenProbe.localResponse != 0u && history)
+        // A probe a light edit changed takes its observations in full (screen_probe_integrate.glsl).
+        if (lane == 1u && screenProbe.localResponse != 0u && history && !editedProbe)
         {
             confidence =
                 ProbeObservationConfidence(unpackHalf2x16(floatBitsToUint(PreviousProbeLighting(probe.source.x, 11u).x)));
@@ -60,7 +74,7 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge)
     coldAge = relocated ? min(probe.normal.w, 1.0 + min(retainedFrames[0], retainedFrames[1])) : probe.normal.w;
     // A cold screen has the same per-probe ceiling as a newly exposed surface.
     float age          = min(probe.normal.w, 1.0 + min(acceptedBatches[0], acceptedBatches[1]) / float(ProbeMatureBatches()));
-    bool  affected     = max(previousChange[0], previousChange[1]) > .005;
+    bool  affected     = max(previousChange[0], previousChange[1]) > .005 || editedProbe;
     uint  stableFrames = screenProbe.localResponse != 0u && !affected ? 128u : min(sourceSignature.y, sourceSignature.z);
     bool  young        = stableFrames < 64u || age <= (stableFrames < 128u ? 128.0 : 32.0);
     if (hybrid.resolution.w == 0u && history && !relocated && stableFrames >= 128u)

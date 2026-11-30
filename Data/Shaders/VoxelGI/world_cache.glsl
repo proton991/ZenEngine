@@ -13,10 +13,15 @@ struct WorldCellState
 {
     uint samples;
     uint lastSample;
-    uint parentAge; // settled parent observations in the low byte, moving observations in the next
+    uint parentAge; // settled parent observations in the low byte, moving observations in the next, flags above
     uint change;    // sum of normalized per-path evidence in kWorldScale units
     uint response;  // FP16 held evidence and change published in the last resolved mean
 };
+// parentAge flags (WorldHoldsEditedLight): light edits still on hold may have changed all of the cell's value, so
+// its next resolve keeps at most kWorldEditWindow observations; light they added may make up all of it, so the
+// resolve keeps exactly kWorldAddedWindow.
+const uint kWorldEditTransition  = 1u << 16u;
+const uint kWorldAddedTransition = 1u << 17u;
 #ifdef GI_CACHE_WRITE
 layout(std430, set = 1, binding = 76) buffer WorldCacheCells
 #else
@@ -113,6 +118,39 @@ vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found, out f
     }
     return max(value, vec3(0));
 }
+// A cell last resolved before edits took away light that may make up all of its value, net of light they added back,
+// still holds that light. Every reader takes it as missing until the cell's next resolve. A rarely sampled cell, such
+// as the inside of a lantern seen through its gaps, otherwise kept passing the removed light to probes and to other
+// cells for as long as no path reached it. Its readers keep their own histories: the change it reports is the one it
+// measured.
+bool WorldHoldsStaleRemovedLight(uint slot, vec3 position, vec3 value)
+{
+    bool stale = false;
+    // Without a removal on hold, no cell state is read.
+    if (removalLog.x != 0u && responseLog.y - removalLog.x < kWorldEditHold)
+    {
+        uint elapsed = responseLog.y - worldCells[slot].lastSample;
+        stale        = responseLog.y - removalLog.x < elapsed
+                    && WorldChangedIrradiance(position, worldCache.lightCount.w != 0u, elapsed).z
+                           >= dot(value, vec3(.2126, .7152, .0722));
+    }
+    return stale;
+}
+#ifdef WORLD_CACHE_UPDATE
+// For this many frames after an edit takes light away, the cache's own paths also read a resolved cell that the
+// removed light (net of light added back) may make up as missing, and light that vertex directly instead. Cells read
+// each other's stale bounce, so through that feedback the removed light drained over window / (1 - loop gain)
+// resolves instead of about one window. Screen probes and every other reader keep reading resolved cells, which drain
+// through their windows.
+const uint kWorldRemovalCut = 24u;
+bool       WorldFeedsRemovedLight(uint slot, vec3 position, vec3 value)
+{
+    return WorldHoldsStaleRemovedLight(slot, position, value)
+        || (removalLog.x != 0u && responseLog.y - removalLog.x < kWorldRemovalCut
+            && WorldChangedIrradiance(position, worldCache.lightCount.w != 0u, kWorldEditHold).z
+                   >= dot(value, vec3(.2126, .7152, .0722)));
+}
+#endif
 // Reconstruct incoming radiance on the surface before it enters another bounce.
 // A cell stores an area mean; nearest-cell feedback broadcasts the noise of
 // one record to every path that lands anywhere in that footprint.
@@ -149,9 +187,14 @@ vec3 WorldSurfaceIrradiance(vec3        position,
         float neighborChange;
         uint  neighbor   = WorldFind(position, geometric, level, offset);
         vec3  irradiance = WorldEvaluate(neighbor, geometric, normal, found, neighborChange);
-        sampledSlot      = found ? neighbor : sampledSlot;
-        change           = found ? neighborChange : change;
-        value            = found ? irradiance : centerValue;
+#ifdef WORLD_CACHE_UPDATE
+        found = found && !WorldFeedsRemovedLight(neighbor, position, irradiance);
+#else
+        found = found && !WorldHoldsStaleRemovedLight(neighbor, position, irradiance);
+#endif
+        sampledSlot = found ? neighbor : sampledSlot;
+        change      = found ? neighborChange : change;
+        value       = found ? irradiance : centerValue;
     }
     return value;
 }
@@ -175,7 +218,12 @@ vec3 WorldLookup(vec3      position,
     vec3 value  = WorldEvaluate(slot, geometric, normal, found, change);
     sampledSlot = slot;
     usable      = found;
-    if (found && feedback && giCache.grid.z > 0.0)
+#ifdef WORLD_CACHE_UPDATE
+    usable = usable && !WorldFeedsRemovedLight(slot, position, value);
+#else
+    usable = usable && !WorldHoldsStaleRemovedLight(slot, position, value);
+#endif
+    if (usable && feedback && giCache.grid.z > 0.0)
     {
         value = WorldSurfaceIrradiance(position, geometric, normal, level, value, selection, change, sampledSlot);
     }
@@ -185,6 +233,11 @@ vec3 WorldLookup(vec3      position,
         sampledSlot = parent;
         value       = WorldEvaluate(parent, geometric, normal, usable, change);
         // Preserve the exact-cell outcome for diagnostics.
+#ifdef WORLD_CACHE_UPDATE
+        usable = usable && !WorldFeedsRemovedLight(parent, position, value);
+#else
+        usable = usable && !WorldHoldsStaleRemovedLight(parent, position, value);
+#endif
     }
     if (feedback && usable)
     {

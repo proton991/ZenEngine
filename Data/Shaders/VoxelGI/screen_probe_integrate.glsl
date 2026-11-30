@@ -22,7 +22,12 @@ shared float frameAlpha[2];
 shared uint nextResponse[2];
 #endif
 #include "world_cache_lighting.glsl"
-const uint  kStatistics = 8u, kSource = 10u;
+const uint kStatistics = 8u, kSource = 10u;
+// Bounce-lane frames a probe keeps while the cache follows a light edit; the cache keeps kWorldEditWindow.
+const float kProbeEditWindow = 4.0;
+// Bounce-lane frames, and the floor, of a probe whose value added light may make up. The cache records it reads
+// already take added light in through kWorldAddedWindow, so a shorter probe window adds less lag than noise.
+const float kProbeAddedWindow = 2.0;
 shared vec4 pastIrradiance[2];
 // The trace already returns the directional first moment of every lane. Keep
 // separate angular sectors: a single mean can point between two bright surfaces.
@@ -291,6 +296,9 @@ void main()
             float age, uncapped;
             vec2  pastResponse =
                 history ? unpackHalf2x16(floatBitsToUint(PreviousProbeLighting(probe.source.x, kSource + lane).x)) : vec2(0, 1);
+            // Light edits that may have changed all of this probe's bounce light (x), and whether light they added may
+            // make up all of it (y). A class change counts as a change here.
+            bvec2 edited = lane == 1u && history ? WorldHoldsEditedLight(probe.position.xyz, statistics.x, true) : bvec2(false);
 #    ifdef PROBE_SKY_PREDICTION
             uint past     = ProbePastEnvironment(probe);
             bool skyDelta = ProbeNeedsSkyDelta(past);
@@ -329,8 +337,16 @@ void main()
                 {
                     accepted = min(accepted, 16.0);
                 }
+                // Follow the cache with a short window while it follows a light edit, as its cells do
+                // (kWorldEditHold): a long history lagged the change. Where added light may make up the probe's
+                // value, the window is also a floor; the edit's evidence restarted it, which showed the cache's
+                // noise.
+                if (edited.x)
+                {
+                    accepted = min(accepted, edited.y ? kProbeAddedWindow : kProbeEditWindow);
+                }
                 uncapped = accepted;
-                age      = WorldHistoryCap(held, clamp(sigma, .15, .75) / sqrt(float(batches)), accepted);
+                age      = edited.y ? accepted : WorldHistoryCap(held, clamp(sigma, .15, .75) / sqrt(float(batches)), accepted);
 #    ifdef PROBE_SKY_PREDICTION
                 if (lane == 0u && skyDelta && age > 1.0)
                 {
@@ -383,7 +399,10 @@ void main()
             // Weight the temporal observations by the fraction of the cell means
             // that has responded to the current lighting since the last edit.
 #ifdef PROBE_LOCAL_RESPONSE
-            float confidence = lane == 1u ? ProbeObservationConfidence(pastResponse) : 1.0;
+            // The cache follows a light edit within its short windows (kWorldEditWindow), so a probe the edit changed
+            // takes each observation in full. Waiting for the cache's settled confidence, which assumes its full
+            // history, froze such probes on the old light for hundreds of frames.
+            float confidence = lane == 1u && !edited.x ? ProbeObservationConfidence(pastResponse) : 1.0;
 #else
             float confidence = lane == 1u ? uintBitsToFloat(sourceSignature.w) : 1.0;
 #endif

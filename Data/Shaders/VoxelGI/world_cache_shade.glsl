@@ -1,5 +1,6 @@
 #define GI_CACHE_WRITE
 #define WRC_LIGHTING_WRITE
+#define WORLD_CACHE_UPDATE
 #include "hybrid_guides.glsl"
 #include "world_cache.glsl"
 #include "world_cache_accumulate.glsl"
@@ -25,27 +26,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // history window, since current radiance cannot bound the energy that disappeared.
 const uint kWorldLightAddedTransitionFrames = 16u;
 
-// Whether an edit in the last `window` frames took light away anywhere: a removed, disabled, dimmed,
-// recoloured, moved or re-aimed source. An overwritten entry counts, since it can no longer be checked.
+// Whether an edit in the last `window` frames took light away anywhere (WorldEditTakesLight).
 bool WorldLightRemoved(uint window)
 {
-    bool removed = editLog.z != 0u && worldCache.schedule.x - editLog.z < window;
-    for (uint i = 0u; i < editLog.y && !removed; ++i)
-    {
-        WorldLightEdit edit = lightEdits[(editLog.x + kWorldEditCapacity - 1u - i) % kWorldEditCapacity];
-        if (worldCache.schedule.x - edit.stamp.x >= window)
-        {
-            break;
-        }
-        bool sameSource = edit.after.positionRange == edit.before.positionRange
-                       && edit.after.directionType == edit.before.directionType
-                       && edit.after.coneShadow == edit.before.coneShadow;
-        removed         = edit.before.colorIntensity.w > 0.0
-                       && (!sameSource
-                           || any(lessThan(edit.after.colorIntensity.rgb * edit.after.colorIntensity.w,
-                                           edit.before.colorIntensity.rgb * edit.before.colorIntensity.w)));
-    }
-    return removed;
+    return removalLog.x != 0u && worldCache.schedule.x - removalLog.x < window;
 }
 
 // Importance across the six records depends on incident power. The cosine
@@ -230,6 +214,20 @@ void WorldMeasureLights(uint slot, vec3 position, vec3 geometric)
         if (change > 0.0)
         {
             WorldRecordResponse(slot, change);
+        }
+    }
+    // The prediction covers only the changed sources' direct light. The bounce they add to or take from this cell,
+    // and from the cells it reads, fills or drains through feedback (kWorldEditHold).
+    if (slot != kNoWorldCell && editLog.w != 0u && responseLog.x != 0u && responseLog.y - responseLog.x < kWorldEditHold)
+    {
+        bool  found;
+        float residual;
+        vec3  value = WorldEvaluate(slot, geometric, geometric, found, residual);
+        bvec2 held =
+            found ? WorldHoldsEditedLight(position, HybridLuminance(value), worldCache.lightCount.w != 0u) : bvec2(false);
+        if (held.x)
+        {
+            atomicOr(worldCells[slot].parentAge, held.y ? kWorldEditTransition | kWorldAddedTransition : kWorldEditTransition);
         }
     }
 }

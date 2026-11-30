@@ -32,9 +32,10 @@ struct WorldCacheFrameData
 };
 static_assert(sizeof(WorldCacheFrameData) == 32 + 16 * (MaxSceneLights + 1) + 16 + 32 * 48 + 16 * ((MaxSceneLights + 4u) / 4u));
 // Global lighting response and per-light probe guides shared by the cache and screen probes. The settled
-// and moving light-edit logs each hold 32 edits of nine vectors; the moving log adds one header vector.
+// and moving light-edit logs each hold 32 edits of nine vectors; the moving log adds one header vector, and the
+// removal log one more (world_cache_lighting.glsl).
 constexpr uint32_t WorldCacheLightingBytes = (7u + MaxSceneLights + 1u + 2u * ((MaxSceneLights + 4u) / 4u) + 1u
-                                              + MaxSceneLights / 2u + 4u * (MaxSceneLights + 1u) + 2u * 9u * 32u + 24u)
+                                              + MaxSceneLights / 2u + 4u * (MaxSceneLights + 1u) + 2u * 9u * 32u + 25u)
                                            * sizeof(Vec4);
 
 class WorldRadianceCache

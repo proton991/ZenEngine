@@ -37,7 +37,11 @@ void AppendLightEdit(SceneLight before, SceneLight after, uvec2 id)
         if (settled)
         {
             responseLog.x = update.frame;
-            uint slot     = editLog.x;
+            if (WorldEditTakesLight(before, after))
+            {
+                removalLog.x = update.frame;
+            }
+            uint slot = editLog.x;
             if (editLog.y == kWorldEditCapacity)
             {
                 editLog.z = lightEdits[slot].stamp.x;
@@ -136,6 +140,7 @@ void main()
     if (initialize)
     {
         movingLog   = uvec4(0u);
+        removalLog  = uvec4(0u);
         responseLog = uvec4(0u, update.frame, 0u, 0u);
     }
     // Observe the GPU's lighting inputs directly. No CPU revision or reset hint is
