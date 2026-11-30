@@ -25,6 +25,7 @@ template <class Archive> void Fields(Archive& archive, rc::SceneLight& value)
     archive.Field("direction", value.direction);
     archive.Field("color", value.color);
     archive.Field("intensity", value.intensity);
+    archive.Field("indirectIntensity", value.indirectIntensity, false);
     archive.Field("range", value.range);
     archive.Field("innerAngleDegrees", value.innerAngleDegrees);
     archive.Field("outerAngleDegrees", value.outerAngleDegrees);

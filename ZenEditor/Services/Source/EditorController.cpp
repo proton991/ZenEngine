@@ -292,6 +292,13 @@ float EditorController::GetMaxLightIntensity(rc::SceneLightType type) const
     return rc::MaxLightIntensity(type, std::max(diagonal, 0.01f));
 }
 
+float EditorController::GetLightUnitScale(rc::SceneLightType type) const
+{
+    const float scale = m_rendering.GetDraft().normalizationScale;
+
+    return type == rc::SceneLightType::eDirectional ? 1.0f : 1.0f / (scale * scale);
+}
+
 bool EditorController::AddRenderingLight(rc::SceneLightType type)
 {
     rc::RenderingSettings draft = m_rendering.GetDraft();

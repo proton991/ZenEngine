@@ -478,6 +478,11 @@ bool RenderScene::Update()
 
     m_sceneUniformData.lightInfo.w = backward.z;
 
+    // Environment setters write only the direct copy, and the frame graph is built right after this update.
+    m_indirectSceneUniformData = m_sceneUniformData;
+
+    m_lights.WriteIndirectUniforms(m_indirectSceneUniformData);
+
     return ready;
 }
 
@@ -725,5 +730,10 @@ const uint8_t* RenderScene::GetCameraUniformData() const
 const uint8_t* RenderScene::GetSceneUniformData() const
 {
     return reinterpret_cast<const uint8_t*>(&m_sceneUniformData);
+}
+
+const uint8_t* RenderScene::GetIndirectSceneUniformData() const
+{
+    return reinterpret_cast<const uint8_t*>(&m_indirectSceneUniformData);
 }
 } // namespace zen::rc

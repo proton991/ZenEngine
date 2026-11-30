@@ -96,7 +96,7 @@ void HybridGIRenderer::Prepare(const RenderView& view, RenderScene& scene)
     m_recordedVertices                  = scene.GetVertexBuffer();
     m_recordedVertexGeneration          = scene.GetVertexGeneration();
     m_recordedProjectionView            = camera.projViewMatrix;
-    const SceneUniformData& lighting    = *reinterpret_cast<const SceneUniformData*>(scene.GetSceneUniformData());
+    const SceneUniformData& lighting    = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
     m_recordedViewPosition              = lighting.viewPos;
     m_recordedViewDirection             = Vec4(glm::normalize(Vec3(glm::inverse(camera.view)[2])), 0);
     m_uniforms.reconstruction           = BuildGBufferUniformData(camera.projViewMatrix);
@@ -351,7 +351,7 @@ void HybridGIRenderer::BindTraceInputs(RDGDispatchPassDesc& pass,
             voxelGI.BindFieldInputs(pass);
         }
     }
-    pass.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+    pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     pass.BindStorageBuffer("HybridGuidePrevious", m_guide[1 - m_current]);
 }
 
@@ -456,7 +456,7 @@ void HybridGIRenderer::RecordRadianceCache(VoxelGIRenderer& voxelGI, bool enable
         voxelGI.BindHardwareRayInputs(update, false);
         voxelGI.BindLightingInputs(update, true);
         voxelGI.BindEnvironmentSamplingInputs(update);
-        update.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+        update.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         BindRadianceCache(update);
         SetHybridRayTracingGroups(update, 2);
         const glm::uvec2 extent = (m_extent + glm::uvec2(3)) / 4u;
@@ -495,7 +495,7 @@ void HybridGIRenderer::RecordNativeProbeBenchmark(VoxelGIRenderer& voxelGI)
         voxelGI.BindHardwareRayInputs(trace, false);
         voxelGI.BindLightingInputs(trace, true);
         voxelGI.BindEnvironmentSamplingInputs(trace);
-        trace.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+        trace.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         BindRadianceCache(trace);
         trace.BindStorageBuffer("NativeProbeRays", rays, RDGContentGuarantee::eFullWrite);
         HeapVector<RHIRayTracingShaderGroup> groups = {{RHIRayTracingShaderGroupType::eRayGeneration, 0},
@@ -540,7 +540,7 @@ void HybridGIRenderer::RecordReSTIRResample(VoxelGIRenderer&         voxelGI,
                                     : NameID(fmt::format("ReSTIRSpatial{}{}", names[signal], stage - 1)));
     BindGuides(resample);
     voxelGI.BindHardwareRayInputs(resample, false);
-    resample.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+    resample.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     ReSTIRUniformData parameters = restirData;
     parameters.options.w         = stage;
     resample.BindValue("uReSTIRData", parameters);
@@ -623,13 +623,13 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
     RDGResourceManager* resources = graph->GetResourceManager();
     RDGTexture          pyramids[2];
     const bool          skyLight =
-        HasSkyLight(m_recordedSettings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetSceneUniformData()));
+        HasSkyLight(m_recordedSettings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetIndirectSceneUniformData()));
     const char*        skyVariant = skyLight ? "" : "NoSky";
     RDGComputePassDesc preblur;
     preblur.SetShaderProgramName(skyLight ? "GIDenoisePreblurSP" : "GIDenoisePreblurNoSkySP");
     preblur.SetPassTag("GIDenoisePreblur");
     BindGuides(preblur);
-    preblur.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+    preblur.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     preblur.BindSampledTexture("rawSky", m_sampler, rawSky);
     preblur.BindSampledTexture("rawBounce", m_sampler, rawBounce);
     preblur.BindSampledTexture("rawSpecular", m_sampler, rawSpecular);
@@ -712,7 +712,7 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
     temporal.SetPassTag("GIDenoiseTemporal");
     temporal.allowCulling = false;
     BindGuides(temporal);
-    temporal.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+    temporal.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     temporal.BindSampledTexture("preblurSignals", m_sampler, pyramids[0]);
     temporal.BindSampledTexture("rawReflection", m_sampler, rawReflection);
     const uint32_t   signalHistory[] = {Sky, Specular, Bounce};
@@ -752,7 +752,7 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
                                stage == 0 && m_recordedSettings.antiFirefly ? "AntiFirefly" : "", skyVariant)));
         pass.SetPassTag(tag);
         BindGuides(pass);
-        pass.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+        pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         pass.BindSampledTexture("historyLength", m_sampler, m_history[m_current][Length]->GetDefaultView());
         pass.BindSampledTexture("reflectionHistory", m_sampler, m_history[m_current][Reflection]->GetDefaultView());
         if (stage == 0)
@@ -803,15 +803,15 @@ void HybridGIRenderer::ReconstructOutput(VoxelGIRenderer& voxelGI)
     m_missingReceiver = {};
     if (m_extent != m_outputExtent)
     {
-        const bool skyLight =
-            HasSkyLight(voxelGI.GetSettings(), *reinterpret_cast<const SceneUniformData*>(m_scene->GetSceneUniformData()));
+        const bool skyLight = HasSkyLight(voxelGI.GetSettings(),
+                                          *reinterpret_cast<const SceneUniformData*>(m_scene->GetIndirectSceneUniformData()));
         RDGResourceManager* resources = m_device->GetCurrentFrameRDG()->GetResourceManager();
         RDGComputePassDesc  pass;
         // Reduced resolution always runs the denoiser: reference diagnostics trace every pixel.
         pass.SetShaderProgramName(skyLight ? "HybridReconstructSP" : "HybridReconstructNoSkySP");
         pass.SetPassTag("HybridReconstruct");
         BindHybridReceiverGuides(pass, m_sampler, m_uniforms);
-        pass.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+        pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         pass.BindSampledTexture("reducedPosition", m_sampler, m_receiverGuides[5]);
         pass.BindSampledTexture("reducedNormal", m_sampler, m_receiverGuides[1]);
         pass.BindSampledTexture("reducedSurface", m_sampler, m_receiverGuides[3]);
@@ -908,14 +908,14 @@ void HybridGIRenderer::StabilizeOutput()
     if (m_stabilizeOutput)
     {
         const bool skyLight =
-            HasSkyLight(m_recordedSettings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetSceneUniformData()));
+            HasSkyLight(m_recordedSettings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetIndirectSceneUniformData()));
         RDGComputePassDesc pass;
         pass.SetShaderProgramName(skyLight ? "GIDenoiseStabilizeSP" : "GIDenoiseStabilizeNoSkySP");
         pass.SetPassTag("GIDenoiseStabilize");
         HybridGIUniformData uniforms = m_uniforms;
         uniforms.sampling.w          = uniforms.sampling.w != 0 && m_outputHistoryValid ? 1u : 0u;
         BindHybridReceiverGuides(pass, m_sampler, uniforms);
-        pass.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+        pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         const char* const inputs[]   = {"inputSky", "inputSpecular", "inputBounce"};
         const char* const previous[] = {"previousSky",    "previousSpecular", "previousBounce", "previousPosition",
                                         "previousNormal", "previousSurface",  "previousAge"};
@@ -1032,8 +1032,9 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
         m_resetReason         = m_probePath != probes ? "gather_method" : "resize";
         m_preparedResetReason = m_resetReason;
     }
-    m_probePath         = probes;
-    const bool skyLight = HasSkyLight(settings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetSceneUniformData()));
+    m_probePath = probes;
+    const bool skyLight =
+        HasSkyLight(settings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetIndirectSceneUniformData()));
     // The qualified no-environment path has no learned guide and uses 8x8 groups.
     const bool noGuide = !countRequested && !m_deterministicGuideCapture && !skyLight;
     const bool ready   = countValid && m_prepared
@@ -1286,7 +1287,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                     TraceProgram("HybridGuidePrepare", countRequested, false, m_deterministicGuideCapture));
                 prepare.SetPassTag("HybridGuidePrepare");
                 prepare.BindValue("uHybridData", m_uniforms);
-                prepare.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+                prepare.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
                 voxelGI.BindLightingInputs(prepare);
                 voxelGI.BindEnvironmentSamplingInputs(prepare);
                 prepare.BindStorageBuffer("HybridGuidePrevious", m_guide[1 - m_current]);
@@ -1413,7 +1414,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                 finish.SetShaderProgramName(m_deterministicGuideCapture ? "HybridGuideFinishExactSP" : "HybridGuideFinishSP");
                 finish.SetPassTag("HybridGuideFinish");
                 finish.BindValue("uHybridData", m_uniforms);
-                finish.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+                finish.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
                 voxelGI.BindLightingInputs(finish);
                 voxelGI.BindEnvironmentSamplingInputs(finish);
                 finish.BindStorageBuffer("HybridGuidePrevious", m_guide[1 - m_current]);
@@ -1470,7 +1471,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                 temporal.SetPassTag("HybridTemporal");
                 temporal.allowCulling = false;
                 BindGuides(temporal);
-                temporal.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+                temporal.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
                 temporal.BindSampledTexture("rawSky", m_sampler, rawSky);
                 temporal.BindSampledTexture("rawSpecular", m_sampler, rawSpecular);
                 temporal.BindSampledTexture("rawBounce", m_sampler, rawBounce);

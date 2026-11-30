@@ -274,7 +274,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     RenderGraph&            graph      = *m_device->GetCurrentFrameRDG();
     const uint32_t          bits       = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32;
     const uint32_t          cellGroups = (m_capacity + 255u) / 256u;
-    const SceneUniformData& lighting   = *reinterpret_cast<const SceneUniformData*>(scene.GetSceneUniformData());
+    const SceneUniformData& lighting   = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
     m_cache.previousCamera             = m_cache.camera;
     m_cache.camera                     = lighting.viewPos;
     const float scale                  = scene.GetVoxelSceneBounds().GetMaxExtent();

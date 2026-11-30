@@ -110,14 +110,15 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     source.rendering.cameraLight.followCamera       = false;
     source.rendering.environment.rotationDegrees    = 65.0f;
     source.rendering.lights.push_back({9007199254740993ull, rc::LightOrigin::eManual, {}});
-    source.rendering.debug.lightId = source.rendering.lights[0].id;
-    source.camera.eye              = Vec3(3, 2, 4);
-    source.camera.orthographic     = true;
-    source.run.followWindow        = false;
-    source.run.fullscreen          = false;
-    source.run.presentMode         = RHIPresentMode::eMailbox;
-    source.run.rhiMode             = RHIExecutionMode::eInline;
-    source.animationEnabled        = false;
+    source.rendering.lights[0].light.indirectIntensity = 0.5f;
+    source.rendering.debug.lightId                     = source.rendering.lights[0].id;
+    source.camera.eye                                  = Vec3(3, 2, 4);
+    source.camera.orthographic                         = true;
+    source.run.followWindow                            = false;
+    source.run.fullscreen                              = false;
+    source.run.presentMode                             = RHIPresentMode::eMailbox;
+    source.run.rhiMode                                 = RHIExecutionMode::eInline;
+    source.animationEnabled                            = false;
 
     std::string json;
     std::string error;
@@ -129,6 +130,7 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     EXPECT_EQ(loaded.rendering.gi, source.rendering.gi);
     EXPECT_EQ(loaded.rendering.transparency, source.rendering.transparency);
     EXPECT_EQ(loaded.rendering.lights[0].id, 9007199254740993ull);
+    EXPECT_EQ(loaded.rendering.lights[0].light.indirectIntensity, 0.5f);
     EXPECT_EQ(loaded.rendering.debug.lightId, 9007199254740993ull);
     EXPECT_EQ(loaded.camera.eye, source.camera.eye);
     EXPECT_TRUE(loaded.camera.orthographic);
@@ -175,6 +177,23 @@ TEST(RuntimeLaunch, OlderSetupsKeepWorldCacheFeedbackEnabled)
     RuntimeLaunchSettings loaded;
     ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
     EXPECT_TRUE(loaded.rendering.gi.cone.worldCacheFeedback);
+}
+
+TEST(RuntimeLaunch, OlderSetupsGiveLightsFullIndirectIntensity)
+{
+    RuntimeLaunchSettings source = Fixture();
+    source.rendering.lights.push_back({1, rc::LightOrigin::eManual, {}});
+    std::string json;
+    std::string error;
+    ASSERT_TRUE(EncodeRuntimeLaunchSettings(source, json, error)) << error;
+    const std::string field    = "\"indirectIntensity\":1,";
+    const size_t      position = json.find(field);
+    ASSERT_NE(position, std::string::npos) << json;
+    json.erase(position, field.size());
+    RuntimeLaunchSettings loaded;
+    ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
+    ASSERT_EQ(loaded.rendering.lights.size(), 1u);
+    EXPECT_EQ(loaded.rendering.lights[0].light.indirectIntensity, 1.0f);
 }
 
 TEST(RuntimeLaunch, NormalMapsDefaultOnAndRejectNonBooleanValues)

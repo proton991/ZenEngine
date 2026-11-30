@@ -39,9 +39,10 @@ uint32_t CameraLightShadowFaces(const CameraLightSettings& settings)
 bool EqualSceneLight(const SceneLight& left, const SceneLight& right)
 {
     return left.type == right.type && left.position == right.position && left.direction == right.direction
-        && left.color == right.color && left.intensity == right.intensity && left.range == right.range
-        && left.innerAngleDegrees == right.innerAngleDegrees && left.outerAngleDegrees == right.outerAngleDegrees
-        && left.enabled == right.enabled && left.castsShadows == right.castsShadows && left.movable == right.movable;
+        && left.color == right.color && left.intensity == right.intensity && left.indirectIntensity == right.indirectIntensity
+        && left.range == right.range && left.innerAngleDegrees == right.innerAngleDegrees
+        && left.outerAngleDegrees == right.outerAngleDegrees && left.enabled == right.enabled
+        && left.castsShadows == right.castsShadows && left.movable == right.movable;
 }
 
 float MaxLightIntensity(SceneLightType type, float sceneExtent)
@@ -87,7 +88,8 @@ bool SceneLights::Validate(const SceneLight& light)
 
     return light.type <= SceneLightType::eSpot && FiniteVector(light.position) && FiniteVector(light.direction)
         && FiniteVector(light.color) && glm::all(glm::greaterThanEqual(light.color, Vec3(0.0f)))
-        && std::isfinite(light.intensity) && light.intensity >= 0.0f && std::isfinite(light.range) && light.range >= 0.0f
+        && std::isfinite(light.intensity) && light.intensity >= 0.0f && std::isfinite(light.indirectIntensity)
+        && light.indirectIntensity >= 0.0f && std::isfinite(light.range) && light.range >= 0.0f
         && glm::dot(direction, direction) > 1e-12 && std::isfinite(light.innerAngleDegrees)
         && std::isfinite(light.outerAngleDegrees) && light.innerAngleDegrees >= 0.0f
         && light.innerAngleDegrees < light.outerAngleDegrees && light.outerAngleDegrees <= 90.0f;
@@ -220,6 +222,19 @@ void SceneLights::WriteUniforms(SceneUniformData& uniforms) const
     }
 
     uniforms.lightInfo = Vec4(static_cast<float>(count), 0.0f, 0.0f, 0.0f);
+}
+
+void SceneLights::WriteIndirectUniforms(SceneUniformData& uniforms) const
+{
+    uint32_t count = 0;
+
+    for (const LightEntry& entry : m_lights)
+    {
+        if (entry.light.enabled)
+        {
+            uniforms.lights[count++].colorIntensity.w *= entry.light.indirectIntensity;
+        }
+    }
 }
 
 HeapVector<SceneLight> BuildSceneLights(const sg::Scene& scene)
@@ -472,6 +487,8 @@ HeapVector<ConfiguredLight> LoadSceneLights(const platform::ConfigLoader& config
             valid                  &= config.ReadVec3(key + "color", light.color);
 
             valid                  &= config.ReadNumber(key + "intensity", light.intensity);
+
+            valid                  &= config.ReadNumber(key + "indirect_intensity", light.indirectIntensity);
 
             valid                  &= config.ReadNumber(key + "range", light.range);
 

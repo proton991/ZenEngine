@@ -295,6 +295,12 @@ const uint8_t* RenderScene::GetSceneUniformData() const
 
     return reinterpret_cast<const uint8_t*>(&sceneInputs.uniforms);
 }
+
+const uint8_t* RenderScene::GetIndirectSceneUniformData() const
+{
+    // Injected lights already carry the intensity GI should see.
+    return GetSceneUniformData();
+}
 } // namespace zen::rc
 
 namespace zen::rc

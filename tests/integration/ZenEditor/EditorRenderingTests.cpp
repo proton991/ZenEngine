@@ -2006,13 +2006,15 @@ TEST_P(EditorRendering, RenderingConfigurationLightsCameraAndResourceApply)
         EXPECT_EQ(editor.GetViewport().GetSnapshot().settings.resolution, grid);
 
         // Light, environment, GI and output edits stay live while the grid waits for Apply.
-        settings.environment.intensity           = 2.5f;
+        settings.environment.intensity                   = 2.5f;
 
-        settings.lights.front().light.intensity *= 0.5f;
+        settings.lights.front().light.intensity         *= 0.5f;
 
-        settings.gi.cone.indirectIntensity       = 1.5f;
+        settings.lights.front().light.indirectIntensity  = 0.25f;
 
-        settings.debug.output                    = rc::DebugOutput::eDepth;
+        settings.gi.cone.indirectIntensity               = 1.5f;
+
+        settings.debug.output                            = rc::DebugOutput::eDepth;
 
         ASSERT_TRUE(editor.StageRenderingSettings(settings));
 
@@ -2062,6 +2064,28 @@ TEST_P(EditorRendering, RenderingConfigurationLightsCameraAndResourceApply)
     ASSERT_TRUE(FrameWithPreparedGI(*device, editor));
 
     EXPECT_EQ(editor.GetViewport().GetSnapshot().status.effective, rc::RenderAlgorithm::eVoxelGI);
+
+    {
+        // GI and reflection passes see a light scaled by its indirect intensity; direct lighting sees it unscaled.
+        const rc::RenderScene&      scene  = *editor.GetViewport().GetRenderScene();
+        const rc::SceneUniformData& direct = *reinterpret_cast<const rc::SceneUniformData*>(scene.GetSceneUniformData());
+        const rc::SceneUniformData& indirect =
+            *reinterpret_cast<const rc::SceneUniformData*>(scene.GetIndirectSceneUniformData());
+        ASSERT_TRUE(settings.lights.front().light.enabled);
+        ASSERT_GT(settings.lights.front().light.intensity, 0.0f);
+        // Only the edited light carries 0.25; every other light reaches GI at full strength.
+        uint32_t scaled = 0;
+        uint32_t full   = 0;
+        for (uint32_t index = 0; index < static_cast<uint32_t>(direct.lightInfo.x); ++index)
+        {
+            const float light  = direct.lights[index].colorIntensity.w;
+            const float gi     = indirect.lights[index].colorIntensity.w;
+            scaled            += uint32_t(light > 0.0f && gi == light * 0.25f);
+            full              += uint32_t(gi == light);
+        }
+        EXPECT_EQ(scaled, 1u);
+        EXPECT_EQ(full + 1u, static_cast<uint32_t>(direct.lightInfo.x));
+    }
 
     settings.gi.averagedReflectance    = true;
 

@@ -318,6 +318,10 @@ public:
 
     const uint8_t* GetSceneUniformData() const;
 
+    // The scene data GI and reflection passes bind: each light's intensity is scaled by its indirect intensity
+    // (SceneLight::indirectIntensity). Direct lighting binds GetSceneUniformData. Both follow the last Update.
+    const uint8_t* GetIndirectSceneUniformData() const;
+
     const HeapVector<sg::MaterialData>& GetMaterialsData() const
     {
         return m_materialsData;
@@ -440,6 +444,7 @@ private:
     HeapVector<sg::MaterialData> m_materialsData;
 
     SceneUniformData    m_sceneUniformData{};
+    SceneUniformData    m_indirectSceneUniformData{};
     SceneLights         m_lights;
     CameraLightSettings m_cameraLight;
     uint64_t            m_cameraLightRevision{0};

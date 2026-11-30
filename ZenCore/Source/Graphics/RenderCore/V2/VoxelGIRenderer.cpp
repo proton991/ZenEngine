@@ -567,7 +567,7 @@ void VoxelGIRenderer::PrepareLightCache(bool requested)
 
 void VoxelGIRenderer::BindFrameData(RDGPassDescBase& pass) const
 {
-    pass.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+    pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
 
     pass.BindValue("uGISettings", m_uniforms);
 }
@@ -1144,7 +1144,7 @@ void VoxelGIRenderer::BuildLightOccluders()
         BindRayTotals(pass);
     }
     pass.BindValue("uGISettings", m_uniforms);
-    pass.BindValue("uSceneData", m_scene->GetSceneUniformData(), sizeof(SceneUniformData));
+    pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     m_rayQuery.BindInputs(pass, *m_scene);
     pass.BindStorageBuffer("LightOccluders", m_lightOccluders, RDGContentGuarantee::eFullWrite);
     // Rebuild from this frame's published geometry and lights. No stale cache survives scene edits or declined frames.

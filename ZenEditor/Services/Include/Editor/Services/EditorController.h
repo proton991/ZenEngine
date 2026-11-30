@@ -71,9 +71,14 @@ public:
 
     bool AddRenderingLight(rc::SceneLightType type);
 
-    // The intensity range a light of this type can take in the loaded scene: up to where GI saturates
-    // (rc::MaxLightIntensity).
+    // The slider range of a light of this type in the loaded scene: up to where GI saturates (rc::MaxLightIntensity).
+    // Larger intensities are valid; they brighten only the direct light.
     float GetMaxLightIntensity(rc::SceneLightType type) const;
+
+    // Physical units per renderer intensity unit for a light of this type: candela for point and spot lights, whose
+    // renderer intensity is scaled by the squared scene normalization to keep illuminance, and lux for directional
+    // lights, which keep their imported value.
+    float GetLightUnitScale(rc::SceneLightType type) const;
 
     bool AddBoundsLights(bool corners);
 

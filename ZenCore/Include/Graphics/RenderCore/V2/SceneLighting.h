@@ -34,12 +34,15 @@ struct SceneLight
     Vec3           direction{0.0f, -1.0f, 0.0f};
     Vec3           color{1.0f};
     float          intensity{5.0f};
-    float          range{1000.0f};
-    float          innerAngleDegrees{20.0f};
-    float          outerAngleDegrees{35.0f};
-    bool           enabled{true};
-    bool           castsShadows{true};
-    bool           movable{false};
+    // Scales the light's contribution to GI and reflections, leaving its direct light unchanged; zero removes the
+    // light from GI (Unreal's Indirect Lighting Intensity). GI passes see intensity * indirectIntensity.
+    float indirectIntensity{1.0f};
+    float range{1000.0f};
+    float innerAngleDegrees{20.0f};
+    float outerAngleDegrees{35.0f};
+    bool  enabled{true};
+    bool  castsShadows{true};
+    bool  movable{false};
 };
 
 struct CameraLightSettings
@@ -115,6 +118,9 @@ public:
     const SceneLight* Find(LightId id) const;
 
     void WriteUniforms(SceneUniformData& uniforms) const;
+
+    // Scales the intensity of each light WriteUniforms wrote by its indirect intensity, for the GI passes' copy.
+    void WriteIndirectUniforms(SceneUniformData& uniforms) const;
 
     const HeapVector<LightEntry>& GetEntries() const
     {

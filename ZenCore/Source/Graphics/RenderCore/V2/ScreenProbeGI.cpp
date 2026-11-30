@@ -217,7 +217,7 @@ void ScreenProbeGI::BindTrace(RDGPassDescBase&           pass,
     Bind(pass, receiver, sampler);
     cache.Bind(pass);
     pass.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
-    pass.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+    pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     if (voxelGI.UsesRayTracingPipeline())
     {
         voxelGI.BindHardwareRayInputs(pass, false);
@@ -272,7 +272,7 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
     RDGComputePassDesc setup;
     setup.SetShaderProgramName("ScreenProbeSourceSetupSP");
     setup.SetPassTag("ScreenProbeSourceSetup");
-    setup.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+    setup.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     voxelGI.BindLightingInputs(setup);
     voxelGI.BindEnvironmentSamplingInputs(setup);
     setup.BindStorageBuffer("ScreenProbeSourceLights", lights, RDGContentGuarantee::eFullWrite);
@@ -283,7 +283,7 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
         pass.SetShaderProgramName(stage == 0 ? "ScreenProbeSourcesCoarseSP" : "ScreenProbeSourcesSP");
         pass.SetPassTag(stage == 0 ? "ScreenProbeSourcesCoarse" : "ScreenProbeSources");
         BindHybridReceiverGuides(pass, sampler, receiver);
-        pass.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+        pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         voxelGI.BindHardwareRayInputs(pass, false);
         pass.BindStorageBuffer("ScreenProbeSourceLights", lights);
         if (stage == 0)
@@ -336,7 +336,7 @@ void ScreenProbeGI::RecordPixelHistory(VoxelGIRenderer&           voxelGI,
     Bind(pass, uniforms, sampler);
     cache.BindLighting(pass);
     voxelGI.BindLightingInputs(pass);
-    pass.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+    pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     pass.BindValue("uScreenProbeHistory", BuildGBufferUniformData(receiver.previousProjectionView));
     pass.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
     // Use defined descriptors when no previous frame will be sampled.
@@ -454,7 +454,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     const bool recordedHits          = voxelGI.UsesRayTracingPipeline();
     m_uniforms.localResponse         = recordedHits && settings.localHistoryResponse ? 1u : 0u;
     m_uniforms.residualEnvironment   = recordedHits && skyLight ? 1u : 0u;
-    const SceneUniformData& lighting = *reinterpret_cast<const SceneUniformData*>(scene.GetSceneUniformData());
+    const SceneUniformData& lighting = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
     m_environmentHistory[m_current] =
         Vec4(lighting.environment.x * lighting.environment.z, lighting.environment.y, float(m_uniforms.residualEnvironment), 0);
     m_orientationHistory[m_current] = lighting.environmentOrientation;
@@ -508,7 +508,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     Bind(proposal, receiver, sampler);
     cache.BindLighting(proposal);
     BindHistory(proposal, "ScreenProbeCDF", "PreviousScreenProbeCDF", m_cdf);
-    proposal.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+    proposal.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     Dispatch(graph, std::move(proposal), count);
 
     const uint32_t bits = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32;
@@ -637,7 +637,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     gather.SetPassTag("ScreenProbeGather");
     Bind(gather, receiver, sampler);
     voxelGI.BindLightingInputs(gather, m_useSpecular);
-    gather.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+    gather.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     gather.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
     if (m_useSpecular)
     {
@@ -650,7 +650,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
                                                      : "ScreenProbeSpecularSP");
         specular.SetPassTag("ScreenProbePrefilter");
         Bind(specular, receiver, sampler);
-        specular.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+        specular.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         voxelGI.BindLightingInputs(specular);
         specular.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
         BindHistory(specular, "ScreenProbeSpecular", "PreviousScreenProbeSpecular", m_specular);

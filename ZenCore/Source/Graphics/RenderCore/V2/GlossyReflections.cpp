@@ -65,7 +65,7 @@ void GlossyReflections::Bind(RDGPassDescBase&           pass,
     Uniforms uniforms = m_uniforms;
     uniforms.extent.w = filterPass;
     pass.BindValue("uGlossyData", uniforms);
-    pass.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
+    pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     pass.BindStorageBuffer("GlossyCurrent", m_history[m_current]);
     pass.BindStorageBuffer("GlossyPrevious", m_history[1u - m_current]);
 }
