@@ -66,6 +66,10 @@ layout(std430, set = 1, binding = 78) readonly buffer WorldCacheLighting
 const uint kWorldEditHold       = 256u;
 const uint kWorldAddedLightHold = 64u;
 const uint kWorldEditWindow     = 4u;
+// Frames after an edit added light during which a cache record's window is also a floor. The restarts it prevents
+// happen on the edit's first frames; held for the whole added-light hold, the floor left the multi-bounce fill a
+// slow tail once it ended (LocalNativeProbesRecoverLighting read the relit cache 5% low 64 frames after an edit).
+const uint kWorldAddedFloorFrames = 16u;
 // Added light enters cache records and probes through a window of this many observations, which is also a floor.
 // The cache and the probes each average it, so their two windows together set how fast it fills in.
 const uint kWorldAddedWindow = 4u;

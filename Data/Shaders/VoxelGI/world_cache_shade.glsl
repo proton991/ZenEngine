@@ -227,7 +227,8 @@ void WorldMeasureLights(uint slot, vec3 position, vec3 geometric)
             found ? WorldHoldsEditedLight(position, HybridLuminance(value), worldCache.lightCount.w != 0u) : bvec2(false);
         if (held.x)
         {
-            atomicOr(worldCells[slot].parentAge, held.y ? kWorldEditTransition | kWorldAddedTransition : kWorldEditTransition);
+            bool floor = held.y && responseLog.y - responseLog.x < kWorldAddedFloorFrames;
+            atomicOr(worldCells[slot].parentAge, floor ? kWorldEditTransition | kWorldAddedTransition : kWorldEditTransition);
         }
     }
 }
