@@ -275,6 +275,23 @@ void EditorController::RevertRenderingSettings()
     m_renderResourcesRequested = false;
 }
 
+float EditorController::GetSceneSpan() const
+{
+    sg::AABB bounds;
+
+    return m_scene.GetSceneBounds(bounds) ? std::max(bounds.GetMaxExtent(), 0.01f) : 1.0f;
+}
+
+float EditorController::GetMaxLightIntensity(rc::SceneLightType type) const
+{
+    sg::AABB bounds;
+
+    // A light in one corner still lights the opposite corner, so the farthest distance is the bounds' diagonal.
+    const float diagonal = m_scene.GetSceneBounds(bounds) ? glm::length(bounds.GetMax() - bounds.GetMin()) : 1.0f;
+
+    return rc::MaxLightIntensity(type, std::max(diagonal, 0.01f));
+}
+
 bool EditorController::AddRenderingLight(rc::SceneLightType type)
 {
     rc::RenderingSettings draft = m_rendering.GetDraft();
@@ -289,9 +306,7 @@ bool EditorController::AddRenderingLight(rc::SceneLightType type)
 
     entry.light.position = m_camera.GetCamera().GetPos();
 
-    sg::AABB bounds;
-
-    const float span = m_scene.GetSceneBounds(bounds) ? std::max(bounds.GetMaxExtent(), 0.01f) : 1.0f;
+    const float span     = GetSceneSpan();
 
     // Put new positional lights in view so their viewport handles can be grabbed immediately.
     if (type != rc::SceneLightType::eDirectional)

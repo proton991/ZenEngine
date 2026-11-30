@@ -16,6 +16,15 @@ const char* GetLightTypeName(rc::SceneLightType type)
     return type == rc::SceneLightType::ePoint ? "Point" : type == rc::SceneLightType::eSpot ? "Spot" : "Directional";
 }
 
+// A light intensity from zero to where GI saturates (EditorController::GetMaxLightIntensity), on a slider whose grab
+// shows where the value sits in that range. Intensities span several decades, from an imported 1 cd lamp near 0.001
+// to the bound near 100, so the scale is logarithmic. Ctrl+click types an exact value, clamped to the same range.
+bool LightIntensitySlider(const char* label, float& intensity, float maximum)
+{
+    return ImGui::SliderFloat(label, &intensity, 0.0f, maximum, "%.5g",
+                              ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_NoRoundToFormat | ImGuiSliderFlags_AlwaysClamp);
+}
+
 class RenderSettingsPanel final : public EditorPanel
 {
 public:
@@ -250,13 +259,23 @@ private:
 
                     changed               |= ImGui::Checkbox("Enabled", &light.enabled);
 
-                    changed               |= ImGui::Combo(PropertyLabel("Type").c_str(), &type, types, 3);
+                    const bool retyped     = ImGui::Combo(PropertyLabel("Type").c_str(), &type, types, 3);
+
+                    changed               |= retyped;
 
                     light.type             = static_cast<rc::SceneLightType>(type);
 
+                    // Zero to where GI saturates; a light changing type keeps the most its new type allows.
+                    const float maxIntensity = editor.GetMaxLightIntensity(light.type);
+
+                    if (retyped)
+                    {
+                        light.intensity = std::min(light.intensity, maxIntensity);
+                    }
+
                     changed |= ImGui::ColorEdit3(PropertyLabel("Color").c_str(), &light.color.x, ImGuiColorEditFlags_Float);
 
-                    changed |= ImGui::DragFloat(PropertyLabel("Intensity").c_str(), &light.intensity, 0.01f);
+                    changed |= LightIntensitySlider(PropertyLabel("Intensity").c_str(), light.intensity, maxIntensity);
 
                     if (light.type != rc::SceneLightType::eDirectional)
                     {
@@ -340,8 +359,8 @@ private:
             changed |=
                 ImGui::ColorEdit3(PropertyLabel("Ball color").c_str(), &draft.cameraLight.color.x, ImGuiColorEditFlags_Float);
 
-            changed |=
-                ImGui::DragFloat(PropertyLabel("Ball intensity").c_str(), &draft.cameraLight.intensity, 0.0001f, 0, 0, "%.4f");
+            changed |= LightIntensitySlider(PropertyLabel("Ball intensity").c_str(), draft.cameraLight.intensity,
+                                            editor.GetMaxLightIntensity(rc::SceneLightType::ePoint));
 
             changed |= ImGui::DragFloat(PropertyLabel("Light range").c_str(), &draft.cameraLight.range, 0.001f, 0, 0, "%.3f");
 

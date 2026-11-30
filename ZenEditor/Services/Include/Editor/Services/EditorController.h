@@ -71,6 +71,10 @@ public:
 
     bool AddRenderingLight(rc::SceneLightType type);
 
+    // The intensity range a light of this type can take in the loaded scene: up to where GI saturates
+    // (rc::MaxLightIntensity).
+    float GetMaxLightIntensity(rc::SceneLightType type) const;
+
     bool AddBoundsLights(bool corners);
 
     void ResetRenderingLights();
@@ -180,6 +184,9 @@ private:
     void                      CommitSourceProcessing(const asset::SceneImportRequest& request, bool cacheHit);
 
     PickStamp MakeStamp() const;
+
+    // Largest extent of the loaded scene in renderer units; it sets how far from the camera new lights appear.
+    float GetSceneSpan() const;
 
     rc::RenderDevice&              m_device;
     runtime::RuntimeWindowSettings m_runSettings;

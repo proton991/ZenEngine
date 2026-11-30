@@ -2,6 +2,7 @@
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/V2/SceneLighting.h"
 #include "Graphics/RenderCore/V2/RenderScene.h"
+#include "Graphics/Shared/HybridGI.h"
 #include "Platform/ConfigLoader.h"
 #include <cmath>
 #include <limits>
@@ -41,6 +42,14 @@ bool EqualSceneLight(const SceneLight& left, const SceneLight& right)
         && left.color == right.color && left.intensity == right.intensity && left.range == right.range
         && left.innerAngleDegrees == right.innerAngleDegrees && left.outerAngleDegrees == right.outerAngleDegrees
         && left.enabled == right.enabled && left.castsShadows == right.castsShadows && left.movable == right.movable;
+}
+
+float MaxLightIntensity(SceneLightType type, float sceneExtent)
+{
+    // EvaluateLight divides by the squared distance in the renderer's normalized space; irradiance/pi
+    // reaches the bound at that distance when intensity = bound * pi * distance^2.
+    const float saturated = static_cast<float>(ZEN_WORLD_IRRADIANCE_BOUND) * glm::pi<float>();
+    return type == SceneLightType::eDirectional ? saturated : saturated * sceneExtent * sceneExtent;
 }
 
 bool RenderScene::SetEnvironmentLighting(float intensity, float rotationDegrees, bool enabled, bool visible)

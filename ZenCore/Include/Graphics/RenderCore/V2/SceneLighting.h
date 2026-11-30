@@ -62,6 +62,13 @@ uint32_t CameraLightShadowFaces(const CameraLightSettings& settings);
 
 bool EqualSceneLight(const SceneLight& left, const SceneLight& right);
 
+// The largest intensity GI can represent for a light of this type in a scene whose farthest two points are
+// sceneExtent apart in normalized units (its bounds' diagonal). The world cache bounds each sample's irradiance/pi to
+// ZEN_WORLD_IRRADIANCE_BOUND; a light this bright reaches that bound across the whole scene, so more intensity would
+// brighten only its direct light.
+// Positional lights fall off with the squared normalized distance; directional lights do not fall off.
+float MaxLightIntensity(SceneLightType type, float sceneExtent);
+
 // vec4-only layout shared with Common/scene_lighting.glsl (std140).
 struct GPULight
 {

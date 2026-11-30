@@ -412,7 +412,12 @@ TEST_P(EditorRendering, PlayPreservesAnimatedCameraOnReturnAndNavigation)
     {
         ASSERT_TRUE(editor.AddRenderingLight(type));
         ASSERT_TRUE(rc::ValidateRenderingSettings(editor.GetRenderingState().GetDraft(), error)) << error;
+        // A new light starts inside the range its intensity slider allows.
+        const float intensity = editor.GetRenderingState().GetDraft().lights.back().light.intensity;
+        EXPECT_GT(intensity, 0.0f);
+        EXPECT_LE(intensity, editor.GetMaxLightIntensity(type));
     }
+    EXPECT_LE(rc::CameraLightSettings{}.intensity, editor.GetMaxLightIntensity(rc::SceneLightType::ePoint));
     Vec3 origin;
     Vec3 direction;
     editor.GetCamera().MakeRay(Vec2(0.5f), origin, direction);
