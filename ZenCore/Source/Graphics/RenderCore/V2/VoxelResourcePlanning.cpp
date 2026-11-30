@@ -74,6 +74,17 @@ uint32_t PlanGIRadianceCache(const RHIGPUMemoryStats&  memory,
     return capacity;
 }
 
+uint32_t ChooseGIRadianceCacheCapacity(uint32_t live, uint32_t planned, bool replanned, bool underPressure)
+{
+    uint32_t capacity = live != 0 && !replanned ? std::min(live, planned) : planned;
+    // A plan of a quarter of the live size still leaves free headroom of about the cache's own size.
+    if (live != 0 && !underPressure && planned >= live / 4u)
+    {
+        capacity = std::max(capacity, live);
+    }
+    return capacity;
+}
+
 GIResourceStatus ValidateGIStorageBuffer(uint64_t elements, uint32_t stride, const RHIGPUInfo& gpu, uint64_t& bytes)
 {
     GIResourceStatus status = GIResourceStatus::eSuccess;

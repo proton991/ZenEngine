@@ -173,6 +173,121 @@ Measured at 4K, hardware RT, one launch each, against the final configuration ab
     rebuilt cache read 0.999–1.023 of the settled level, and every steadiness check stayed within 3.6%.
   - The GI test set then passed twice (28/28) and the recovery test once more (4/4). `RenderCoreTest` passed 659/659.
 
+## Still-probe ray budget (fix 1 of `build/checks/gi-review-6ce0b7eb/GIQualityFixPlan.md`)
+
+Probes held for 128 or 256 frames dropped from the mature budget of two 16-ray batches to one. With the constant
+32-frame window, that left a held probe about 32 batches. The candidate keeps the mature budget.
+
+A/B used one ZenApp build and swapped only `screen_probe_proposal.comp.spv` (evidence: `build/checks/gi-fix-01-still`).
+Runs were 4K, hardware RT, with every compared run at 2,097,152 cache cells.
+
+| Check | One batch (6ce0b7eb) | Mature budget |
+|---|---|---|
+| Paired 16-frame RMS once probes are past the tier (frames 415-479) | 0.268 | 0.229 / 0.229 (two launch pairs) |
+| Same, before the tier (frames 159-223) | 0.217-0.223 | 0.218-0.223 |
+| Held control leg, noisy pixels at +64 / +128 / +256 / +512 | 0.153 / 0.147 / 0.153 / 0.139% | 0.045 / 0.052 / 0.055 / 0.044% |
+| Held control leg, RMS / adjacent-frame flicker | 0.234 / 0.001% | 0.199 / 0.001% |
+| Frame time, timing run / held control leg | 18.17 / 18.46 ms | 20.60 / 20.53 ms |
+| Probe sample + trace + shade hits, temporal | 2.93, 1.67 ms | 5.06, 2.77 ms |
+
+- The held view meets the 0.1% settled target, which it missed at 6ce0b7eb.
+- It costs about 2.1-2.4 ms per frame. That is back at ccdec886's 19.5-21 ms, which still had the edit-tracking passes.
+- **Decision (2026-11-30): every held probe keeps the mature budget.** The variance-targeted rule below found no cheap
+  subset. After the change, `RenderCoreTest` passed 659/659 and the GI ray-query set 28/28.
+- **Variance-targeted variant.** A held probe kept the second batch only when its windowed mean would keep more than
+  a threshold relative standard error at one batch. That is the larger of its two signals, sqrt(w × batches /
+  window) / mean, ignoring signals below the .005 floor. Cost follows noise almost linearly; there is no cheap
+  subset of noisy probes:
+
+  | Second batch for | Held noisy pixels (+64 … +512) | Frame time, timing run | Probe trace pass |
+  |---|---|---|---|
+  | no held probe (6ce0b7eb) | 0.14-0.15% | 18.17 ms | 1.04 ms |
+  | error above 25% | 0.085-0.103% (cache shrank mid-run) | 19.36 ms | 1.37 ms |
+  | error above 9% | 0.053-0.065% | 20.26 ms | 1.67 ms |
+  | error above 5% | 0.047-0.071% (cache shrank mid-run) | 20.34 ms | 1.67 ms |
+  | every held probe | 0.044-0.055% | 20.60 ms | 1.76 ms |
+
+- **Cache size varied during testing (since fixed, below).** The planner re-plans every 32 frames from free VRAM. Four of the five
+  6ce0b7eb launches shrank to 524,288 cells about a second in, as did none of the candidate's. Compare only runs
+  with matching capacity (the capture state's `worldCacheCapacity`).
+
+## World cache no longer shrinks after startup
+
+**The problem.** The cache plans its size from a quarter of the free headroom, which is 90% of the device-local
+budget minus other usage. The first plan runs on frame 0, before the frame's other resources exist. Before the fix, a
+replan every 32 frames kept a live cache only while the new grant was at least half its size. New Sponza at 4K uses
+about 12.2 GB of a 16 GB card. By frame 32 the grant fell to 524,288 or 1,048,576 cells, so the 2,097,152-cell cache
+(0.85 GB) was cleared and rebuilt smaller about a second in. Usage was flat from frame 1 and never reached memory
+pressure.
+
+**The fix.** `ChooseGIRadianceCacheCapacity` (`VoxelResourcePlanning.cpp`) decides the size after each plan.
+- A live cache keeps its size while device memory is not under pressure (`RHIGPUMemoryStats::IsUnderPressure`, usage at
+  90% of the budget) and the plan still grants at least a quarter of it. That leaves free headroom of about the
+  cache's own size, a margin for GPUs with less memory to spare.
+- A new or re-budgeted cache still takes the plan, and a live cache never grows in place.
+- The experimental per-pixel radiance cache uses the same rule; it used to shrink on any smaller plan.
+- The log reports each plan and, once per allocation, a plan the cache was kept over.
+
+**Verification** (`build/checks/gi-cache-shrink`):
+- Ten 300-frame 4K launches of the lantern and still setups all kept 2,097,152 cells. In four of them the log shows a
+  replan of 524,288 or 1,048,576 cells that the cache was kept over.
+- None raised the device's memory-pressure warning.
+- `RenderCoreTest` 660/660, with `LiveRadianceCacheKeepsItsSizeUntilMemoryPressure` new. The GI ray-query set passed
+  28/28.
+
+## Turn landing (fix 2 of the plan)
+
+`gi_turn_noise.py` on the default `noball-local` setup: 4K, hardware RT, cache held at 2,097,152 cells unless stated
+(`build/checks/gi-fix-02-turn`). ccdec886's baseline used the same setup and arguments; its only setting difference
+was a world-cache window of 128, which a static scene never shortened. Frames 1/2/3 after landing, percent of pixels
+off:
+
+| Variant | First visit | Return | Revisit |
+|---|---|---|---|
+| ccdec886 | 7.49 / 4.81 / 3.49 | 3.25 / 2.23 / 1.77 | 7.44 / 4.72 / 3.44 |
+| current (cache window 8) | 8.23 / 5.49 / 4.15 | 3.69 / 2.52 / 2.03 | 8.18 / 5.36 / 4.10 |
+| every probe at the maximum ray budget | 8.18 / 5.44 / 4.12 | 3.69 / 2.57 / 2.07 | 8.26 / 5.42 / 4.13 |
+| cache direct window 8 | 8.21 / 5.50 / 4.15 | 3.86 / 2.70 / 2.22 | 8.14 / 5.32 / 4.04 |
+| 1,048,576 cells | 8.51 / 5.77 / 4.44 | 3.78 / 2.66 / 2.18 | 8.45 / 5.67 / 4.41 |
+| 4,194,304 cells | 8.20 / 5.45 / 4.13 | 3.69 / 2.56 / 2.08 | 8.26 / 5.45 / 4.12 |
+| cache window 16 | 8.06 / 5.39 / 4.05 | 3.62 / 2.49 / 2.03 | 7.98 / 5.13 / 3.86 |
+| cache window 32 | 7.90 / 5.19 / 3.90 | 3.46 / 2.34 / 1.90 | 7.86 / 5.12 / 3.87 |
+| cache window 128 | 7.82 / 5.14 / 3.83 | 3.33 / 2.27 / 1.82 | 7.69 / 4.94 / 3.69 |
+
+- **Ray budget and capacity are not the cause.** More rays changed nothing and cost 2.3 ms. Capacity matters only
+  below 2M cells.
+- **The cache window is.** Most of the landing error is stable over frames 1-3: 6.1 of the 8.2 points on the first
+  visit. The cache's own noise changes over its window, so over three frames it reads as stable error, seen as
+  probe-sized blotches. At window 128 the return leg matches ccdec886. The first visit and revisit stay about 0.3
+  points above it, which is close to launch-to-launch variation.
+- **The trade-off.** A longer cache window lands turns better but fades large light changes more slowly. The lantern's
+  1,300× dim reads +1.4 levels at +256 frames with window 8 and +5.0 with window 16. Flicker during turns is about
+  0.20% for every window.
+- **Decision (2026-11-30): the cache window stays at 8.** Faster fades come first; turns stay at the levels above.
+
+## Where the lantern fade lags (fix 3 of the plan)
+
+**Fix 3 does not help.** The fix sent the fresh direct sample at an extending cache hit, with only the cell's
+indirect records, instead of the cell's direct records. The 1,300× dim read +89 / +34 / +2.4 levels at +64 / +128 /
++256 frames, against +87 / +31 / +1.4 without it. The fix was reverted; the patch is
+`build/checks/gi-fix-03-drain/fix3.patch`. This comparison is not perfectly matched: every run without the fix
+shrank its cache to 524,288 cells after about a second, while the fix's runs kept 2,097,152.
+
+**Expiring unsampled cells sooner does not help either.** With unused cells expiring after 64 frames instead of 240,
+the bounce view matched to within 0.6 levels.
+
+**The probes hold the lag.** Dim error at each checkpoint, in display levels:
+
+| View | +16 | +32 | +64 | +128 | +256 frames |
+|---|---|---|---|---|---|
+| World cache at the visible surfaces (`eGICache`, Reinhard) | +139 | +77 | +14 | +2.5 | +0.9 |
+| Probe bounce (raw bounce view) | +190 | +178 | +142 | +65 | +4.4 |
+| Final image | +137 | +122 | +87 | +31 | +1.4 |
+
+The cache has mostly drained by about 64 frames. The probe bounce decays with a time constant of about 30-40
+frames in linear light, which is the probes' constant 32-frame window. A moving lamp's trail goes through the same
+window. So fresh direct light at probe hits (fix 4) would remove only the small cache part.
+
 ## Review fixes (before the commit)
 
 - **Re-placed probes:** a probe whose retained age fell below one frame discounted its prior batches twice, because
@@ -186,14 +301,12 @@ Measured at 4K, hardware RT, one launch each, against the final configuration ab
 
 **Open:**
 - Large drops in multi-bounce-lit rooms still glow for about 2 s and are clean after about 6 s.
-- **Still probes trace 1 ray batch per frame.** Probes older than 128 or 256 frames with a still camera
-  (`screen_probe_proposal.comp`) still drop to 1 batch per frame. That budget suited histories of up to 256 frames;
-  with the constant 32-frame window it is a likely cause of the still-camera noise above HEAD's. A fix trades rays
-  against noise, so it needs measuring.
-- **Per-pixel GI methods have no light-edit response.** Without screen probes, the per-pixel bounce history
-  (`hybrid_temporal.glsl`) keeps `historyFrames` scaled by the GI resolution, up to 256 frames. It no longer resets or
-  shortens on light edits, so a light switched off there fades over seconds. A short constant window would match the
-  probe path.
+- Turns land 10-25% worse than at ccdec886 on frames 1-3, a cost of the 8-update cache window kept for faster fades
+  ("Turn landing" above).
+- **Per-pixel GI with the world cache lags.** The production per-pixel denoiser (`RecordDenoiser`) has a fast history
+  and anti-lag. Without the cache it follows a lamp switch-off (+2.9 / +0.5 levels at +32 / +128 frames). With the cache
+  it reads +68.6 / +10.9, which is the cache drain above (`build/checks/gi-review-6ce0b7eb`). `hybrid_temporal.glsl`,
+  whose bounce history no longer reacts to light edits, runs only for the reference diagnostic.
 - A moving lamp's bounce trails it.
 - Still-camera noise is above HEAD's. The planned DLSS/FSR accumulation, or neighbourhood-aggregated statistics, would
   lower it without shortening the windows' effect on lag.

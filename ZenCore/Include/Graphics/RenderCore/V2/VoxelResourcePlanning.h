@@ -34,6 +34,12 @@ uint32_t PlanGIRadianceCache(const RHIGPUMemoryStats&  memory,
                              uint32_t                  patchesPerAxis  = 300,
                              uint32_t                  entriesPerPatch = 8);
 
+// The capacity a cache takes after a plan. A new cache, or one whose budget changed (`replanned`), takes the plan. A
+// live cache never grows in place. It keeps its size while device memory is not under pressure and the plan still
+// grants at least a quarter of it, which leaves free headroom of about the cache's own size: the first plan comes
+// before the frame's other resources exist, so a later plan grants less while the cache still fits.
+uint32_t ChooseGIRadianceCacheCapacity(uint32_t live, uint32_t planned, bool replanned, bool underPressure);
+
 // Incremental scratch and output storage; zero for an unsupported resolution.
 uint64_t GetVoxelReflectanceRequiredBytes(uint32_t resolution);
 

@@ -386,11 +386,12 @@ void HybridGIRenderer::RecordRadianceCache(VoxelGIRenderer& voxelGI, bool enable
     }
     else if (reconsider)
     {
-        const uint32_t planned =
-            PlanGIRadianceCache(m_device->GetGPUMemoryStats(), m_device->GetGPUInfo(),
-                                m_scene->GetVoxelSceneBounds().GetExtent3D(), uint64_t(m_cacheCapacity) * 40);
-        // A live cache only shrinks under pressure. Re-growing waits for the next history reset.
-        uint32_t desired = m_cacheCapacity != 0 && m_valid ? std::min(m_cacheCapacity, planned) : planned;
+        const RHIGPUMemoryStats memory  = m_device->GetGPUMemoryStats();
+        const uint32_t          planned = PlanGIRadianceCache(
+            memory, m_device->GetGPUInfo(), m_scene->GetVoxelSceneBounds().GetExtent3D(), uint64_t(m_cacheCapacity) * 40);
+        // A live cache shrinks only under pressure or low headroom (ChooseGIRadianceCacheCapacity). Re-growing waits for
+        // the next history reset.
+        uint32_t desired = ChooseGIRadianceCacheCapacity(m_cacheCapacity, planned, !m_valid, memory.IsUnderPressure());
         if (desired != m_cacheCapacity)
         {
             DestroyRadianceCache();

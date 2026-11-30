@@ -39,13 +39,9 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge)
     {
         young = age <= 16.0;
     }
+    // A mature probe keeps the mature budget for as long as it lives: its mean averages at most kProbeHistoryFrames
+    // frames (screen_probe.glsl), so a further cut to one batch raised a held view's noise floor.
     uint batches = hybrid.rejection.y != 0.0 && young ? ZEN_SCREEN_PROBE_MAX_BATCHES : ProbeMatureBatches();
-    // A retained world anchor keeps sampling even while the camera moves.
-    // Relocated anchors keep their full recovery budget.
-    if (hybrid.rejection.y != 0.0 && history && !relocated && age >= (hybrid.resolution.w != 0u ? 256.0 : 128.0))
-    {
-        batches = 1u;
-    }
     return batches;
 }
 void ProbeRankLight(inout uint selected[8], inout float strongest[8], float importance, uint candidate)

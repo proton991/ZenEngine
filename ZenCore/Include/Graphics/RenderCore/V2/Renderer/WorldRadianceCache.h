@@ -67,6 +67,7 @@ private:
     bool          m_needsClear{true};
     bool          m_recorded{false};
     bool          m_seedRequested{false};
+    bool          m_keptOverPlanLogged{false}; // A smaller plan left this allocation in place, and the log said so.
     bool          m_seedCopied{false};
     bool          m_seedReady{false};
     struct Uniforms

@@ -8179,6 +8179,16 @@ TEST(RenderCoreSceneInputTest, RadianceCacheShrinksToZeroBeforeMemoryPressure)
     EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0), 0u);
 }
 
+TEST(RenderCoreSceneInputTest, LiveRadianceCacheKeepsItsSizeUntilMemoryPressure)
+{
+    // A later plan grants less once the frame's other resources exist; the live cache still fits and must not be cleared.
+    EXPECT_EQ(ChooseGIRadianceCacheCapacity(2097152u, 524288u, false, false), 2097152u);
+    EXPECT_EQ(ChooseGIRadianceCacheCapacity(2097152u, 524288u, false, true), 524288u);
+    // Less free headroom than the cache's own size gives up the live size before pressure arrives.
+    EXPECT_EQ(ChooseGIRadianceCacheCapacity(2097152u, 262144u, false, false), 262144u);
+    EXPECT_EQ(ChooseGIRadianceCacheCapacity(0u, 524288u, false, false), 524288u);
+}
+
 TEST(RenderCoreSceneInputTest, WorldRadianceCacheBudgetIncludesPathsFacesAndAlignedRecords)
 {
     RHIGPUInfo gpu;

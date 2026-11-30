@@ -57,19 +57,15 @@ bool WorldRadianceCache::Allocate(RenderScene& scene, bool reset, uint32_t recor
         pathBytes != uint64_t(m_frameData.schedule.z) * kWorldPathBytes || unusedFrames != m_cache.limits.z;
     if (reset || budgetChanged || m_capacity == 0 || m_frame % 32u == 0u)
     {
-        const uint32_t strides[] = {8, 16u * m_records, 16u * m_records, kCellStateBytes};
+        const uint32_t          strides[] = {8, 16u * m_records, 16u * m_records, kCellStateBytes};
+        const RHIGPUMemoryStats memory    = m_device->GetGPUMemoryStats();
         // The anchor-free identity has six geometric faces per spatial patch.
-        const uint32_t planned = PlanGIRadianceCache(m_device->GetGPUMemoryStats(), m_device->GetGPUInfo(),
-                                                     scene.GetVoxelSceneBounds().GetExtent3D(), GetRequiredBytes(), strides,
-                                                     WorldCacheLightingBytes + pathBytes, 600, 6);
-        uint32_t       desired = m_capacity != 0 && !reset && !budgetChanged ? std::min(m_capacity, planned) : planned;
-        // Keep a live cache across small budget fluctuations. The planner grants
-        // one quarter of free headroom, so retaining at most twice that grant
-        // still leaves at least the cache's size available below its heap limit.
-        if (m_capacity != 0 && planned >= (m_capacity + 1u) / 2u)
-        {
-            desired = std::max(desired, m_capacity);
-        }
+        const uint32_t planned = PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(),
+                                                     GetRequiredBytes(), strides, WorldCacheLightingBytes + pathBytes, 600, 6);
+        // A live cache keeps its size while device memory is not under pressure and free headroom is at least its own
+        // size (ChooseGIRadianceCacheCapacity). Shrinking it whenever the plan fell below half its size cleared New
+        // Sponza's 4K cache a second after startup, with 1.5 GB still free.
+        uint32_t desired = ChooseGIRadianceCacheCapacity(m_capacity, planned, reset || budgetChanged, memory.IsUnderPressure());
         const uint32_t dispatchCapacity = std::bit_floor(uint32_t(
             std::min(uint64_t(UINT32_MAX / m_records), uint64_t(m_device->GetGPUInfo().maxComputeWorkGroupCount[0]) * 256u)));
         // Three vertices per path can occupy at most this many slots before they
@@ -109,10 +105,18 @@ bool WorldRadianceCache::Allocate(RenderScene& scene, bool reset, uint32_t recor
                     desired /= 2u;
                 }
             }
-            m_capacity = desired;
-            LOGI("World radiance cache: {} cells, {} bytes, storage range {}, bounds {}x{}x{}", m_capacity, GetRequiredBytes(),
-                 m_device->GetGPUInfo().maxStorageBufferRange, scene.GetVoxelSceneBounds().GetExtent3D().x,
-                 scene.GetVoxelSceneBounds().GetExtent3D().y, scene.GetVoxelSceneBounds().GetExtent3D().z);
+            m_capacity           = desired;
+            m_keptOverPlanLogged = false;
+            LOGI("World radiance cache: {} cells, {} bytes, storage range {}, bounds {}x{}x{}, planned {}, memory pressure {}",
+                 m_capacity, GetRequiredBytes(), m_device->GetGPUInfo().maxStorageBufferRange,
+                 scene.GetVoxelSceneBounds().GetExtent3D().x, scene.GetVoxelSceneBounds().GetExtent3D().y,
+                 scene.GetVoxelSceneBounds().GetExtent3D().z, planned, memory.IsUnderPressure());
+        }
+        else if (planned < m_capacity && !m_keptOverPlanLogged)
+        {
+            LOGI("World radiance cache: keeping {} cells over a plan of {}; device memory has room for it", m_capacity,
+                 planned);
+            m_keptOverPlanLogged = true;
         }
     }
     return m_capacity != 0;
