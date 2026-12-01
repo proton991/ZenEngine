@@ -129,6 +129,7 @@ public:
     void RequestProbeSeedCounts()
     {
         m_worldCache.RequestSeedCounts();
+        m_screenProbes.RequestCacheCounts();
     }
     glm::uvec4 ReadProbeSeedCounts() const
     {
@@ -141,6 +142,10 @@ public:
     RDGTexture GetRawBounceOutput() const
     {
         return m_rawBounce;
+    }
+    const ProbeRadianceCache& GetProbeRadianceCache() const
+    {
+        return m_screenProbes.GetRadianceCache();
     }
     uint32_t GetWorldCacheCapacity() const
     {

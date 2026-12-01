@@ -17,7 +17,7 @@ layout(std140, set = 1, binding = 80) uniform uScreenProbeData
     // Probes then sample and integrate only the residual environment.
     uint  residualEnvironment;
     uint  padding;
-    uvec4 layoutInfo;                                   // probe lighting vectors, unused, unused, probe sampling pattern
+    uvec4 layoutInfo; // lighting stride, proposal flags, proposal stride, probe sampling pattern
     vec4  environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]; // effective intensity, rotation, source-tile mask enabled
     vec4  orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES];
 }
@@ -102,7 +102,8 @@ layout(std430, set = 1, binding = 91) SPECULAR_ACCESS buffer ScreenProbeSpecular
     uvec2 probeSpecularData[];
 };
 #endif
-#if defined(SCREEN_SPECULAR_WRITE) || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
+#if defined(SCREEN_SPECULAR_WRITE) || defined(PROBE_ATLAS_GUIDE) \
+    || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
 layout(std430, set = 1, binding = 92) PREVIOUS_ACCESS buffer PreviousScreenProbeSpecular
 {
     uvec2 values[];
@@ -156,7 +157,7 @@ vec4 PreviousProbeLighting(uint source, uint item)
 {
     return PreviousLightingAt(source, ProbeLightingAddress(source & 0x3fffffffu, item));
 }
-#    ifdef SCREEN_SPECULAR_WRITE
+#    if defined(SCREEN_SPECULAR_WRITE) || defined(PROBE_ATLAS_GUIDE)
 uvec2 PreviousProbeSpecular(uint source, uint texel)
 {
     uint index = (source & 0x3fffffffu) * ZEN_SCREEN_PROBE_ATLAS_CELLS + texel;
@@ -168,7 +169,7 @@ uvec2 PreviousProbeSpecular(uint source, uint texel)
 #    ifdef SCREEN_CDF_WRITE
 uint PreviousProbeCDF(uint source, uint entry)
 {
-    uint index = (source & 0x3fffffffu) * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + entry;
+    uint index = (source & 0x3fffffffu) * screenProbe.layoutInfo.z + entry;
     return source >> 30u == 0u ? previousProbeCDF[0].values[index]
          : source >> 30u == 1u ? previousProbeCDF[1].values[index]
                                : previousProbeCDF[2].values[index];
@@ -332,14 +333,16 @@ uint ProbePackColdAge(float age)
 {
     return uint(ceil(clamp(age, 0.0, 255.0))) << 24u;
 }
+// High bit of the batch-count word follows the frozen atlas CDF across reprojections.
+const uint kProbeAtlasGuide = 1u << 31u;
 #    ifdef SCREEN_CDF_READ
 uint ProbeScheduledBatches(uint index)
 {
-    return probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 33u] >> 24u;
+    return bitfieldExtract(probeCDF[index * screenProbe.layoutInfo.z + 33u], 24, 7);
 }
 float ProbeColdAge(uint index)
 {
-    return float(probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 32u] >> 24u);
+    return float(probeCDF[index * screenProbe.layoutInfo.z + 32u] >> 24u);
 }
 #    endif
 #    ifdef SCREEN_REPROJECT_LANES

@@ -102,6 +102,10 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     source.rendering.gi.cone.worldCacheHistory      = 16;
     source.rendering.gi.cone.worldCacheUnusedFrames = 64;
     source.rendering.gi.cone.screenProbeGI          = true;
+    source.rendering.gi.cone.probeRadianceCache     = rc::VoxelGISettings::ProbeRadianceCache::FarField;
+    source.rendering.gi.cone.probeCacheRefine       = true;
+    source.rendering.gi.cone.probeCachePrefetch     = true;
+    source.rendering.gi.cone.probeCacheMatureMix    = true;
     source.rendering.gi.cone.rayProvider            = rc::VoxelGISettings::RayProvider::Hardware;
     source.rendering.gi.reflectanceBudgetBytes      = 4294967296ull;
     source.rendering.gi.cone.indirectIntensity      = 0.25f;

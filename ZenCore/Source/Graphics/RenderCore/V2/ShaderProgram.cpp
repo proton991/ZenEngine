@@ -624,6 +624,17 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     }
     StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeAdaptiveSP", "VoxelGI/screen_probe_place.comp.spv", {{0u, true}}));
+    StoreProgram(
+        ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeProposalAtlasSP", "VoxelGI/screen_probe_proposal.comp.atlas.spv"));
+    const char* cacheStages[] = {"Initialize", "Clear",    "Mark",   "Remap",    "Requests",
+                                 "Partition",  "Allocate", "Budget", "Schedule", "Integrate"};
+    const char* cacheFiles[]  = {"initialize", "clear",    "mark",   "remap",    "requests",
+                                 "partition",  "allocate", "budget", "schedule", "integrate"};
+    for (uint32_t stage = 0; stage < std::size(cacheStages); ++stage)
+    {
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCache{}SP", cacheStages[stage])),
+                                             fmt::format("VoxelGI/probe_cache_{}.comp.spv", cacheFiles[stage]).c_str()));
+    }
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "WorldCacheInitializeSP", "VoxelGI/world_cache_initialize.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "WorldCacheLightingSP", "VoxelGI/world_cache_lighting.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClearSP", "VoxelGI/glossy_reflection_clear.comp.spv"));
@@ -725,6 +736,16 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path                              = "VoxelGI/screen_probe_trace_hits.rgen.spv";
                 StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeTraceHits{}SP", bits)),
                                                         screenModules));
+                screenModules[0].path = "VoxelGI/screen_probe_trace_far.rgen.spv";
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeTraceFar{}SP", bits)),
+                                                        screenModules));
+                screenModules[0].path = "VoxelGI/probe_cache_trace.rgen.spv";
+                StoreProgram(
+                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheTrace{}SP", bits)), screenModules));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCachePrefetch{}SP", bits)),
+                                                     fmt::format("VoxelGI/probe_cache_prefetch{}.comp.spv", bits).c_str()));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheShade{}SP", bits)),
+                                                     fmt::format("VoxelGI/probe_cache_shade{}.comp.spv", bits).c_str()));
                 const char* splitStages[] = {"SampleHits", "SampleTileHits", "ShadeHits"};
                 const char* splitFiles[]  = {"sample_hits", "sample_tile_hits", "shade_hits"};
                 for (uint32_t stage = 0; stage < std::size(splitStages); ++stage)

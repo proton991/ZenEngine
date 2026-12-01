@@ -4,6 +4,7 @@
 #include "Math/Math.h"
 #include "Graphics/Shared/ScreenProbeGI.h"
 #include "Graphics/RenderCore/V2/Renderer/GlossyReflections.h"
+#include "Graphics/RenderCore/V2/Renderer/ProbeRadianceCache.h"
 
 namespace zen::rc
 {
@@ -19,7 +20,7 @@ class ScreenProbeGI
 public:
     explicit ScreenProbeGI(RenderDevice* device);
     ~ScreenProbeGI();
-    bool       Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal);
+    bool       Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine);
     bool       InitializeHistories();
     void       Record(VoxelGIRenderer&           voxelGI,
                       RenderScene&               scene,
@@ -52,16 +53,31 @@ public:
     {
         return m_gatheredDiffuse[1];
     }
+    const ProbeRadianceCache& GetRadianceCache() const
+    {
+        return m_radiance;
+    }
+    void RequestCacheCounts()
+    {
+        m_radiance.RequestCounts();
+    }
     uint32_t GetProbeCount() const
     {
         return m_uniforms.grid.w;
+    }
+    uint64_t GetRadianceCacheBytes() const
+    {
+        const uint32_t extraWords =
+            m_uniforms.layoutInfo.z > ZEN_SCREEN_PROBE_PROPOSAL_WORDS ? ZEN_SCREEN_PROBE_REFINEMENT_WORDS : 0u;
+        return m_radiance.GetRequiredBytes()
+             + uint64_t(GetProbeCount()) * extraWords * sizeof(uint32_t) * ZEN_SCREEN_PROBE_HISTORY_FRAMES;
     }
     uint64_t GetHistoryBytes() const
     {
         return uint64_t(GetProbeCount())
                  * (48u + m_uniforms.layoutInfo.x * sizeof(Vec4)
                     + (m_useSpecular ? (ZEN_SCREEN_PROBE_SPECULAR_TEXELS + 1u) * 8u : 0u)
-                    + ZEN_SCREEN_PROBE_PROPOSAL_WORDS * sizeof(uint32_t))
+                    + m_uniforms.layoutInfo.z * sizeof(uint32_t))
                  * ZEN_SCREEN_PROBE_HISTORY_FRAMES
              + (m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * (16u + kPixelGuideBytes) : 0u)
              + m_glossy.GetHistoryBytes();
@@ -75,41 +91,48 @@ private:
         RHITexture* diffuse[2]{};
         RHIBuffer*  guide{nullptr};
     };
-    bool              AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
-    void              DestroyPixelHistory();
-    void              RecordPixelHistory(VoxelGIRenderer&           voxelGI,
-                                         RenderScene&               scene,
-                                         const HybridGIUniformData& receiver,
-                                         RHISampler*                sampler,
-                                         RDGBuffer                  filtered,
-                                         bool                       reset);
-    void              RecordClear(RenderGraph& graph) const;
-    void              Bind(RDGPassDescBase& pass, const HybridGIUniformData& receiver, RHISampler* sampler) const;
-    void              BindHistory(RDGPassDescBase& pass,
-                                  const char*      currentName,
-                                  const char*      previousName,
-                                  RHIBuffer* const (&buffers)[ZEN_SCREEN_PROBE_HISTORY_FRAMES],
-                                  bool             initialize = false) const;
-    void              Dispatch(RenderGraph& graph, RDGComputePassDesc&& pass, uint32_t groups) const;
-    void              BindTrace(RDGPassDescBase&           pass,
-                                VoxelGIRenderer&           voxelGI,
-                                RenderScene&               scene,
-                                const WorldRadianceCache&  cache,
-                                const HybridGIUniformData& receiver,
-                                RHISampler*                sampler) const;
-    void              AddTracePass(RDGRayTracingPassDesc&& pass, uint32_t width, uint32_t height) const;
-    void              RecordSources(RDGComputePassDesc&        gather,
-                                    VoxelGIRenderer&           voxelGI,
-                                    RenderScene&               scene,
-                                    const HybridGIUniformData& receiver,
-                                    RHISampler*                sampler);
-    RenderDevice*     m_device;
-    GlossyReflections m_glossy;
-    bool              m_useSpecular = false;
-    RHIBuffer*        m_probes[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
-    RHIBuffer*        m_lighting[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
-    RHIBuffer*        m_specular[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
-    RHIBuffer*        m_cdf[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    bool               AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
+    void               DestroyPixelHistory();
+    void               RecordPixelHistory(VoxelGIRenderer&           voxelGI,
+                                          RenderScene&               scene,
+                                          const HybridGIUniformData& receiver,
+                                          RHISampler*                sampler,
+                                          RDGBuffer                  filtered,
+                                          bool                       reset);
+    void               RecordCacheRays(VoxelGIRenderer&           voxelGI,
+                                       RenderScene&               scene,
+                                       const WorldRadianceCache&  cache,
+                                       const HybridGIUniformData& receiver,
+                                       RHISampler*                sampler,
+                                       uint32_t                   bits);
+    void               RecordClear(RenderGraph& graph) const;
+    void               Bind(RDGPassDescBase& pass, const HybridGIUniformData& receiver, RHISampler* sampler) const;
+    void               BindHistory(RDGPassDescBase& pass,
+                                   const char*      currentName,
+                                   const char*      previousName,
+                                   RHIBuffer* const (&buffers)[ZEN_SCREEN_PROBE_HISTORY_FRAMES],
+                                   bool             initialize = false) const;
+    void               Dispatch(RenderGraph& graph, RDGComputePassDesc&& pass, uint32_t groups) const;
+    void               BindTrace(RDGPassDescBase&           pass,
+                                 VoxelGIRenderer&           voxelGI,
+                                 RenderScene&               scene,
+                                 const WorldRadianceCache&  cache,
+                                 const HybridGIUniformData& receiver,
+                                 RHISampler*                sampler) const;
+    void               AddTracePass(RDGRayTracingPassDesc&& pass, uint32_t width, uint32_t height) const;
+    void               RecordSources(RDGComputePassDesc&        gather,
+                                     VoxelGIRenderer&           voxelGI,
+                                     RenderScene&               scene,
+                                     const HybridGIUniformData& receiver,
+                                     RHISampler*                sampler);
+    RenderDevice*      m_device;
+    GlossyReflections  m_glossy;
+    ProbeRadianceCache m_radiance;
+    bool               m_useSpecular = false;
+    RHIBuffer*         m_probes[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    RHIBuffer*         m_lighting[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    RHIBuffer*         m_specular[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    RHIBuffer*         m_cdf[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     Vec4 m_environmentHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{}, m_orientationHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     Mat4 m_projectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     PixelHistorySide m_pixelHistory[2];
@@ -139,7 +162,7 @@ private:
         uint32_t   adaptiveTiles{0};
         uint32_t   residualEnvironment{0};
         uint32_t   padding{0};
-        glm::uvec4 layoutInfo{}; // lighting stride, unused, unused, probe sampling pattern
+        glm::uvec4 layoutInfo{}; // lighting stride, proposal flags, proposal stride, probe sampling pattern
         Vec4       environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
         Vec4       orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     } m_uniforms;

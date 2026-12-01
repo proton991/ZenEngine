@@ -59,8 +59,18 @@ struct VoxelGISettings
     bool     worldRadianceCache{false};   // Directional multi-bounce cache; retained pixel GI stays available for comparison.
     bool     worldCacheFeedback{true};    // Disable only for matching the one-bounce reference contract.
     uint32_t probeSamplingPattern{0};     // World anchor, current screen tile, or retained birth tile.
-    bool     glossySurfaceHistory{false};
-    bool     roughFootprintHistory{false};
+    enum class ProbeRadianceCache : uint32_t
+    {
+        Off,
+        Guide,
+        FarField
+    };
+    bool               probeCacheRefine{false};
+    bool               probeCachePrefetch{false};  // Warm spare probe slots at occupied off-screen world-cache vertices.
+    bool               probeCacheMatureMix{false}; // Include the cache in the proposal of a fully supported probe.
+    ProbeRadianceCache probeRadianceCache{ProbeRadianceCache::Off};
+    bool               glossySurfaceHistory{false};
+    bool               roughFootprintHistory{false};
     // One additional indirect record per cell seeds new pixel or experimental probe histories.
     bool     worldCacheSeed{false};
     uint32_t worldCacheTileSize{8};

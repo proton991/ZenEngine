@@ -8,6 +8,8 @@
 #define ZEN_SCREEN_PROBE_HISTORY_FRAMES 4
 // 64 cumulative probabilities, eight six-bit light indices and the scheduled diffuse batch count. Six words store three learned direction distributions.
 #define ZEN_SCREEN_PROBE_PROPOSAL_WORDS 40u
+// Four 2-bit subcell weights per coarse bin, four bins per word.
+#define ZEN_SCREEN_PROBE_REFINEMENT_WORDS 16u
 // The filtered reflection levels per probe: the 8x8 octahedral radiance atlas, then three broad GGX levels
 // of 4x4 directions. A single octahedral texel would erase hemisphere visibility and directional response
 // on rough surfaces.

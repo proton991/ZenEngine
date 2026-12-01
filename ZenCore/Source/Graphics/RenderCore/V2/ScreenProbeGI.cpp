@@ -21,7 +21,7 @@ static uint32_t HitBatchesPerProbe(bool useSpecular)
     return useSpecular ? ZEN_SCREEN_PROBE_MAX_BATCHES : ZEN_SCREEN_PROBE_DIFFUSE_BATCHES;
 }
 
-ScreenProbeGI::ScreenProbeGI(RenderDevice* device) : m_device(device), m_glossy(device) {}
+ScreenProbeGI::ScreenProbeGI(RenderDevice* device) : m_device(device), m_glossy(device), m_radiance(device) {}
 ScreenProbeGI::~ScreenProbeGI()
 {
     Destroy();
@@ -43,6 +43,7 @@ void ScreenProbeGI::DestroyPixelHistory()
 
 void ScreenProbeGI::Destroy()
 {
+    m_radiance.Destroy();
     m_glossy.Destroy();
     DestroyPixelHistory();
     m_pixelHistoryRequested = false;
@@ -93,8 +94,9 @@ bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes)
     return ready;
 }
 
-bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal)
+bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine)
 {
+    const uint32_t proposalStride = ZEN_SCREEN_PROBE_PROPOSAL_WORDS + (refine ? ZEN_SCREEN_PROBE_REFINEMENT_WORDS : 0u);
     const uint32_t lightingStride = ZEN_SCREEN_PROBE_LIGHTING_VECTORS;
     // Spend the diffuse-only memory headroom on uncovered surfaces within each base tile.
     const uint32_t    spacing       = ZEN_SCREEN_PROBE_SPACING;
@@ -115,7 +117,7 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
               && count <= info.maxStorageBufferRange / bytesPerProbe;
     if (ready
         && (m_extent != extent || m_useSpecular != useSpecular || m_uniforms.layoutInfo.x != lightingStride
-            || pixelHistory != m_pixelHistoryRequested))
+            || m_uniforms.layoutInfo.z != proposalStride || pixelHistory != m_pixelHistoryRequested))
     {
         Destroy();
         for (uint32_t side = 0; side < ZEN_SCREEN_PROBE_HISTORY_FRAMES && ready; ++side)
@@ -128,8 +130,8 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
                 m_specular[side] = m_device->CreateStorageBuffer(uint32_t(count * ZEN_SCREEN_PROBE_ATLAS_CELLS * 8u), nullptr,
                                                                  "ScreenProbeSpecular");
             }
-            m_cdf[side] = m_device->CreateStorageBuffer(uint32_t(count * ZEN_SCREEN_PROBE_PROPOSAL_WORDS * sizeof(uint32_t)),
-                                                        nullptr, "ScreenProbeCDF");
+            m_cdf[side] =
+                m_device->CreateStorageBuffer(uint32_t(count * proposalStride * sizeof(uint32_t)), nullptr, "ScreenProbeCDF");
             ready = m_probes[side] != nullptr && m_lighting[side] != nullptr && (!useSpecular || m_specular[side] != nullptr)
                  && m_cdf[side] != nullptr;
         }
@@ -146,7 +148,7 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
         if (ready)
         {
             m_pixelHistoryRequested  = pixelHistory;
-            m_uniforms.layoutInfo    = glm::uvec4(lightingStride, 0, 0, 0);
+            m_uniforms.layoutInfo    = glm::uvec4(lightingStride, 0, proposalStride, 0);
             m_useSpecular            = useSpecular;
             m_extent                 = extent;
             m_uniforms.grid          = glm::uvec4(tiles, uint32_t(base), uint32_t(count));
@@ -192,7 +194,10 @@ void ScreenProbeGI::BindHistory(RDGPassDescBase& pass,
         const uint32_t side = (m_current + ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1u - history) % ZEN_SCREEN_PROBE_HISTORY_FRAMES;
         previous[history]   = buffers[side];
     }
-    pass.BindStorageBuffer(currentName, buffers[m_current], RDGContentGuarantee::eFullWrite);
+    if (currentName != nullptr)
+    {
+        pass.BindStorageBuffer(currentName, buffers[m_current], RDGContentGuarantee::eFullWrite);
+    }
     pass.BindStorageBuffer(previousName, MakeVecView(previous),
                            initialize ? RDGContentGuarantee::eFullWrite : RDGContentGuarantee::eNone);
 }
@@ -237,6 +242,60 @@ void ScreenProbeGI::AddTracePass(RDGRayTracingPassDesc&& pass, uint32_t width, u
     m_device->GetCurrentFrameRDG()
         ->AddRayTracingPass(std::move(pass))
         .RecordPassCommands([width, height](RDGPassCmdEncoder& encoder) { encoder.TraceRays(width, height, 1); });
+}
+
+void ScreenProbeGI::RecordCacheRays(VoxelGIRenderer&           voxelGI,
+                                    RenderScene&               scene,
+                                    const WorldRadianceCache&  cache,
+                                    const HybridGIUniformData& receiver,
+                                    RHISampler*                sampler,
+                                    uint32_t                   bits)
+{
+    RenderGraph& graph     = *m_device->GetCurrentFrameRDG();
+    RHIBuffer*   arguments = m_radiance.IndirectArgs();
+    for (uint32_t chunk = 0; chunk < ZEN_PROBE_CACHE_CHUNKS(m_radiance.Capacity()); ++chunk)
+    {
+        const uint32_t        offset = 6u * sizeof(uint32_t) * chunk;
+        RDGRayTracingPassDesc trace;
+        trace.SetShaderProgramName(NameID(fmt::format("ProbeCacheTrace{}SP", bits)));
+        trace.SetPassTag("ProbeCacheTrace");
+        BindTrace(trace, voxelGI, scene, cache, receiver, sampler);
+        m_radiance.BindUpdate(trace, chunk);
+        if (m_device->GetGPUInfo().rayTracing.indirect)
+        {
+            SetHybridRayTracingGroups(trace, 2);
+            trace.UseIndirectBuffer(arguments);
+            graph.AddRayTracingPass(std::move(trace)).RecordPassCommands([arguments, offset](RDGPassCmdEncoder& encoder) {
+                encoder.TraceRaysIndirect(arguments, offset);
+            });
+        }
+        else
+        {
+            AddTracePass(std::move(trace), 64u, ZEN_PROBE_CACHE_RAYS_PER_CHUNK / 64u);
+        }
+        const uint32_t computeOffset = offset + 3u * sizeof(uint32_t);
+        for (uint32_t stage = 0; stage < 2; ++stage)
+        {
+            RDGComputePassDesc pass;
+            if (stage == 0)
+            {
+                pass.SetShaderProgramName(NameID(fmt::format("ProbeCacheShade{}SP", bits)));
+                pass.SetPassTag("ProbeCacheShade");
+                BindTrace(pass, voxelGI, scene, cache, receiver, sampler);
+                voxelGI.BindSecondaryBRDF(pass);
+            }
+            else
+            {
+                pass.SetShaderProgramName("ProbeCacheIntegrateSP");
+                pass.SetPassTag("ProbeCacheIntegrate");
+            }
+            m_radiance.BindUpdate(pass, chunk, stage != 0);
+            pass.UseIndirectBuffer(arguments);
+            graph.AddComputePass(std::move(pass)).RecordPassCommands([arguments, computeOffset](RDGPassCmdEncoder& encoder) {
+                encoder.DispatchIndirect(arguments, computeOffset);
+            });
+        }
+    }
 }
 
 // Resolve visibility once per pixel. The gather weights each visible source at the receiver.
@@ -495,16 +554,39 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     adaptive.SetPassTag("ScreenProbeAdaptive");
     Bind(adaptive, receiver, sampler);
     Dispatch(graph, std::move(adaptive), count - m_uniforms.grid.z);
+    const bool cacheRequested = recordedHits && m_useSpecular && settings.temporal && voxelGI.UsesReflections()
+                             && settings.probeRadianceCache != VoxelGISettings::ProbeRadianceCache::Off;
+    const bool atlasGuide = m_radiance.Prepare(cacheRequested, lighting.viewPos, m_uniforms.control.x / 32.0f,
+                                               scene.GetGeometryRevision(), static_cast<uint32_t>(settings.probeRadianceCache));
+    const uint32_t bits   = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
+    m_uniforms.layoutInfo.y = (settings.probeCacheMatureMix ? 1u : 0u) | (atlasGuide && settings.probeCacheRefine ? 2u : 0u);
     RDGComputePassDesc proposal;
-    proposal.SetShaderProgramName("ScreenProbeProposalSP");
+    proposal.SetShaderProgramName(atlasGuide ? "ScreenProbeProposalAtlasSP" : "ScreenProbeProposalSP");
+    if (atlasGuide)
+    {
+        RDGComputePassDesc mark;
+        Bind(mark, receiver, sampler);
+        RDGComputePassDesc prefetch;
+        const bool         proactive = settings.probeCachePrefetch && cache.IsRecorded();
+        if (proactive)
+        {
+            prefetch.SetPassTag("ProbeCachePrefetch");
+            prefetch.SetShaderProgramName(NameID(fmt::format("ProbeCachePrefetch{}SP", bits)));
+            prefetch.BindValue("uPrefetchView", projectionView);
+            cache.BindRecordedPaths(prefetch);
+        }
+        m_radiance.RecordSchedule(std::move(mark), count, proactive ? &prefetch : nullptr);
+        RecordCacheRays(voxelGI, scene, cache, receiver, sampler, bits);
+        m_radiance.BindLookup(proposal);
+        BindHistory(proposal, nullptr, "PreviousScreenProbeSpecular", m_specular);
+    }
     proposal.SetPassTag("ScreenProbeProposal");
     Bind(proposal, receiver, sampler);
     BindHistory(proposal, "ScreenProbeCDF", "PreviousScreenProbeCDF", m_cdf);
     proposal.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     Dispatch(graph, std::move(proposal), count);
 
-    const uint32_t bits = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32;
-    RDGBuffer      hits;
+    RDGBuffer hits;
     if (recordedHits)
     {
         // Give each scheduled direction its own record from sampling through accumulation.
@@ -525,7 +607,12 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         sampleHits.BindStorageBuffer("ScreenProbeHits", hits, RDGContentGuarantee::eFullWrite);
         Dispatch(graph, std::move(sampleHits), (count * ZEN_SCREEN_PROBE_RAYS + 63u) / 64u);
         RDGRayTracingPassDesc findHits;
-        findHits.SetShaderProgramName(NameID(fmt::format("ScreenProbeTraceHits{}SP", bits)));
+        const bool farField = atlasGuide && settings.probeRadianceCache == VoxelGISettings::ProbeRadianceCache::FarField;
+        findHits.SetShaderProgramName(NameID(fmt::format("ScreenProbeTrace{}{}SP", farField ? "Far" : "Hits", bits)));
+        if (farField)
+        {
+            m_radiance.BindLookup(findHits);
+        }
         findHits.SetPassTag("ScreenProbeTraceHits");
         BindTrace(findHits, voxelGI, scene, cache, receiver, sampler);
         findHits.BindStorageBuffer("ScreenProbeHits", hits);
@@ -668,6 +755,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
 
 void ScreenProbeGI::OnRenderGraphExecuted(RenderFrameResult result)
 {
+    m_radiance.OnRenderGraphExecuted(result);
     if (m_useSpecular)
     {
         m_glossy.OnRenderGraphExecuted(result);

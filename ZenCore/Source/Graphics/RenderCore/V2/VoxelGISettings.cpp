@@ -18,6 +18,7 @@ const char* const kMethodNames[]      = {"per-pixel", "per-pixel-restir", "per-p
 const char* const kTracingNames[]     = {"auto", "compute", "ray-queries", "rt-pipeline"};
 const char* const kDenoiserNames[]    = {"spatiotemporal", "temporal", "spatial", "off"};
 const char* const kShadowNames[]      = {"maps", "ray-traced", "ray-traced-reuse"};
+const char* const kProbeCacheNames[]  = {"off", "guide", "farField"};
 const char* const kPresetNames[]      = {"custom", "low", "medium", "high", "ultra", "native", "balanced", "optimal"};
 
 constexpr GIConfigOption kOptions[]   = {
@@ -36,6 +37,7 @@ constexpr GIConfigOption kOptions[]   = {
     {"voxel_gi_anti_firefly", "true|false", true},
     {"voxel_gi_young_receiver_samples", "true|false", true},
     {"voxel_gi_footprint_receivers", "true|false", true},
+    {"voxel_gi_probe_radiance_cache", "off|guide|farField", false},
     {"voxel_gi_world_cache_seed", "true|false", true},
     {"voxel_gi_world_cache_tile_size", "6..16", true},
     {"voxel_gi_world_cache_history", "1..128", true},
@@ -127,6 +129,10 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
     optimal.cone.samplingPhase = settings.cone.samplingPhase;
     // Setup-only probe experiments survive the optimal configuration. The world-cache seed is a configuration key:
     // enabling it makes the settings custom, so a saved engine.cfg keeps it.
+    optimal.cone.probeCacheRefine      = settings.cone.probeCacheRefine;
+    optimal.cone.probeCachePrefetch    = settings.cone.probeCachePrefetch;
+    optimal.cone.probeCacheMatureMix   = settings.cone.probeCacheMatureMix;
+    optimal.cone.probeRadianceCache    = settings.cone.probeRadianceCache;
     optimal.cone.probeSamplingPattern  = settings.cone.probeSamplingPattern;
     optimal.cone.glossySurfaceHistory  = settings.cone.glossySurfaceHistory;
     optimal.cone.roughFootprintHistory = settings.cone.roughFootprintHistory;
@@ -221,6 +227,10 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     else if (key == "voxel_gi_world_cache_unused_frames")
     {
         value = std::to_string(cone.worldCacheUnusedFrames);
+    }
+    else if (key == "voxel_gi_probe_radiance_cache")
+    {
+        value = kProbeCacheNames[static_cast<uint32_t>(cone.probeRadianceCache)];
     }
     else if (key == "voxel_gi_world_cache_seed")
     {
@@ -677,6 +687,7 @@ bool LoadVoxelGIRuntimeSettings(const platform::ConfigLoader& config,
     valid               = valid && ReadName(config, "voxel_gi_method", kMethodNames, method)
                        && ReadName(config, "voxel_gi_tracing", kTracingNames, tracing)
                        && ReadName(config, "voxel_gi_denoiser", kDenoiserNames, denoiser)
+                       && ReadName(config, "voxel_gi_probe_radiance_cache", kProbeCacheNames, settings.cone.probeRadianceCache)
                        && ReadName(config, "voxel_gi_shadows", kShadowNames, shadows);
 
     if (valid)

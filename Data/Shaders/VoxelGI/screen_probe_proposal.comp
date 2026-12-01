@@ -8,12 +8,87 @@
 layout(local_size_x = 64) in;
 shared float weights[64];
 shared float retainedFrames[2];
+#ifdef PROBE_ATLAS_GUIDE
+#    include "screen_probe_atlas_history.glsl"
+#    include "probe_cache_lookup.glsl"
+shared vec3 guideBins[64];
+shared vec2 guideMean;
+shared uint subcellCodes[64];
+
+// A retained anchor uses its own cell and the surrounding base probes from the same history frame.
+// With no predecessor, look around the reprojected receiver in the last frame using plane distance alone.
+uint ProbeAtlasFootprint(ScreenProbe probe, uint lane, bool relocated, out float footprintWeight)
+{
+    bool anchored = probe.source.x != 0xffffffffu;
+    uint taps     = relocated ? 18u : anchored ? 10u : 4u;
+    if (!relocated)
+    {
+        if (lane < taps)
+        {
+            uint  source = probe.source.x;
+            uint  frame  = anchored ? source >> 30u : 0u;
+            float weight = 0.0;
+            if (anchored && lane == 0u)
+            {
+                weight = 1.0;
+            }
+            else if (screenProbe.control.y > 0.0)
+            {
+                ivec2 tile;
+                float depth = 0.0;
+                if (anchored)
+                {
+                    tile = ivec2(PreviousProbe(source).source.yz / screenProbe.spacing)
+                         + ivec2(int((lane - 1u) % 3u) - 1, int((lane - 1u) / 3u) - 1);
+                }
+                else
+                {
+                    mat4 previous = screenProbe.previousProjectionViews[0];
+                    depth         = (previous * vec4(probe.position.xyz, 1.0)).w;
+                    vec2 pixel    = ProbeProject(probe.position.xyz, previous);
+                    tile          = ivec2(floor(pixel / float(screenProbe.spacing) - .5)) + ivec2(lane & 1u, lane >> 1u);
+                }
+                if (all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, ivec2(screenProbe.grid.xy))))
+                {
+                    source          = (uint(tile.x) + uint(tile.y) * screenProbe.grid.x) | (frame << 30u);
+                    ScreenProbe old = PreviousProbe(source);
+                    if (old.position.w != 0.0 && source != probe.source.x)
+                    {
+                        if (anchored && old.source.w == probe.source.w)
+                        {
+                            weight = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old);
+                        }
+                        else if (!anchored && depth > 0.0)
+                        {
+                            float plane = dot(old.position.xyz - probe.position.xyz, probe.normal.xyz) / depth;
+                            weight      = float(exp2(-10000.0 * plane * plane) > .1);
+                        }
+                    }
+                }
+            }
+            pastIndices[lane] = source;
+            pastWeights[lane] = weight;
+        }
+        barrier();
+    }
+    footprintWeight = relocated ? pastWeightSum : 4.0;
+    if (anchored && !relocated)
+    {
+        footprintWeight = 0.0;
+        for (uint tap = 0u; tap < taps; ++tap)
+        {
+            footprintWeight += pastWeights[tap];
+        }
+    }
+    return taps;
+}
+#endif
 // Schedule rays by how long the probe's history has observed it. A re-placed probe counts only the share of its
 // footprint's history that ProbeRelocatedBatches keeps.
-uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge)
+uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge, out bool relocated)
 {
-    bool history   = probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0;
-    bool relocated = history && any(notEqual(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
+    bool history = probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0;
+    relocated    = history && any(notEqual(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
     if (relocated)
     {
         ProbeHistoryFootprint(probe, lane);
@@ -60,7 +135,7 @@ void ProbeRankLight(inout uint selected[8], inout float strongest[8], float impo
     }
 }
 
-void ProbeWriteLights(uint index, uint batches, float coldAge, uint selected[8])
+void ProbeWriteLights(uint index, uint batches, float coldAge, uint selected[8], uint guideFlag)
 {
     // Each of the final words carries four six-bit light indices.
     for (uint word = 0u; word < 2u; ++word)
@@ -68,8 +143,8 @@ void ProbeWriteLights(uint index, uint batches, float coldAge, uint selected[8])
         uint first = word * 4u;
         uint indices =
             selected[first] | (selected[first + 1u] << 6u) | (selected[first + 2u] << 12u) | (selected[first + 3u] << 18u);
-        probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 32u + word] =
-            indices | (word == 1u ? batches << 24u : ProbePackColdAge(coldAge));
+        probeCDF[index * screenProbe.layoutInfo.z + 32u + word] =
+            indices | (word == 1u ? (batches << 24u) | guideFlag : ProbePackColdAge(coldAge));
     }
 }
 
@@ -95,7 +170,11 @@ void ProbeRefreshLights(uint index, uint batches, float coldAge, ScreenProbe pro
                            uint(i + 1));
         }
     }
-    ProbeWriteLights(index, batches, coldAge, selected);
+    uint guideFlag = 0u;
+#ifdef PROBE_ATLAS_GUIDE
+    guideFlag = PreviousProbeCDF(probe.source.x, 33u) & kProbeAtlasGuide;
+#endif
+    ProbeWriteLights(index, batches, coldAge, selected, guideFlag);
 }
 void main()
 {
@@ -108,12 +187,13 @@ void main()
             // Traversal skips an empty slot. Its accumulation still divides by the scheduled batch count.
             if (lane == 33u)
             {
-                probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + lane] = 1u << 24u;
+                probeCDF[index * screenProbe.layoutInfo.z + lane] = 1u << 24u;
             }
             return;
         }
         float coldAge;
-        uint  batches = ProbeObservationBudget(probe, lane, coldAge);
+        bool  relocated;
+        uint  batches = ProbeObservationBudget(probe, lane, coldAge, relocated);
         bool  reuse   = probe.source.x != 0xffffffffu && (hybrid.sampling.x & 63u) > (probe.source.x >> 30u);
         if (reuse)
         {
@@ -127,17 +207,36 @@ void main()
             {
                 ProbeRefreshLights(index, batches, coldAge, probe);
             }
-            if (lane < ZEN_SCREEN_PROBE_PROPOSAL_WORDS && (lane < 32u || lane > 33u))
+            if (lane < screenProbe.layoutInfo.z && (lane < 32u || lane > 33u))
             {
-                uint word                                                = PreviousProbeCDF(probe.source.x, lane);
-                probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + lane] = word;
+                uint word                                         = PreviousProbeCDF(probe.source.x, lane);
+                probeCDF[index * screenProbe.layoutInfo.z + lane] = word;
             }
         }
         else
         {
             vec3  direction = DecodeGBufferNormal((vec2(lane & 7u, lane >> 3u) + .5) / 8.0);
             float value     = 0.0;
-            if (probe.source.x != 0xffffffffu)
+            uint  guideFlag = 0u;
+#ifdef PROBE_ATLAS_GUIDE
+            // R1 retained the original distribution for a stationary mature anchor.
+            bool useCache =
+                relocated || probe.source.x == 0xffffffffu || probe.normal.w <= 4.0 || (screenProbe.layoutInfo.y & 1u) != 0u;
+            float support = 0.0;
+            vec3  history = vec3(0);
+            if (useCache)
+            {
+                float footprintWeight;
+                uint  taps = ProbeAtlasFootprint(probe, lane, relocated, footprintWeight);
+                history    = ProbeAtlasHistory(lane, direction, taps, footprintWeight, support).rgb;
+                if ((screenProbe.layoutInfo.y & 1u) != 0u)
+                {
+                    support *= .5;
+                }
+            }
+            else
+#endif
+                if (probe.source.x != 0xffffffffu)
             {
                 vec3 radiance = vec3(0), mean = vec3(0);
                 for (uint signal = 0u; signal < 2u; ++signal)
@@ -183,9 +282,62 @@ void main()
                     prior += power * shape;
                 }
             }
-            value         += .25 * prior + 1e-6;
-            weights[lane]  = value * max(dot(probe.normal.xyz, direction), .02) / ProbeOctDensity(direction);
+#ifdef PROBE_ATLAS_GUIDE
+            bool refine        = (screenProbe.layoutInfo.y & 2u) != 0u;
+            bool cached        = false;
+            vec3 cacheRadiance = vec3(0);
+            if (refine || (useCache && support < 1.0))
+            {
+                vec4 subcellLuma;
+                cacheRadiance = ProbeCacheGuideSubcells(probe.position.xyz, lane, subcellLuma, cached);
+                if (refine)
+                {
+                    float peak         = max(max(subcellLuma.x, subcellLuma.y), max(subcellLuma.z, subcellLuma.w));
+                    uvec4 q            = uvec4(round(3.0 * subcellLuma / max(peak, 1e-20)));
+                    subcellCodes[lane] = q.x | (q.y << 2u) | (q.z << 4u) | (q.w << 6u);
+                }
+            }
+            if (useCache)
+            {
+                value   = mix(cached ? HybridLuminance(cacheRadiance) : .25 * prior, HybridLuminance(history), support);
+                support = cached ? 1.0 : support;
+                // Only upper-hemisphere bins can contribute to this receiver's lighting.
+                float upper     = float(dot(probe.normal.xyz, direction) > 0.0);
+                guideBins[lane] = vec3(value, upper * support, upper);
+                barrier();
+                if (lane == 0u)
+                {
+                    vec3 total = vec3(0);
+                    for (uint bin = 0u; bin < 64u; ++bin)
+                    {
+                        total += guideBins[bin];
+                    }
+                    guideMean = total.xy / vec2(64.0, max(total.z, 1.0));
+                }
+                barrier();
+                value     += max(.02 * guideMean.x, 1e-6);
+                guideFlag  = guideMean.y >= .5 ? kProbeAtlasGuide : 0u;
+            }
+            else
+#endif
+            {
+                value += .25 * prior + 1e-6;
+            }
+            weights[lane] = value * max(dot(probe.normal.xyz, direction), .02) / ProbeOctDensity(direction);
             barrier();
+            if (screenProbe.layoutInfo.z > ZEN_SCREEN_PROBE_PROPOSAL_WORDS && lane < ZEN_SCREEN_PROBE_REFINEMENT_WORDS)
+            {
+                uint word = 0u;
+#ifdef PROBE_ATLAS_GUIDE
+                if (refine)
+                {
+                    uint first = 4u * lane;
+                    word       = subcellCodes[first] | (subcellCodes[first + 1u] << 8u) | (subcellCodes[first + 2u] << 16u)
+                               | (subcellCodes[first + 3u] << 24u);
+                }
+#endif
+                probeCDF[index * screenProbe.layoutInfo.z + ZEN_SCREEN_PROBE_PROPOSAL_WORDS + lane] = word;
+            }
             if (lane < 3u)
             {
                 // Freeze the fitted distributions on the same independently scrambled
@@ -208,8 +360,8 @@ void main()
                         words.y = packHalf2x16(shape);
                     }
                 }
-                probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 34u + lane] = words.x;
-                probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 37u + lane] = words.y;
+                probeCDF[index * screenProbe.layoutInfo.z + 34u + lane] = words.x;
+                probeCDF[index * screenProbe.layoutInfo.z + 37u + lane] = words.y;
             }
             // Inclusive scan; every lane reads the old prefix before any lane overwrites it.
             for (uint offset = 1u; offset < 64u; offset *= 2u)
@@ -225,11 +377,11 @@ void main()
             if (lane < 32u)
             {
                 vec2 endpoints = vec2(weights[2u * lane], weights[2u * lane + 1u]) / weights[63];
-                probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + lane] = packUnorm2x16(endpoints);
+                probeCDF[index * screenProbe.layoutInfo.z + lane] = packUnorm2x16(endpoints);
             }
             if (lane == 0u)
             {
-                ProbeWriteLights(index, batches, coldAge, selected);
+                ProbeWriteLights(index, batches, coldAge, selected, guideFlag);
             }
         }
     }

@@ -8217,6 +8217,20 @@ TEST(RenderCoreSceneInputTest, WorldRadianceCacheBudgetIncludesPathsFacesAndAlig
     const Vec3 extent(1.0f, .55f, .65f);
     EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0, strides, fixedBytes, 600, 6), 1u << 22);
     EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0, strides, fixedBytes, 600, 8), 1u << 23);
+
+    // At the keep boundary the live world cache and the new directional atlas share one allowance.
+    // Charging the atlas against headroom crosses the next lower power of two.
+    constexpr uint32_t faceStrides[]  = {8u, 192u, 192u, 12u};
+    constexpr uint64_t liveWorldBytes = 847251856ull;
+    constexpr uint64_t probeBytes     = 40ull << 20;
+    constexpr uint32_t liveCells      = 1u << 21;
+    memory.heaps[0].usageBytes        = reserve - (4ull << 20);
+    const uint32_t uncredited = PlanGIRadianceCache(memory, gpu, extent, liveWorldBytes, faceStrides, fixedBytes, 600, 6);
+    const uint32_t shared =
+        PlanGIRadianceCache(memory, gpu, extent, liveWorldBytes + probeBytes, faceStrides, fixedBytes, 600, 6);
+    EXPECT_EQ(uncredited, liveCells / 8u);
+    EXPECT_EQ(shared, liveCells / 4u);
+    EXPECT_EQ(ChooseGIRadianceCacheCapacity(liveCells, shared, false, memory.IsUnderPressure()), liveCells);
 }
 
 TEST(RenderCoreSceneInputTest, BindlessCapacityErrorPrecedesBufferErrors)

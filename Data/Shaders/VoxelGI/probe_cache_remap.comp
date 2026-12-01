@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define PROBE_CACHE_GRID_ACCESS
+#define PROBE_CACHE_SLOT_ACCESS
+#define PROBE_CACHE_WORK_ACCESS
+#include "probe_cache.glsl"
+#include "probe_cache_schedule_layout.glsl"
+layout(local_size_x = 64) in;
+shared uvec2 counts[64];
+void         main()
+{
+    uint  pos      = gl_GlobalInvocationID.x;
+    uint  lane     = gl_LocalInvocationIndex;
+    uint  frame    = probeCache.control.x;
+    uint  order    = ProbeCacheOrder(frame - 1u);
+    uint  slot     = probeCache.control.z != 0u ? pos : cacheWork[order + pos];
+    uvec4 meta     = probeCache.control.z != 0u ? uvec4(kCacheInvalid, 0u, 0u, 0u) : cacheSlots[slot];
+    uint  category = 0u;
+    if (meta.x != kCacheInvalid)
+    {
+        uint  level     = meta.x / ZEN_PROBE_CACHE_LEVEL_CELLS;
+        ivec3 worldCell = ProbeCacheLocal(meta.x) + ProbeCacheOrigin(probeCache.previousCamera.xyz, level);
+        ivec3 local     = worldCell - ProbeCacheOrigin(probeCache.cameraCell.xyz, level);
+        if (ProbeCacheInside(local))
+        {
+            meta.x = ProbeCacheIndex(local, level);
+            // Remapping is injective within a level. Each surviving slot owns its destination.
+            bool visible       = cacheGrid[meta.x] == kCacheMarked;
+            cacheGrid[meta.x] |= slot + 1u;
+            category           = visible ? 2u : 1u;
+            if (visible)
+            {
+                meta.y = frame;
+            }
+        }
+        else
+        {
+            meta.x = kCacheInvalid;
+            meta.w = 0u;
+        }
+    }
+    cacheSlots[slot] = meta;
+
+    // Stable partition of last frame's eviction order: free, unmarked, marked. Preserving the
+    // order within the middle group makes the front of that group the exact least recently used slot.
+    uvec2 own    = uvec2(category == 0u, category == 1u);
+    counts[lane] = own;
+    barrier();
+    for (uint stride = 1u; stride < 64u; stride *= 2u)
+    {
+        uvec2 addend = lane >= stride ? counts[lane - stride] : uvec2(0);
+        barrier();
+        counts[lane] += addend;
+        barrier();
+    }
+    uvec2 before           = counts[lane] - own;
+    uint  rank             = category == 0u ? before.x : category == 1u ? before.y : lane - before.x - before.y;
+    cacheWork[order + pos] = slot | (category << 16u) | (rank << 18u);
+    if (lane == 63u)
+    {
+        uint group            = kCacheGroupPrefix + 2u * gl_WorkGroupID.x;
+        cacheWork[group]      = counts[lane].x;
+        cacheWork[group + 1u] = counts[lane].y;
+    }
+}

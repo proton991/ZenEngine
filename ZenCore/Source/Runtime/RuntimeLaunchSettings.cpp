@@ -98,6 +98,10 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("nativeProbeBenchmark", value.nativeProbeBenchmark, false);
     archive.Field("worldRadianceCache", value.worldRadianceCache, false);
     archive.Field("worldCacheFeedback", value.worldCacheFeedback, false);
+    archive.Field("probeCacheRefine", value.probeCacheRefine, false);
+    archive.Field("probeCachePrefetch", value.probeCachePrefetch, false);
+    archive.Field("probeCacheMatureMix", value.probeCacheMatureMix, false);
+    archive.Field("probeRadianceCache", value.probeRadianceCache, false);
     archive.Field("probeSamplingPattern", value.probeSamplingPattern, false);
     archive.Field("glossySurfaceHistory", value.glossySurfaceHistory, false);
     archive.Field("roughFootprintHistory", value.roughFootprintHistory, false);

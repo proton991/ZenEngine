@@ -158,10 +158,11 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
         const std::string nativeComputePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, " + fillField + nativeGIPasses
                                               + computePasses.substr(computePasses.find("ForwardBackground"));
         const bool        budgetAvailable     = device->GetGPUMemoryStats().budgetAvailable;
-        for (uint32_t tier = 0; tier < 13; ++tier)
+        for (uint32_t tier = 0; tier < 14; ++tier)
         {
             // A movable light is an ordinary light for GI; the seed record adds the new-probe prior pass.
-            const bool seeded = tier == 12;
+            const bool seeded          = tier == 12;
+            const bool probeCacheGuide = tier == 13;
             if (seeded)
             {
                 light.movable = true;
@@ -180,13 +181,15 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             VoxelGIRuntimeSettings settings = server.GetVoxelGISettings();
             settings.resolution             = 64;
             settings.cone.rayProvider = hardware ? VoxelGISettings::RayProvider::Hardware : VoxelGISettings::RayProvider::Voxel;
-            settings.cone.rayTracingPipeline     = hardware;
-            settings.cone.radianceCache          = cache;
-            settings.cone.nativeProbeBenchmark   = probes;
-            settings.cone.worldRadianceCache     = native || pixelWorldCache;
-            settings.cone.screenProbeGI          = native;
-            settings.cone.temporal               = temporal;
-            settings.cone.worldCacheSeed         = seeded;
+            settings.cone.rayTracingPipeline   = hardware;
+            settings.cone.radianceCache        = cache;
+            settings.cone.nativeProbeBenchmark = probes;
+            settings.cone.worldRadianceCache   = native || pixelWorldCache;
+            settings.cone.screenProbeGI        = native;
+            settings.cone.temporal             = temporal;
+            settings.cone.worldCacheSeed       = seeded;
+            settings.cone.probeRadianceCache =
+                probeCacheGuide ? VoxelGISettings::ProbeRadianceCache::Guide : VoxelGISettings::ProbeRadianceCache::Off;
             settings.cone.glossySurfaceHistory   = seeded;
             settings.cone.specularOcclusion      = !diffuseOnly;
             settings.cone.environmentLighting    = !noSky;
@@ -198,16 +201,30 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             ASSERT_TRUE(server.ApplyVoxelGISettings(settings));
             server.SetRenderOption(RenderOption::eVoxelGI);
             // Warm up until GI renders from a settled field, then require two identical steady frames.
-            bool settled = false;
+            bool settled             = false;
+            bool probeCacheScheduled = false;
             for (uint32_t frame = 0; frame < 256 && !settled; ++frame)
             {
                 ASSERT_EQ(server.DispatchRenderWorkloads(view), RenderFrameResult::eSubmitted);
+                if (probeCacheGuide)
+                {
+                    uint32_t initializations = 0;
+                    bool     scheduled       = false;
+                    for (const RDGNodeMetrics& node : device->GetRDGMetrics().GetLastSnapshot().nodes)
+                    {
+                        initializations += uint32_t(node.name == "ProbeCacheInitialize");
+                        scheduled       |= node.name == "ProbeCacheClear";
+                    }
+                    EXPECT_EQ(initializations, uint32_t(scheduled && !probeCacheScheduled));
+                    probeCacheScheduled |= scheduled;
+                }
                 device->WaitForPreviousFrames();
                 device->NextFrame();
                 settled = frame >= 8 && server.GetRenderingStatus().effective == RenderAlgorithm::eVoxelGI
                        && !server.IsPreparingGI() && !server.IsRefiningGI();
             }
             ASSERT_TRUE(settled);
+            EXPECT_EQ(probeCacheScheduled, probeCacheGuide && budgetAvailable);
             EXPECT_EQ(server.RequestVoxelGI()->UsesHardwareQueries(), hardware);
             EXPECT_EQ(server.RequestVoxelGI()->UsesRayTracingPipeline(), hardware);
             EXPECT_EQ(server.RequestVoxelGI()->UsesFieldTraversal(), !hardware);
@@ -227,6 +244,11 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             if (pixelWorldCache)
             {
                 EXPECT_EQ(CountPassOutputReads(*device, "WorldCacheResolve", "HybridTrace") != 0, budgetAvailable);
+            }
+            if (probeCacheGuide && budgetAvailable)
+            {
+                // The CDF consumes this frame's integrated directional atlas.
+                EXPECT_GE(CountPassOutputReads(*device, "ProbeCacheIntegrate", "ScreenProbeProposal"), 1u);
             }
             if (native && budgetAvailable)
             {
@@ -275,6 +297,19 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 }
                 EXPECT_EQ(hybrid->GetWorldCacheCapacity() != 0u, budgetAvailable);
                 EXPECT_EQ(hybrid->GetScreenProbeCount(), 0u);
+            }
+            if (probeCacheGuide)
+            {
+                const uint32_t slots = hybrid->GetProbeRadianceCache().Capacity();
+                ASSERT_NE(slots, 0u);
+                std::string update =
+                    "ProbeCacheClear, ProbeCacheMark, ProbeCacheRemap, ProbeCacheRequests, ProbeCachePartition, "
+                    "ProbeCacheAllocate, ProbeCacheBudget, ProbeCacheSchedule, ";
+                for (uint32_t chunk = 0u; chunk < ZEN_PROBE_CACHE_CHUNKS(slots); ++chunk)
+                {
+                    update += "ProbeCacheTrace, ProbeCacheShade, ProbeCacheIntegrate, ";
+                }
+                expected.insert(expected.find("ScreenProbeProposal"), update);
             }
             if (seeded)
             {

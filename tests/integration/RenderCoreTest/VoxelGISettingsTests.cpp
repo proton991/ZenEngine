@@ -24,6 +24,7 @@ TEST(VoxelGIRuntimeSettings, ReloadRejectsInvalidValuesWithoutPartiallyApplying)
                               "voxel_gi_filter=invalid",
                               "voxel_gi_ray_provider=invalid",
                               "voxel_gi_ray_provider=legacy",
+                              "voxel_gi_probe_radiance_cache=invalid",
                               "voxel_gi_rt_shadows=invalid",
                               "voxel_gi_backend=invalid",
                               "voxel_gi_restir_spatial_samples=0",
@@ -607,6 +608,8 @@ TEST(VoxelGIRuntimeSettings, EveryCombinationRoundTripsThroughEngineConfigAndZen
                     settings.cone.pixelResolutionDivisor = (method + shadows) % 2 == 0 ? 0u : 2u;
                     settings.cone.indirectIntensity      = 0.75f;
                     settings.cone.antiFirefly            = denoiser != 0;
+                    settings.cone.probeRadianceCache =
+                        static_cast<VoxelGISettings::ProbeRadianceCache>((method + tracing) % 3u);
                     EXPECT_EQ(GetGIMethod(settings.cone), static_cast<GIMethod>(method));
                     EXPECT_EQ(GetGITracing(settings.cone), static_cast<GITracing>(tracing));
                     EXPECT_EQ(GetGIDenoiser(settings.cone), static_cast<GIDenoiser>(denoiser));

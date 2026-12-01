@@ -70,8 +70,9 @@ bool ValidateVoxelGISettings(const VoxelGISettings& settings)
         && (settings.referenceSamples == 0 || settings.referenceSamples == 64 || settings.referenceSamples == 256
             || settings.referenceSamples == 1024 || settings.referenceSamples == 4096)
         && (settings.referenceTileStride == 1 || (settings.referenceTileStride == 8 && settings.referenceSamples != 0))
-        && settings.probeSamplingPattern <= 2u && settings.samplingPhase <= 63u && settings.restirSpatialSamples >= 1
-        && settings.restirSpatialSamples <= 4 && settings.historyFrames >= 1 && settings.historyFrames <= 256
+        && settings.probeRadianceCache <= VoxelGISettings::ProbeRadianceCache::FarField && settings.probeSamplingPattern <= 2u
+        && settings.samplingPhase <= 63u && settings.restirSpatialSamples >= 1 && settings.restirSpatialSamples <= 4
+        && settings.historyFrames >= 1 && settings.historyFrames <= 256
         && static_cast<uint32_t>(settings.reflections) <= static_cast<uint32_t>(VoxelGISettings::Reflections::On)
         && (settings.fieldResolution == 32 || settings.fieldResolution == 64)
         && (settings.pixelResolutionDivisor == 0 || settings.pixelResolutionDivisor == 1 || settings.pixelResolutionDivisor == 2

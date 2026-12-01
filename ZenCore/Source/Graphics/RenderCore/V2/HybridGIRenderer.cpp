@@ -994,14 +994,17 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                                  || m_previousHardwareMask != hardwareMask || m_previousVisibility != visibility;
     const bool cacheRequested     = !reference && (settings.worldRadianceCache || probeRequested);
     const bool cacheReady =
-        countValid && m_prepared && cacheRequested && m_worldCache.Prepare(voxelGI, *m_scene, outputExtent, worldReset);
+        countValid && m_prepared && cacheRequested
+        && m_worldCache.Prepare(voxelGI, *m_scene, outputExtent, worldReset, m_screenProbes.GetRadianceCacheBytes());
     if (!cacheReady)
     {
         m_worldCache.Destroy();
     }
+    const bool refine = settings.probeCacheRefine && settings.probeRadianceCache != VoxelGISettings::ProbeRadianceCache::Off
+                     && hardwareProbes && settings.specularOcclusion && settings.temporal && reflections;
     const bool probes = probeRequested && cacheReady
                      && m_screenProbes.Prepare(outputExtent, settings.specularOcclusion, voxelGI.UsesRayTracingPipeline(),
-                                               settings.temporal);
+                                               settings.temporal, refine);
     if (!probes && m_probePath)
     {
         m_screenProbes.Destroy();
@@ -1077,6 +1080,10 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                  || (relax && reflections != m_previousReflections)
                  || settings.referenceSamples != m_previousSettings.referenceSamples
                  || settings.referenceTileStride != m_previousSettings.referenceTileStride
+                 || settings.probeCacheRefine != m_previousSettings.probeCacheRefine
+                 || settings.probeCachePrefetch != m_previousSettings.probeCachePrefetch
+                 || settings.probeCacheMatureMix != m_previousSettings.probeCacheMatureMix
+                 || settings.probeRadianceCache != m_previousSettings.probeRadianceCache
                  || settings.probeSamplingPattern != m_previousSettings.probeSamplingPattern
                  || settings.glossySurfaceHistory != m_previousSettings.glossySurfaceHistory
                  || settings.roughFootprintHistory != m_previousSettings.roughFootprintHistory
