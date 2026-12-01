@@ -31,6 +31,12 @@ float ProbeHistoryWindow(float maturity)
 {
     return clamp(maturity, 1.0, kProbeHistoryFrames);
 }
+// How far a probe chain of this age trusts junction distances when it inherits history: a newly exposed probe still
+// needs whatever its footprint offers, while an older one should not take light from across a junction's shading.
+float ProbeContactConfidence(float age)
+{
+    return smoothstep(6.0, 16.0, age);
+}
 uint ProbeLightingAddress(uint index, uint item)
 {
     return index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + item;
@@ -350,6 +356,8 @@ void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
     uint  frame = probe.source.x >> 30u;
     vec2  pixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[frame]);
     ivec2 tile  = ivec2(floor(pixel / float(screenProbe.spacing)));
+    // How far this probe's chain trusts the taps' junction distances (ProbeContactConfidence).
+    float contactConfidence = ProbeContactConfidence(probe.normal.w);
     for (uint tap = lane; tap < 18u; tap += SCREEN_REPROJECT_LANES)
     {
         uint  neighbor = tap / 2u;
@@ -369,6 +377,19 @@ void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
                           / (1.25 * float(screenProbe.spacing));
                 vec2 tent = max(vec2(1) - abs(offset), vec2(0));
                 weight    = tent.x * tent.y * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old);
+                if (weight > 0.0 && contactConfidence > 0.0)
+                {
+                    float reach = PreviousProbeLighting(index, kProbeSource).x;
+                    if (reach > 0.0)
+                    {
+                        uint  packed        = floatBitsToUint(PreviousProbeLighting(index, kProbeSource + 1u).x);
+                        vec3  towardContact = DecodeGBufferNormal(unpackUnorm2x16(packed));
+                        float across        = abs(dot(probe.position.xyz - old.position.xyz, towardContact));
+                        // Repeated relocations can carry bright history into a concavity. Halve its
+                        // weight for each 1/32 of the contact distance crossed. Motion along the edge keeps it.
+                        weight *= exp2(-32.0 * contactConfidence * across / reach);
+                    }
+                }
             }
         }
         pastIndices[tap] = index;

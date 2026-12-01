@@ -43,6 +43,47 @@ void ProbeAccumulateHits(ScreenProbe probe, uint index, uint ray, uint batches, 
     }
 }
 #endif
+// Each lane's nearest qualifying surface: direction along the probe plane and distance (1e30: none).
+shared vec4 nearSurface[ZEN_SCREEN_PROBE_RAYS];
+// Screen distance in pixels the near-surface search reaches: twice the young filter's widest radius (192 pixels in
+// screen_probe_filter.glsl), so a junction is found for every neighbour that footprint can reach.
+const float kProbeNearSurfaceReach = 384.0;
+// Estimate the closest junction between the receiver plane and a visible facing surface.
+// Centre the spiral on the world anchor, which can drift from the current tile's placement pixel.
+vec4 ProbeNearSurfaceSample(ScreenProbe probe, uint lane)
+{
+    vec4  nearest = vec4(0, 0, 0, 1e30);
+    float inner   = .5 * float(screenProbe.spacing);
+    vec2  center  = ProbeProject(probe.position.xyz, screenProbe.projectionView);
+    for (uint step = 0u; step < 2u; ++step)
+    {
+        float order  = float(lane * 2u + step) + .5;
+        float radius = inner * pow(kProbeNearSurfaceReach / inner, order / float(2u * uint(ZEN_SCREEN_PROBE_RAYS)));
+        float angle  = order * 2.3999632; // Golden angle.
+        ivec2 pixel  = ivec2(floor(center + radius * vec2(cos(angle), sin(angle))));
+        if (HybridInView(pixel) && texelFetch(receiverDepth, pixel, 0).r < 1.0 && texelFetch(receiverSurface, pixel, 0).g != 0u)
+        {
+            vec3  toSurface  = HybridPosition(pixel) - probe.position.xyz;
+            float span       = length(toSurface);
+            float height     = dot(toSurface, probe.normal.xyz);
+            vec3  faceNormal = HybridGeometricNormal(pixel);
+            vec3  tangent    = faceNormal - dot(faceNormal, probe.normal.xyz) * probe.normal.xyz;
+            float slope      = length(tangent);
+            float separation = -dot(faceNormal, toSurface);
+            if (height > .25 * span && slope > .5 && separation > 0.0)
+            {
+                // The shortest path to the intersection runs along the projected face normal.
+                // Limit extrapolation from distant samples on a finite face or silhouette.
+                float reach = max(separation / slope, .25 * span);
+                if (reach < nearest.w)
+                {
+                    nearest = vec4(-tangent, reach);
+                }
+            }
+        }
+    }
+    return nearest;
+}
 void ProbeObserveDirection(uint lane, mat3 basis)
 {
     vec4  sh                = .2126 * sum[lane][4] + .7152 * sum[lane][5] + .0722 * sum[lane][6];
@@ -94,6 +135,17 @@ void main()
             }
             return;
         }
+        nearSurface[lane] = ProbeNearSurfaceSample(probe, lane);
+        barrier();
+        // Store the in-plane direction and distance to the closest junction in the two lobe vectors.
+        // Zero distance marks a probe with no contact guide.
+        vec4 nearest = nearSurface[0];
+        for (uint other = 1u; other < uint(ZEN_SCREEN_PROBE_RAYS); ++other)
+        {
+            nearest = nearSurface[other].w < nearest.w ? nearSurface[other] : nearest;
+        }
+        nearest = nearest.w < 1e29 && dot(nearest.xyz, nearest.xyz) > 0.0 ? vec4(normalize(nearest.xyz), nearest.w)
+                                                                          : vec4(probe.normal.xyz, 0.0);
 #ifndef SCREEN_PROBE_INTEGRATE_HITS
         uint  address          = (index * uint(ZEN_SCREEN_PROBE_RAYS) + lane) * 4u;
         uint  batches          = ProbeScheduledBatches(index);
@@ -191,8 +243,10 @@ void main()
         barrier();
         if (lane < 2u)
         {
-            uvec3 words = uvec3(currentLobes[0][lane], currentLobes[1][lane], currentLobes[2][lane]);
-            probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + kSource + lane] = uintBitsToFloat(uvec4(0u, words));
+            float surface = lane == 0u ? nearest.w : uintBitsToFloat(packUnorm2x16(EncodeGBufferNormal(nearest.xyz)));
+            uvec3 words   = uvec3(currentLobes[0][lane], currentLobes[1][lane], currentLobes[2][lane]);
+            probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + kSource + lane] =
+                vec4(surface, uintBitsToFloat(words));
         }
         if (lane < 8u)
         {

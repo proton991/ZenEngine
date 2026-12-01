@@ -78,6 +78,33 @@ void ProbeFilterFinish(vec4         sums[4u * PROBE_SIGNALS],
         finished[base + 3u] = anchor;
     }
 }
+// The spatial filter's largest angle between a neighbour's light and the direction from this probe to the point that
+// light was received from. Lumen limits each traced direction to 10 degrees
+// (r.Lumen.ScreenProbeGather.SpatialFilterMaxRadianceHitAngle); one nearest surface stands for a whole hemisphere
+// here, so the limit is wider.
+const float kProbeFilterMaxHitAngle = radians(20.0);
+// Direction along the receiver plane and distance to the nearest detected junction. Zero distance means no junction.
+vec4 ProbeNearSurface(uint index)
+{
+    float surface   = probeLighting[ProbeLightingAddress(index, kProbeSource)].x;
+    uint  direction = floatBitsToUint(probeLighting[ProbeLightingAddress(index, kProbeSource + 1u)].x);
+    return vec4(DecodeGBufferNormal(unpackUnorm2x16(direction)), surface);
+}
+// Lumen's angle test (GatherNeighborRadiance in LumenScreenProbeFiltering.usf): a neighbour's light counts by how
+// closely the point it was received from lines up with this probe. The nearer of the two probes' surfaces stands for
+// that point (Lumen clamps the neighbour's hit distance to its own), and only the separation toward it moves the point
+// off the line, so neighbours along a junction stay while those across the shading next to it drop out.
+float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest)
+{
+    vec4  surface = neighborNearest.w > 0.0 && (nearest.w <= 0.0 || neighborNearest.w < nearest.w) ? neighborNearest : nearest;
+    float weight  = 1.0;
+    if (surface.w > 0.0)
+    {
+        float across = abs(dot(neighborPosition - position, surface.xyz));
+        weight       = 1.0 - clamp(atan(across, surface.w) / kProbeFilterMaxHitAngle, 0.0, 1.0);
+    }
+    return weight;
+}
 layout(local_size_x = 64) in;
 void main()
 {
@@ -135,10 +162,14 @@ void main()
             // samples accumulate instead of changing the image at an age threshold.
             SignalValues radii = clamp(512.0 * inversesqrt(max(sampleAge, SignalValues(1))), SignalValues(8), SignalValues(192))
                                / float(screenProbe.spacing);
-            float        radius     = max(radii.x, radii.y);
-            SignalValues spread     = .5 * (radii + 1.0) * (radii + 1.0);
-            float        coldSky    = 1.0 - smoothstep(1.5, 8.0, sampleAge.x);
-            float        skyFalloff = mix(.5, .10, coldSky);
+            // Lumen relaxes the angle test on disoccluded probes (bRelaxAngleWeight), whose few samples need the
+            // neighbours. Here that is a probe whose chain began within a few frames, as after a turn.
+            vec4         nearest       = ProbeNearSurface(index);
+            float        angleStrength = smoothstep(3.0, 8.0, probe.normal.w);
+            float        radius        = max(radii.x, radii.y);
+            SignalValues spread        = .5 * (radii + 1.0) * (radii + 1.0);
+            float        coldSky       = 1.0 - smoothstep(1.5, 8.0, sampleAge.x);
+            float        skyFalloff    = mix(.5, .10, coldSky);
             // Each signal's taps follow its own radius; a sparse stride spreads the outer ones (ProbeFilterSupport).
             uint support[PROBE_SIGNALS];
             uint combined = 0u;
@@ -191,6 +222,13 @@ void main()
                         }
                         float spatial = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, adjacent)
                                       * float(other != index && probe.source.w == adjacent.source.w);
+                        if (spatial > 0.0)
+                        {
+                            spatial *= mix(1.0,
+                                           ProbeHitAngleWeight(probe.position.xyz, nearest, adjacent.position.xyz,
+                                                               ProbeNearSurface(other)),
+                                           angleStrength);
+                        }
                         if (spatial > 0.0)
                         {
                             for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)

@@ -200,16 +200,23 @@ void main()
                 vec2        pixel           = ProbeProject(old.position.xyz, screenProbe.projectionView);
                 vec2        displacement    = pixel - (vec2(probe.source.yz) + .5);
                 float       distanceSquared = dot(displacement, displacement);
-                // When an anchor travels farther than one probe spacing, use the current
-                // receiver immediately. Keeping the drifted position until the first held
-                // frame switches the gather footprint on thin surfaces just after landing.
+                // When an anchor travels farther than one probe spacing, it stays (up to about 1.4 spacings of drift) only
+                // while the tile's current receiver lies on its plane. Large walls and floors then keep their probes and
+                // histories through fast motion: re-placing every fast anchor left the probes at a junction too young,
+                // and the junction too bright until the camera stopped. On a thin surface the receiver leaves the
+                // anchor's plane and is used at once; keeping that drifted position until the first held frame switched
+                // the gather footprint just after landing. A turn moves anchors by more than eight spacings a frame:
+                // kept anchors then all re-centred on the landing frame, which flickered, so they re-place at once.
                 vec2 previousPixel = ProbeProject(old.position.xyz, screenProbe.previousProjectionViews[probe.source.x >> 30u]);
                 vec2 motion        = pixel - previousPixel;
                 float motionSquared = dot(motion, motion);
                 bool  fast          = motionSquared > float(screenProbe.spacing * screenProbe.spacing);
-                bool  recenter      = (fast || (motionSquared < 1e-4 && distanceSquared >= 1.0))
-                                   && ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) > .5;
-                if (distanceSquared < .5625 * float(screenProbe.spacing * screenProbe.spacing) && !fast && !recenter)
+                bool  coplanar      = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) > .5;
+                bool  turning       = motionSquared > 64.0 * float(screenProbe.spacing * screenProbe.spacing);
+                bool  recenter      = (turning || (motionSquared < 1e-4 && distanceSquared >= 1.0)) && coplanar;
+                float drift         = fast ? 2.0 : .5625;
+                if (distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing) && !recenter
+                    && (!fast || coplanar))
                 {
                     probe.position = old.position;
                     probe.normal   = vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0));
