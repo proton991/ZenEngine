@@ -43,7 +43,9 @@ layout(std430, set = 1, binding = 141) writeonly buffer ScreenProbeHistoryGuide
 };
 
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
-// Lumen's screen-space temporal filter keeps at most ten frames (MaxFramesAccumulated), whatever changed.
+// Lumen's screen-space temporal filter keeps at most ten frames (MaxFramesAccumulated). Where the probes measured a
+// lighting change (screen_probe_integrate.glsl) the limit falls toward one frame, so a pixel does not add its own lag to
+// theirs. A young probe after a turn has measured none and leaves the limit alone.
 const float kPixelHistoryLimit = 10.0;
 const int   kTileWidth         = int(ZEN_SCREEN_PROBE_SPACING);
 const int   kVarianceRadius    = 2;
@@ -59,6 +61,7 @@ struct HistoryProbe
     uint identity;
     vec3 normal;
     vec2 noise;
+    vec2 change;
 };
 shared HistoryProbe historyProbes[18];
 
@@ -87,7 +90,7 @@ bool PixelHistoryInView(ivec2 p, ivec2 extent)
 void LoadHistoryProbe(uint lane)
 {
     ivec2        coordinate = ivec2(gl_WorkGroupID.xy) + ivec2(int(lane % 9u % 3u), int(lane % 9u / 3u)) - 1;
-    HistoryProbe value      = HistoryProbe(vec3(0), 0u, vec3(0), vec2(0));
+    HistoryProbe value      = HistoryProbe(vec3(0), 0u, vec3(0), vec2(0), vec2(0));
     if (PixelHistoryInView(coordinate, ivec2(screenProbe.grid.xy)))
     {
         uint        base     = uint(coordinate.y) * screenProbe.grid.x + uint(coordinate.x);
@@ -101,6 +104,7 @@ void LoadHistoryProbe(uint lane)
             value.identity = probe.source.w;
             value.normal   = probe.normal.xyz;
             value.noise    = max(stats.xy, vec2(0));
+            value.change   = ProbeUnpackChange(stats.w);
         }
     }
     historyProbes[lane] = value;
@@ -113,8 +117,8 @@ bool PixelHistoryProbeMatches(HistoryProbe probe, GIDenoiseGuide guide, float pl
         && max(abs(dot(delta, probe.normal)), abs(dot(delta, guide.geometric))) <= planeLimit;
 }
 
-// The gathered noise of the compatible probes around a pixel, for the neighbourhood clamp.
-vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 local)
+// The gathered noise of the compatible probes around a pixel, for the neighbourhood clamp, and their measured change.
+vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 local, out vec2 change)
 {
     vec2  coordinate = (vec2(local) + .5) / float(kTileWidth) + .5;
     ivec2 base       = ivec2(coordinate);
@@ -122,6 +126,7 @@ vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 local)
     float planeLimit = DenoisePlaneLimit(guide.position);
     float weight     = 0.0;
     vec2  noise      = vec2(0);
+    change           = vec2(0);
     for (int tap = 0; tap < 4; ++tap)
     {
         ivec2        offset     = ivec2(tap & 1, tap >> 1);
@@ -139,10 +144,12 @@ vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 local)
             vec2  axes  = mix(1.0 - fraction, fraction, vec2(offset));
             float w     = axes.x * axes.y;
             noise      += w * probe.noise;
+            change     += w * probe.change;
             weight     += w;
         }
     }
     noise   /= max(weight, 1e-20);
+    change  /= max(weight, 1e-20);
     noise.y *= gi.volume.w * gi.volume.w;
     return noise;
 }
@@ -364,8 +371,9 @@ void main()
                 LoadPixelHistory(p, extent, guide, packed, oldSky, oldBounce);
                 if (oldSky.w > 0.0 || oldBounce.w > 0.0)
                 {
-                    noise      = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy));
-                    age        = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), vec2(kPixelHistoryLimit));
+                    vec2 change;
+                    noise = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy), change);
+                    age   = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), mix(vec2(kPixelHistoryLimit), vec2(1), change));
                     difference = abs(vec2(HybridLuminance(oldSky.rgb), HybridLuminance(oldBounce.rgb)) - current);
                     if (any(bvec2(age.x > 1.0 && difference.x > max(3.0 * sqrt(noise.x), floorTolerance.x),
                                   age.y > 1.0 && difference.y > max(3.0 * sqrt(noise.y), floorTolerance.y))))

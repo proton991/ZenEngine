@@ -143,8 +143,9 @@ void main()
             groupLuma[0][signal]   = centerLuma * total[signal];
         }
 #ifdef PROBE_FILTER_VERTICAL
-        float age                                                  = min(statistics[0].z, statistics[1].z);
-        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(gatherNoise.xy, age, 0.0);
+        float age    = min(statistics[0].z, statistics[1].z);
+        vec2  change = probeLighting[ProbeLightingAddress(index, kProbeFastVector)].zw;
+        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(gatherNoise.xy, age, ProbePackChange(change));
 #endif
         for (uint item = 0u; item < 4u * PROBE_SIGNALS; ++item)
         {

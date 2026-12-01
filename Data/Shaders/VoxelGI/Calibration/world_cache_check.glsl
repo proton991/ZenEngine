@@ -68,9 +68,9 @@ void main()
             results[5] = vec4(seedValue.x, float(warm), float(parentUsed), 0);
         }
         uint slot  = WorldFind(point, normal, 0, ivec3(0));
-        results[2] = slot == kNoWorldCell
-                       ? vec4(0)
-                       : vec4(CacheUnpack(cacheResolved[slot * GI_CACHE_RECORDS]).x, cacheResolved[slot * GI_CACHE_RECORDS].w,
-                              cacheResolved[slot * GI_CACHE_RECORDS].z, worldCells[slot].samples);
+        results[2] = slot == kNoWorldCell ? vec4(0)
+                                          : vec4(CacheUnpack(cacheResolved[slot * GI_CACHE_RECORDS]).x,
+                                                 cacheResolved[slot * GI_CACHE_RECORDS].w & 0xffffu,
+                                                 cacheResolved[slot * GI_CACHE_RECORDS].z, worldCells[slot].samples);
     }
 }

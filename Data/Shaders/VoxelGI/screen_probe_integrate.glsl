@@ -84,6 +84,54 @@ vec4 ProbeNearSurfaceSample(ScreenProbe probe, uint lane)
     }
     return nearest;
 }
+// Anti-lag, as the per-pixel denoiser's ClampSlowColor does with its fast history (gi_denoise_history_fix.glsl, after
+// NVIDIA's ReBLUR): each probe also keeps a short-window luminance per signal in kProbeFastVector.
+const float kProbeFastFrames = 4.0;
+// The change test pools the previous frame's base probes over this many tiles on each side.
+const int kProbeChangeReach = 2;
+// Per lane and signal: summed weight, weighted fast-minus-slow gap, weighted squared gap, weighted slow mean; and the
+// summed squared weights, for the effective number of pooled probes.
+shared vec4  changeSums[ZEN_SCREEN_PROBE_RAYS][2];
+shared float changeWeightSquares[ZEN_SCREEN_PROBE_RAYS];
+shared float fastLuminance[2];
+shared float measuredChange[2];
+// This lane's share of the change evidence around the probe's previous position: the previous frame's base probes on
+// the probe's plane in a square tile neighbourhood. One probe's gap is mostly noise; a lighting change moves every
+// probe the same way. The gaps' own scatter measures that noise, as ReBLUR measures it from neighbourhood moments:
+// a per-probe variance estimate is dominated by rare bright hits and hid real changes.
+void ProbeChangeEvidence(ScreenProbe probe, uint lane)
+{
+    uint  frame   = probe.source.x >> 30u;
+    vec2  pixel   = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[frame]);
+    ivec2 tile    = ivec2(floor(pixel / float(screenProbe.spacing)));
+    int   side    = 2 * kProbeChangeReach + 1;
+    vec4  sums[2] = {vec4(0), vec4(0)};
+    float squares = 0.0;
+    for (uint tap = lane; tap < uint(side * side); tap += uint(ZEN_SCREEN_PROBE_RAYS))
+    {
+        ivec2 cell = tile + ivec2(int(tap) % side, int(tap) / side) - kProbeChangeReach;
+        if (all(greaterThanEqual(cell, ivec2(0))) && all(lessThan(cell, ivec2(screenProbe.grid.xy))))
+        {
+            uint        index = (uint(cell.x) + screenProbe.grid.x * uint(cell.y)) | (frame << 30u);
+            ScreenProbe old   = PreviousProbe(index);
+            float weight = old.source.w == probe.source.w ? ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) : 0.0;
+            if (weight > 0.0)
+            {
+                vec4 fast  = PreviousProbeLighting(index, kProbeFastVector);
+                squares   += weight * weight;
+                for (uint signal = 0u; signal < 2u; ++signal)
+                {
+                    float slow    = PreviousProbeLighting(index, kStatistics + signal).x;
+                    float gap     = fast[signal] - slow;
+                    sums[signal] += weight * vec4(1.0, gap, gap * gap, slow);
+                }
+            }
+        }
+    }
+    changeSums[lane][0]       = sums[0];
+    changeSums[lane][1]       = sums[1];
+    changeWeightSquares[lane] = squares;
+}
 void ProbeObserveDirection(uint lane, mat3 basis)
 {
     vec4  sh                = .2126 * sum[lane][4] + .7152 * sum[lane][5] + .0722 * sum[lane][6];
@@ -176,6 +224,10 @@ void main()
             ProbeHistoryFootprint(probe, lane);
             history = pastWeightSum > 1e-4;
         }
+        if (history)
+        {
+            ProbeChangeEvidence(probe, lane);
+        }
         barrier();
         for (uint stride = uint(ZEN_SCREEN_PROBE_RAYS / 2); stride != 0u; stride /= 2u)
         {
@@ -211,9 +263,47 @@ void main()
             float variance  = max((float(ZEN_SCREEN_PROBE_RAYS) * sum[0][lane * 4u + 3u].w - luminance * luminance)
                                       / float(ZEN_SCREEN_PROBE_RAYS - 1),
                                   0.0);
-            // A window that shortened on an observed change made its probe's noise jump for a few frames, which showed
-            // as flicker. The window is constant: any change fades through it.
+            // The window shortens only on a measured change: past three noise sigmas of the pooled gap it slides toward
+            // kProbeFastFrames, fully at six. A one-frame floor drained a lantern dimmed 1,300 times more slowly 32 to 128
+            // frames later. Maturity drops with the window and grows back one frame at a time, so the spatial filter
+            // widens over the short history (ReBLUR's history fix) and the window never jumps back.
             float window         = min(maturity, kProbeHistoryFrames);
+            measuredChange[lane] = 0.0;
+            if (history)
+            {
+                vec4  pooled  = vec4(0);
+                float squares = 0.0;
+                for (uint other = 0u; other < uint(ZEN_SCREEN_PROBE_RAYS); ++other)
+                {
+                    pooled  += changeSums[other][lane];
+                    squares += changeWeightSquares[other];
+                }
+                // At least four effective probes, so a scatter estimate from a handful cannot read as agreement.
+                float probes = squares > 0.0 ? pooled.x * pooled.x / squares : 0.0;
+                if (probes >= 4.0)
+                {
+                    float mean           = pooled.y / pooled.x;
+                    float sigma          = sqrt(max(pooled.z / pooled.x - mean * mean, 0.0) / (probes - 1.0));
+                    sigma                = max(sigma, .02 * max(pooled.w, 0.0) / pooled.x);
+                    float change         = clamp((abs(mean) / max(sigma, 1e-12) - 3.0) / 3.0, 0.0, 1.0);
+                    measuredChange[lane] = change;
+                    if (change > 0.0)
+                    {
+                        window   = mix(window, min(window, kProbeFastFrames), change);
+                        maturity = min(maturity, window);
+                    }
+                }
+            }
+            vec4 fastPrevious = vec4(luminance);
+            if (history && relocated)
+            {
+                fastPrevious = ProbePastValue(probe, kProbeFastVector);
+            }
+            else if (history)
+            {
+                fastPrevious = PreviousProbeLighting(probe.source.x, kProbeFastVector);
+            }
+            fastLuminance[lane]  = mix(fastPrevious[lane], luminance, 1.0 / min(maturity, kProbeFastFrames));
             float previousWindow = min(max(statistics.z, 1e-6), kProbeHistoryFrames);
             // Each batch carries an independent estimate. The history's accumulated batches cover its own window.
             float previousBatches = 0.0;
@@ -247,6 +337,11 @@ void main()
             uvec3 words   = uvec3(currentLobes[0][lane], currentLobes[1][lane], currentLobes[2][lane]);
             probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + kSource + lane] =
                 vec4(surface, uintBitsToFloat(words));
+            if (lane == 0u)
+            {
+                probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + kProbeFastVector] =
+                    vec4(fastLuminance[0], fastLuminance[1], measuredChange[0], measuredChange[1]);
+            }
         }
         if (lane < 8u)
         {
