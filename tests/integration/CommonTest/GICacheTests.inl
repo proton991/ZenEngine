@@ -158,6 +158,11 @@ TEST_P(RayQueryIntegrationTest, WorldCacheDirectionalSamplesInheritResolveAndExp
             EXPECT_EQ(Vec3(captured[5].y, captured[5].z, captured[5].w), Vec3(1, 1, 0));
             EXPECT_EQ(captured[9], Vec4(0));
             EXPECT_EQ(captured[12], Vec4(0));
+            // Half of a (1000, 500, 250) sample over the cell's (0, .5, .5): bright light is not clipped to the fine bound.
+            EXPECT_EQ(captured[14].w, 1.0f);
+            EXPECT_NEAR(captured[14].x, 500.0f, 2.0f);
+            EXPECT_NEAR(captured[14].y, 250.25f, 1.0f);
+            EXPECT_NEAR(captured[14].z, 125.25f, .5f);
             readback->Unmap();
         }
     }

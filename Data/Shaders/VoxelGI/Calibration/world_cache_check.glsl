@@ -66,6 +66,15 @@ void main()
             bool parentUsed;
             bool warm  = WorldIndirect(point, normal, normal, 3u, seedValue, parentUsed);
             results[5] = vec4(seedValue.x, float(warm), float(parentUsed), 0);
+            // A resolved cell keeps a sample far above the fine bound, as lantern interiors are lit.
+            uint ordinal;
+            uint bright = WorldBeginSample(point, geometric, ordinal);
+            WorldAddRecord(bright * GI_CACHE_RECORDS, vec3(1000, 500, 250));
+        }
+        else
+        {
+            uint bright = WorldFind(point, geometric, WorldLevel(point), ivec3(0));
+            results[6]  = bright == kNoWorldCell ? vec4(0) : vec4(CacheUnpack(cacheResolved[bright * GI_CACHE_RECORDS]), 1);
         }
         uint slot  = WorldFind(point, normal, 0, ivec3(0));
         results[2] = slot == kNoWorldCell

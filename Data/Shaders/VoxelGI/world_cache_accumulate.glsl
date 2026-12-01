@@ -1,9 +1,14 @@
 #include "world_record_bound.glsl"
 // Direct lighting and the returning segment share a single observation count.
-// Two bounded contributions * 4096 units * at most 8192 accepted vertices fit in uint.
-const uint  kWorldSamples = 8192u;
-const float kWorldScale   = 4096.0;
-const uint  kNoWorldCell  = 0xffffffffu;
+// A sample's part up to kWorldFineBound per channel sums in kWorldScale units in x, y and z: two contributions * 40 *
+// 4096 units * at most 8192 accepted vertices fit in uint. The rest of its bounded irradiance/pi sums as one magnitude
+// in whole units in w, rounded with a dither so that it stays unbiased: two contributions * 3 * 65,536 units * 8192
+// vertices fit as well. On resolve the rest takes the fine sum's colour, since the bound scales a sample without
+// changing its colour.
+const uint  kWorldSamples   = 8192u;
+const float kWorldScale     = 4096.0;
+const float kWorldFineBound = 40.0;
+const uint  kNoWorldCell    = 0xffffffffu;
 uint        WorldBeginSample(vec3 position, vec3 normal, out uint ordinal)
 {
     ordinal    = 0u;
@@ -55,7 +60,15 @@ void WorldAddRecord(uint address, vec3 value)
         return;
     }
     vec3  bounded = WorldBoundRecord(value);
-    uvec3 encoded = uvec3(round(bounded * kWorldScale));
+    vec3  fine    = bounded * (kWorldFineBound / max(kWorldFineBound, max(bounded.r, max(bounded.g, bounded.b))));
+    float excess  = dot(bounded - fine, vec3(1));
+    // A new cell's w carries its parent's records this frame (WorldBeginSample); its bright part waits a frame.
+    if (excess > 0.0 && cacheResolved[address].z == 0u)
+    {
+        excess = 0.0;
+    }
+    float dither  = float(HybridHash(address ^ floatBitsToUint(excess) ^ (worldCache.schedule.x * 0x9e3779b9u))) / 4294967296.0;
+    uvec4 encoded = uvec4(uvec3(round(fine * kWorldScale)), uint(excess + dither));
 #ifdef WORLD_SUBGROUP
     // Combine the leader's cohort. Isolated lanes keep their independent atomic adds.
     uint leader = subgroupBroadcastFirst(address);
@@ -71,6 +84,10 @@ void WorldAddRecord(uint address, vec3 value)
     atomicAdd(cacheAccumulation[address].x, encoded.x);
     atomicAdd(cacheAccumulation[address].y, encoded.y);
     atomicAdd(cacheAccumulation[address].z, encoded.z);
+    if (encoded.w != 0u)
+    {
+        atomicAdd(cacheAccumulation[address].w, encoded.w);
+    }
 }
 // Projects one sample onto the six directional records starting at `first`.
 void WorldProjectRecords(uint slot, uint first, vec3 direction, vec3 value)
