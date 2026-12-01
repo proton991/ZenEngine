@@ -8,7 +8,9 @@ Schlick Fresnel on H.V, a Lambert lobe weighted
 by (1 - F)(1 - metallic), and roughness clamped to [0.04, 1]. Shading normals are interpolated
 vertex normals, so compare against engine captures with normal maps off. Point and directional
 lights use shadowed next-event estimation (one light per vertex, chosen by unshadowed
-contribution, plus every light at the primary vertex). The environment uses balance-heuristic
+contribution, plus every light at the primary vertex). Their shadow rays ignore light fixtures, the
+emissive bulbs the engine marks around point lights (RenderScene::MarkLightFixtures); path rays still
+hit them. The environment uses balance-heuristic
 MIS between environment and BSDF sampling. Emissive surfaces are found by BSDF sampling.
 Paths continue to --max-depth vertices with Russian roulette from the third bounce.
 
@@ -79,6 +81,26 @@ class FullMaterials(Materials):
         return albedo, metallic, roughness, emission
 
 
+def light_fixtures(path, primitives, lights):
+    """Whether each primitive is a light fixture, as RenderScene::MarkLightFixtures decides: an
+    emissive triangle primitive whose bounds, grown by their own diagonal, hold a point or spot
+    light. A fixture stays visible to path rays but no longer blocks any light's shadow ray. The
+    engine marks a shared sub-mesh, so one instance near a light marks every instance."""
+    doc = json.loads(Path(path).read_text(encoding='utf-8'))
+    materials = doc.get('materials', [])
+    positions = np.array([light['position'] for light in lights if light['type'] != 0], np.float64).reshape(-1, 3)
+    marked = set()
+    for primitive in primitives:
+        material = materials[primitive['material']] if primitive['material'] >= 0 else {}
+        if len(positions) and np.any(np.asarray(material.get('emissiveFactor', [0, 0, 0])) > 0):
+            referenced = primitive['positions'][primitive['faces'].ravel()]
+            low, high = referenced.min(axis=0), referenced.max(axis=0)
+            grow = np.linalg.norm(high - low)
+            if np.any(np.all((positions >= low - grow) & (positions <= high + grow), axis=1)):
+                marked.add((primitive['mesh'], primitive['primitive']))
+    return [(primitive['mesh'], primitive['primitive']) in marked for primitive in primitives]
+
+
 class PathReference:
     def __init__(self, mi, setup, max_depth, contract=False, lambert=False):
         import drjit as dr
@@ -100,6 +122,13 @@ class PathReference:
         if rendering.get('normalMaps', True):
             raise ValueError('The reference uses vertex normals: render the engine with normal maps off')
         self.scene, _, _ = build_scene(mi, primitives, alpha, Environment(constant=(0, 0, 0)), 4)
+        # Light shadow rays trace the scene without light fixtures (the engine's shadow-caster mask).
+        fixtures = light_fixtures(source, primitives, [entry['light'] for entry in rendering['lights']])
+        self.fixtures = sum(fixtures)
+        self.shadow_scene = self.scene
+        if self.fixtures:
+            casters = [primitive for primitive, fixture in zip(primitives, fixtures) if not fixture]
+            self.shadow_scene, _, _ = build_scene(mi, casters, alpha, Environment(constant=(0, 0, 0)), 4)
         self.materials = FullMaterials(mi, dr, source, primitives)
         env = rendering['environment']
         pixels = np.array(mi.Bitmap(env['texturePath']).convert(mi.Bitmap.PixelFormat.RGB, mi.Struct.Type.Float32, False))
@@ -201,6 +230,18 @@ class PathReference:
         return direction, sample.pdf, self.radiance.eval(direction), ok
 
     # ---------- analytic lights ----------
+    def light_blocked(self, ray, active):
+        """Whether a light's shadow ray is blocked. OptiX allows one scene's shader binding table per
+        kernel, so traces of the fixture-free shadow scene run in kernels of their own."""
+        dr = self.dr
+        if self.shadow_scene is self.scene:
+            blocked = closest(self.mi, dr, self.scene, ray, active).is_valid()
+        else:
+            dr.eval(ray, active)
+            blocked = closest(self.mi, dr, self.shadow_scene, ray, active).is_valid()
+            dr.eval(blocked)
+        return blocked
+
     def all_lights(self, point, geometric, shading, view, albedo, metallic, roughness, active):
         """Every light with an exact shadow ray: irradiance/pi and outgoing radiance."""
         mi, dr = self.mi, self.dr
@@ -211,8 +252,7 @@ class PathReference:
             cosine = dr.maximum(dr.dot(shading, direction), 0)
             enabled = active & (cosine > 0) & (dr.dot(geometric, direction) > 0)
             if light['castsShadows']:
-                blocker = closest(mi, dr, self.scene, offset(mi, dr, point, geometric, direction, distance), enabled)
-                enabled &= ~blocker.is_valid()
+                enabled &= ~self.light_blocked(offset(mi, dr, point, geometric, direction, distance), enabled)
             diffuse, specular = self.brdf(shading, view, direction, albedo, metallic, roughness, direct=True)
             irradiance += dr.select(enabled, radiance * cosine / dr.pi, 0)
             outgoing += dr.select(enabled, (diffuse + specular) * radiance * cosine, 0)
@@ -249,8 +289,8 @@ class PathReference:
             shadowed = dr.select(take, mi.Bool(bool(light['castsShadows'])), shadowed)
             chosen |= take
         enabled = chosen & (weight > 0)
-        blocker = closest(mi, dr, self.scene, offset(mi, dr, point, geometric, direction, distance), enabled & shadowed)
-        enabled &= ~(shadowed & blocker.is_valid())
+        enabled &= ~(shadowed & self.light_blocked(offset(mi, dr, point, geometric, direction, distance),
+                                                   enabled & shadowed))
         diffuse, specular = self.secondary_brdf(shading, view, direction, albedo, metallic, roughness)
         cosine = dr.maximum(dr.dot(shading, direction), 0)
         return dr.select(enabled, (diffuse + specular) * radiance * cosine * total / dr.maximum(weight, 1e-30), 0)
@@ -408,7 +448,7 @@ def render(mi, setup, passes, seed, max_depth, bands, footprint, output, contrac
         h, w = values.shape[-3] // footprint, values.shape[-2] // footprint
         return values.reshape(*values.shape[:-3], h, footprint, w, footprint, values.shape[-1]).mean((-4, -2))
 
-    np.savez_compressed(output, valid=valid_mask, footprint=footprint,
+    np.savez_compressed(output, valid=valid_mask, footprint=footprint, light_fixtures=reference.fixtures,
                         **{f'{name}_box': box(results[name]) for name in TERMS},
                         **{f'{name}_box_halves': box(halves[name]) for name in SAMPLED},
                         **{f'{name}_pixel': results[name].astype(np.float16) for name in TERMS})

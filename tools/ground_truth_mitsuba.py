@@ -123,7 +123,7 @@ def load_gltf_primitives(path, material_inputs=False):
             linear = world[:3, :3]
             normal_matrix = np.linalg.inv(linear).T
             flip = np.linalg.det(linear) < 0
-            for primitive in doc['meshes'][node['mesh']]['primitives']:
+            for primitive_index, primitive in enumerate(doc['meshes'][node['mesh']]['primitives']):
                 assert primitive.get('mode', 4) == 4 and 'targets' not in primitive
                 assert 'KHR_draco_mesh_compression' not in primitive.get('extensions', {})
                 attributes = primitive['attributes']
@@ -161,7 +161,9 @@ def load_gltf_primitives(path, material_inputs=False):
                         if material_inputs:
                             vertex_color = colors[:, :3]
                     uv = texture_uv(texture, attributes, accessor, len(positions))
+                # (mesh, primitive) names the engine's shared sg::SubMesh across node instances.
                 primitives.append(dict(positions=positions, normals=normals, uv=uv, faces=faces,
+                                       mesh=node['mesh'], primitive=primitive_index,
                                        material=-1 if material_index is None else material_index,
                                        double_sided=bool(material.get('doubleSided', False)), masked=masked,
                                        cutoff=material.get('alphaCutoff', 0.5) if material.get('alphaMode') == 'MASK' else 0.5,
