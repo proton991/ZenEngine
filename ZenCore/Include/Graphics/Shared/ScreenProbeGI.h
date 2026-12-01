@@ -17,9 +17,8 @@
 // The vertical filter appends one statistics vector per probe after the lighting coefficients.
 #define ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS 8u
 // Eight lighting vectors; per signal: luminance moments, history age and ray variance;
-// then the two source signatures and three incident direction distributions;
-// then each signal's short-window luminance and measured change for the anti-lag (screen_probe_integrate.glsl).
-#define ZEN_SCREEN_PROBE_LIGHTING_VECTORS 13
+// then the two source signatures and three incident direction distributions.
+#define ZEN_SCREEN_PROBE_LIGHTING_VECTORS 12
 // Each active probe receives at most this many batches, including the first frame.
 // Diffuse-only probes spend the directions otherwise used for specular on diffuse lighting.
 #define ZEN_SCREEN_PROBE_MATURE_BATCHES  2u

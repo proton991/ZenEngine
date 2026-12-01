@@ -29,7 +29,7 @@ uint        WorldBeginSample(vec3 position, vec3 normal, out uint ordinal)
             uint parent = WorldFind(position, normal, level + 1, ivec3(0));
             if (parent != kNoWorldCell)
             {
-                uint age                   = min(cacheResolved[parent * GI_CACHE_RECORDS].w & 0xffffu, 255u);
+                uint age                   = min(cacheResolved[parent * GI_CACHE_RECORDS].w, 255u);
                 worldCells[slot].parentAge = age;
                 for (uint axis = 0u; axis < GI_CACHE_RECORDS && age != 0u; ++axis)
                 {

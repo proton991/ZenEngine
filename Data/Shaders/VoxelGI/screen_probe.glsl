@@ -26,21 +26,6 @@ screenProbe;
 // (statistics age) still counts every frame it has been observed.
 const float kProbeHistoryFrames = 32.0;
 const uint  kProbeSource        = 10u;
-// Per signal: the short-window luminance of the anti-lag test, then the measured lighting change from 0 to 1
-// (screen_probe_integrate.glsl).
-const uint kProbeFastVector = 12u;
-// The measured change travels to the pixel history in the w of the gather statistics: two 8-bit fractions, exact in a
-// float.
-float ProbePackChange(vec2 change)
-{
-    uvec2 quantized = uvec2(round(clamp(change, 0.0, 1.0) * 255.0));
-    return float(quantized.x | (quantized.y << 8u));
-}
-vec2 ProbeUnpackChange(float packed)
-{
-    uint bits = uint(max(packed, 0.0));
-    return vec2(bits & 255u, (bits >> 8u) & 255u) / 255.0;
-}
 // The frames a probe's mean averages: its observed frames up to the window.
 float ProbeHistoryWindow(float maturity)
 {

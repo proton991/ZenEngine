@@ -13,8 +13,8 @@
 // A cell's indirect history is a running mean over at most giCache.limits.y resolves, Lumen's world-cache window
 // (MaxFramesAccumulated). Its direct light keeps at most kWorldDirectHistory resolves: it is one light sample per path
 // vertex, not a chain of bounces, so a short window costs little noise and lets the first bounce of any lighting change
-// arrive within a few frames, as Lumen's surface cache recomputes direct lighting instead of accumulating it. A measured
-// change shortens both windows (world_cache_resolve.glsl). The low 16 bits of a record's age word hold the age.
+// arrive within a few frames, as Lumen's surface cache recomputes direct lighting instead of accumulating it. Nothing
+// tracks light changes.
 const uint kWorldDirectHistory = 4u;
 struct WorldCellState
 {
