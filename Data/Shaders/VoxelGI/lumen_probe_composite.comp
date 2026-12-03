@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 // Lumen's ScreenProbeCompositeTracesWithScatterCS (Doc/HybridGI/LumenProbeModePlan.md section 5), one 64-lane group per
 // probe: each of this frame's rays, clamped, is added to an 8 x 8 octahedral texel, kept as sky and bounce, with the
-// texel's nearest hit. The spatial filter (lumen_probe_filter.glsl) reads both.
+// texel's share of escaped rays and its nearest hit. The spatial filter (lumen_probe_filter.glsl) reads them.
 #define LUMEN_ADAPTIVE_UNUSED
 #define LUMEN_RAYS_READ
 #define LUMEN_RADIANCE_WRITE
@@ -10,10 +10,15 @@
 #include "lumen_probe.glsl"
 #include "screen_probe_hits.glsl"
 layout(local_size_x = ZEN_LUMEN_PROBE_RAYS) in;
-// Per texel: sky RGB and bounce RGB as fixed point, whether any ray landed, and the nearest hit distance's bits.
-const uint  kLumenSampled     = 6u;
-const uint  kLumenHitDistance = 7u;
-shared uint accumulators[8][ZEN_LUMEN_PROBE_RAYS];
+// Per texel: sky RGB and bounce RGB as fixed point, whether any ray landed, the nearest hit distance's bits and the
+// escaped rays' share as fixed point.
+const uint  kLumenSampled      = 6u;
+const uint  kLumenHitDistance  = 7u;
+const uint  kLumenEscape       = 8u;
+const uint  kLumenAccumulators = 9u;
+shared uint accumulators[kLumenAccumulators][ZEN_LUMEN_PROBE_RAYS];
+// The escape share's fixed point: 64 whole rays fill the 32-bit range.
+const float kLumenEscapeScale = 4294967295.0 / float(ZEN_LUMEN_PROBE_RAYS);
 // Lumen's OctahedralMapWrapBorder (OctahedralCommon.ush): a texel of the octahedron with a border of the given width,
 // folded back onto the octahedron.
 uvec2 LumenWrapBorder(uvec2 texel, uint resolution, uint border)
@@ -48,7 +53,7 @@ vec2 LumenCompositeDither(uvec2 tile)
     return LumenHammersley16(frame, kLumenRayDirectionFrames, LumenRand3DPCG16(ivec3(tile, 1)).xy);
 }
 // Add one ray to its texel: its radiance times its share of the texel, clamped to the largest channel value
-// (MaxRayIntensity), and its hit distance. A record without kHitValid adds nothing: a direction below the probe's
+// (MaxRayIntensity), its hit distance and, for a ray that escaped, its share. A record without kHitValid adds nothing: a direction below the probe's
 // surface, which is not traced, or an invalid trace. Like a direction Lumen culls, it leaves its texel without a
 // sample unless another ray lands there, and the filter skips texels without one.
 void LumenAddRay(ScreenProbe probe, uint index, uint lane, float limit, float scale)
@@ -73,10 +78,15 @@ void LumenAddRay(ScreenProbe probe, uint index, uint lane, float limit, float sc
         uvec2 target     = LumenWrapBorder(uvec2(quantized + 1), ZEN_LUMEN_PROBE_OCTAHEDRON + 2u, 1u);
         uint  item       = target.x + target.y * ZEN_LUMEN_PROBE_OCTAHEDRON;
         uvec3 amount     = uvec3(lighting * scale);
-        uint  signal     = (flags & kHitSurface) != 0u ? 3u : 0u;
+        bool  escaped    = (flags & kHitSurface) == 0u;
+        uint  signal     = escaped ? 0u : 3u;
         for (uint channel = 0u; channel < 3u; ++channel)
         {
             atomicAdd(accumulators[signal + channel][item], amount[channel]);
+        }
+        if (escaped)
+        {
+            atomicAdd(accumulators[kLumenEscape][item], uint(share * share * kLumenEscapeScale));
         }
         atomicOr(accumulators[kLumenSampled][item], 1u);
         atomicMin(accumulators[kLumenHitDistance][item], floatBitsToUint(max(uintBitsToFloat(probeHits[address + 5u]), 0.0)));
@@ -91,11 +101,10 @@ void main()
     {
         ScreenProbe probe = probes[index];
         bool        valid = probe.position.w != 0.0;
-        for (uint item = 0u; item < kLumenHitDistance; ++item)
+        for (uint item = 0u; item < kLumenAccumulators; ++item)
         {
-            accumulators[item][lane] = 0u;
+            accumulators[item][lane] = item == kLumenHitDistance ? floatBitsToUint(kLumenMaxHitDistance) : 0u;
         }
-        accumulators[kLumenHitDistance][lane] = floatBitsToUint(kLumenMaxHitDistance);
         barrier();
         // Lumen's fixed-point sums: 64 rays at the clamp fill the 32-bit range.
         float limit = screenProbe.control.z;
@@ -107,6 +116,7 @@ void main()
         barrier();
         vec3  sky      = vec3(uvec3(accumulators[0][lane], accumulators[1][lane], accumulators[2][lane])) / scale;
         vec3  bounce   = vec3(uvec3(accumulators[3][lane], accumulators[4][lane], accumulators[5][lane])) / scale;
+        float escape   = float(accumulators[kLumenEscape][lane]) / kLumenEscapeScale;
         bool  sampled  = accumulators[kLumenSampled][lane] != 0u;
         float distance = sampled ? uintBitsToFloat(accumulators[kLumenHitDistance][lane]) : -1.0;
         // A probe without a surface clears its texels to no light and no occluder.
@@ -115,6 +125,7 @@ void main()
         uint address                = texel * ZEN_LUMEN_PROBE_RADIANCE_WORDS;
         lumenRadiance[address]      = ProbePackRGBE(sky);
         lumenRadiance[address + 1u] = ProbePackRGBE(bounce);
+        lumenRadiance[address + 2u] = floatBitsToUint(escape);
         lumenHitDistance[texel]     = distance;
     }
 }

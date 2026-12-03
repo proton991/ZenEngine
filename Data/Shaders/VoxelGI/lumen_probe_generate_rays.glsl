@@ -32,11 +32,6 @@ shared float historyWeights[4];
 // Lumen's RaysToRefine: each texel's ray, then the rays sorted by PDF.
 shared uvec2 raysToRefine[2u * ZEN_LUMEN_PROBE_RAYS];
 shared uint  raysToSubdivide;
-// Lumen's CalcDiffuseTransferSH3 band factors for the clamped cosine (exponent 1).
-float LumenCosineBand(uint coefficient)
-{
-    return coefficient == 0u ? HYBRID_PI : coefficient < 4u ? 2.0 * HYBRID_PI / 3.0 : HYBRID_PI / 4.0;
-}
 // ScreenProbeGatherScreenDataCS with BRDF_PDF_SPHERICAL_HARMONIC: the SH3 cosine lobe of one of 8 x 8 pixels across
 // twice the tile, kept when it is coplanar with the probe. The probe's own pixel always counts.
 void LumenAddBRDF(ScreenProbe probe, float depth, uint lane)

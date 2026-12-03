@@ -22,8 +22,14 @@
 #define ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON (2u * ZEN_LUMEN_PROBE_OCTAHEDRON)
 // Words per probe of the transient ray list: two 16-bit ray infos (texel and level) per word.
 #define ZEN_LUMEN_PROBE_RAY_WORDS (ZEN_LUMEN_PROBE_RAYS / 2u)
-// Words per probe texel of the composited and filtered radiance: sky RGBE and bounce RGBE.
-#define ZEN_LUMEN_PROBE_RADIANCE_WORDS 2u
+// Words per probe texel of the composited and filtered radiance: sky RGBE, bounce RGBE and the share of escaped rays
+// as a float. The escape fraction gives the specular image its alpha (lumen_probe_gather.glsl).
+#define ZEN_LUMEN_PROBE_RADIANCE_WORDS 3u
 // Spatial filter passes over the probes (r.Lumen.ScreenProbeGather.SpatialFilterNumPasses).
 #define ZEN_LUMEN_PROBE_FILTER_PASSES 3u
+// Per probe, the SH3 of its filtered radiance (r.Lumen.ScreenProbeGather.IrradianceFormat 0): nine coefficients for
+// each of sky RGB, bounce RGB and the escape fraction.
+#define ZEN_LUMEN_PROBE_SH_COEFFICIENTS 9u
+#define ZEN_LUMEN_PROBE_SH_CHANNELS     7u
+#define ZEN_LUMEN_PROBE_SH_WORDS        (ZEN_LUMEN_PROBE_SH_COEFFICIENTS * ZEN_LUMEN_PROBE_SH_CHANNELS)
 #endif

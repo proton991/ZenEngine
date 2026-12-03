@@ -211,6 +211,11 @@ public:
     {
         return m_environmentRevision;
     }
+    // Renderer-world units per metre of the loaded scene (SceneAssetData::unitScale).
+    float GetSceneUnitScale() const
+    {
+        return m_sceneUnitScale;
+    }
 
     // Engine thread only, between frames. A failed replacement preserves the active
     // environment. Empty restores the scene-authored or engine default environment.

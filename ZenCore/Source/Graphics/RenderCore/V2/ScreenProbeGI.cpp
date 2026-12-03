@@ -23,28 +23,6 @@ static uint32_t HitBatchesPerProbe(bool useSpecular)
 // The Lumen probes trace their rays as batches of the shared hit passes.
 static_assert(ZEN_LUMEN_PROBE_BATCHES * ZEN_SCREEN_PROBE_RAYS == ZEN_LUMEN_PROBE_RAYS);
 
-// The gathered sky, bounce and specular images. The clearable ones can also be cleared by a transfer pass.
-static void CreateProbeOutputs(RDGResourceManager& resources, glm::uvec2 extent, bool clearable, RDGTexture (&outputs)[3])
-{
-    const char* names[] = {"probeSky", "probeBounce", "probeSpecular"};
-    for (uint32_t signal = 0; signal < 3; ++signal)
-    {
-        RDGTextureDesc texture;
-        texture.name                = names[signal];
-        texture.texFormat.dimension = TextureDimension::e2D;
-        texture.texFormat.width     = extent.x;
-        texture.texFormat.height    = extent.y;
-        texture.texFormat.depth     = 1;
-        texture.texFormat.format    = DataFormat::eR16G16B16A16SFloat;
-        texture.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
-        if (clearable)
-        {
-            texture.usageFlags.SetFlag(RHITextureUsageFlagBits::eTransferDst);
-        }
-        outputs[signal] = resources.CreateTexture(texture);
-    }
-}
-
 ScreenProbeGI::ScreenProbeGI(RenderDevice* device) : m_device(device), m_glossy(device), m_radiance(device) {}
 ScreenProbeGI::~ScreenProbeGI()
 {
@@ -132,7 +110,7 @@ bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes)
 
 bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine, bool lumen)
 {
-    return lumen ? PrepareLumen(extent) : PrepareAnchored(extent, useSpecular, hardwareTracing, temporal, refine);
+    return lumen ? PrepareLumen(extent, useSpecular) : PrepareAnchored(extent, useSpecular, hardwareTracing, temporal, refine);
 }
 
 bool ScreenProbeGI::PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine)
@@ -206,8 +184,9 @@ bool ScreenProbeGI::PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool ha
 }
 
 // One uniform probe per 16-pixel tile and room for adaptive probes up to half the uniform count. The placement,
-// ray, hit and radiance buffers of a frame are transient (RecordLumen).
-bool ScreenProbeGI::PrepareLumen(glm::uvec2 extent)
+// ray, hit and radiance buffers of a frame are transient (RecordLumen). With specular, the glossy reflections below
+// their roughness limit keep their own history, as in the anchored mode.
+bool ScreenProbeGI::PrepareLumen(glm::uvec2 extent, bool useSpecular)
 {
     const uint32_t    spacing   = ZEN_LUMEN_PROBE_SPACING;
     const glm::uvec2  tiles     = (extent + glm::uvec2(spacing - 1u)) / spacing;
@@ -220,7 +199,7 @@ bool ScreenProbeGI::PrepareLumen(glm::uvec2 extent)
     const RHIGPUInfo& info      = m_device->GetGPUInfo();
     bool ready = count != 0 && count <= uint64_t(info.maxComputeWorkGroupCount[0]) * info.maxComputeWorkGroupCount[1]
               && adaptive <= info.maxStorageBufferRange && hits <= info.maxStorageBufferRange;
-    if (ready && (!m_lumen || m_extent != extent))
+    if (ready && (!m_lumen || m_extent != extent || m_useSpecular != useSpecular))
     {
         Destroy();
         for (uint32_t side = 0; side < std::size(m_lumenProbes) && ready; ++side)
@@ -229,16 +208,21 @@ bool ScreenProbeGI::PrepareLumen(glm::uvec2 extent)
             m_lumenLuminance[side] = m_device->CreateStorageBuffer(uint32_t(luminance), nullptr, "LumenProbeLuminance");
             ready                  = m_lumenProbes[side] != nullptr && m_lumenLuminance[side] != nullptr;
         }
+        if (ready && useSpecular)
+        {
+            ready = m_glossy.Prepare(extent);
+        }
         if (ready)
         {
             m_lumen                  = true;
+            m_useSpecular            = useSpecular;
             m_extent                 = extent;
             m_uniforms.grid          = glm::uvec4(tiles, uint32_t(uniform), uint32_t(count));
             m_uniforms.spacing       = spacing;
             m_uniforms.adaptiveTiles = ZEN_LUMEN_PROBE_ADAPTIVE_DIVISOR;
             m_uniforms.layoutInfo    = glm::uvec4(0);
-            // Every frame places all probes before any pass reads them.
-            m_needsClear = false;
+            // Every frame places all probes before any pass reads them. Only the glossy history needs a clear.
+            m_needsClear = useSpecular;
         }
     }
     if (!ready)
@@ -547,20 +531,75 @@ void ScreenProbeGI::RecordPixelHistory(VoxelGIRenderer&           voxelGI,
     }
 }
 
+// The per-pixel gather of either mode ("ScreenProbe" or "LumenProbe"): its program, the per-pixel environment sources
+// where the probes leave them out (RecordSources), and the inputs both gathers read. The caller binds its probe lighting
+// and records the pass with FinishGather.
+RDGComputePassDesc ScreenProbeGI::BeginGather(const char*                mode,
+                                              VoxelGIRenderer&           voxelGI,
+                                              RenderScene&               scene,
+                                              const HybridGIUniformData& receiver,
+                                              RHISampler*                sampler)
+{
+    const bool         sources = m_uniforms.residualEnvironment != 0u;
+    RDGComputePassDesc gather;
+    gather.SetShaderProgramName(
+        NameID(fmt::format("{}Gather{}{}SP", mode, m_useSpecular ? "" : "Diffuse", sources ? "Sources" : "")));
+    if (sources)
+    {
+        RecordSources(gather, voxelGI, scene, receiver, sampler);
+    }
+    gather.SetPassTag(NameID(fmt::format("{}Gather", mode)));
+    Bind(gather, receiver, sampler);
+    voxelGI.BindLightingInputs(gather, m_useSpecular);
+    gather.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
+    return gather;
+}
+
+// Records the gather into this frame's sky, bounce and specular images, in groups of groupSize x groupSize pixels.
+void ScreenProbeGI::FinishGather(RDGComputePassDesc&& gather, uint32_t groupSize)
+{
+    RenderGraph&        graph     = *m_device->GetCurrentFrameRDG();
+    RDGResourceManager& resources = *graph.GetResourceManager();
+    const char*         names[]   = {"probeSky", "probeBounce", "probeSpecular"};
+    for (uint32_t signal = 0; signal < 3; ++signal)
+    {
+        RDGTextureDesc texture;
+        texture.name                = names[signal];
+        texture.texFormat.dimension = TextureDimension::e2D;
+        texture.texFormat.width     = m_extent.x;
+        texture.texFormat.height    = m_extent.y;
+        texture.texFormat.depth     = 1;
+        texture.texFormat.format    = DataFormat::eR16G16B16A16SFloat;
+        texture.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
+        m_output[signal] = resources.CreateTexture(texture);
+        gather.BindStorageImage(names[signal], m_output[signal], RDGContentGuarantee::eFullWrite);
+    }
+    const glm::uvec2 extent = (m_extent + glm::uvec2(groupSize - 1u)) / groupSize;
+    graph.AddComputePass(std::move(gather)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
+        encoder.Dispatch(extent.x, extent.y, 1);
+    });
+    m_gatheredDiffuse[0] = m_output[0];
+    m_gatheredDiffuse[1] = m_output[1];
+}
+
 void ScreenProbeGI::RecordClear(RenderGraph& graph) const
 {
-    RDGComputePassDesc clear;
-    clear.SetShaderProgramName(m_useSpecular ? "ScreenProbeClearSP" : "ScreenProbeClearDiffuseSP");
-    clear.SetPassTag("ScreenProbeInitialize");
-    clear.BindValue("uScreenProbeData", m_uniforms);
-    BindHistory(clear, "ScreenProbes", "PreviousScreenProbes", m_probes, true);
-    BindHistory(clear, "ScreenProbeLighting", "PreviousScreenProbeLighting", m_lighting, true);
-    BindHistory(clear, "ScreenProbeCDF", "PreviousScreenProbeCDF", m_cdf, true);
-    if (m_useSpecular)
+    // The Lumen probes keep no history of their own (PrepareLumen).
+    if (!m_lumen)
     {
-        BindHistory(clear, "ScreenProbeSpecular", "PreviousScreenProbeSpecular", m_specular, true);
+        RDGComputePassDesc clear;
+        clear.SetShaderProgramName(m_useSpecular ? "ScreenProbeClearSP" : "ScreenProbeClearDiffuseSP");
+        clear.SetPassTag("ScreenProbeInitialize");
+        clear.BindValue("uScreenProbeData", m_uniforms);
+        BindHistory(clear, "ScreenProbes", "PreviousScreenProbes", m_probes, true);
+        BindHistory(clear, "ScreenProbeLighting", "PreviousScreenProbeLighting", m_lighting, true);
+        BindHistory(clear, "ScreenProbeCDF", "PreviousScreenProbeCDF", m_cdf, true);
+        if (m_useSpecular)
+        {
+            BindHistory(clear, "ScreenProbeSpecular", "PreviousScreenProbeSpecular", m_specular, true);
+        }
+        Dispatch(graph, std::move(clear), GetProbeCount());
     }
-    Dispatch(graph, std::move(clear), GetProbeCount());
     if (m_useSpecular)
     {
         m_glossy.RecordClear(graph);
@@ -604,10 +643,11 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     }
 }
 
-// Lumen's screen probe gather up to the composite (Doc/HybridGI/LumenProbeModePlan.md L1-L2): placement
-// (ScreenProbeDownsampleDepthUniformCS, ScreenProbeAdaptivePlacementMarkCS and SpawnCS), ray directions from the BRDF
-// and last frame's lighting, 64 rays per probe through the shared hit passes, and the composite. The stages after it
-// (L3-L6) are not recorded yet: the gathered images stay black.
+// Lumen's screen probe gather (Doc/HybridGI/LumenProbeModePlan.md L1-L4): placement (ScreenProbeDownsampleDepthUniformCS,
+// ScreenProbeAdaptivePlacementMarkCS and SpawnCS), ray directions from the BRDF and last frame's lighting, 64 rays per
+// probe through the shared hit passes, the composite, the spatial filter, SH3 irradiance and the per-pixel gather with
+// the glossy reflections below their roughness limit. The gathered images are the raw gather until the pixel history
+// (L5) exists.
 void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
                                 RenderScene&               scene,
                                 WorldRadianceCache&        cache,
@@ -627,9 +667,9 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     m_uniforms.previousProjectionViews[0] = m_lumenPreviousView;
     // Last frame's probes guide the rays only when a submitted Lumen frame wrote them and nothing reset the history
     // since (lumen_probe_generate_rays.glsl). They are never cleared.
-    const bool history = m_lumenHistory && !reset;
-    m_uniforms.control =
-        Vec4(scene.GetVoxelSceneBounds().GetMaxExtent(), history ? 1 : 0, voxelGI.GetSettings().lumenMaxRayIntensity, 0);
+    const bool history   = m_lumenHistory && !reset;
+    m_uniforms.control   = Vec4(scene.GetVoxelSceneBounds().GetMaxExtent(), history ? 1 : 0,
+                                voxelGI.GetSettings().lumenMaxRayIntensity, scene.GetSceneUnitScale());
     m_uniforms.placement = m_lumenFrame;
     // As for the anchored probes, per-pixel rays light the environment's compact sources, so the probes' misses see
     // only the residual environment (ProbeMissRadiance).
@@ -638,6 +678,10 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     m_uniforms.environment[0] =
         Vec4(lighting.environment.x * lighting.environment.z, lighting.environment.y, float(m_uniforms.residualEnvironment), 0);
     m_uniforms.orientation[0] = lighting.environmentOrientation;
+    if (m_needsClear)
+    {
+        RecordClear(graph);
+    }
     RDGBufferDesc buffer;
     buffer.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
     buffer.name                 = "lumen_probe_adaptive";
@@ -742,14 +786,33 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
         Dispatch(graph, std::move(filter), count);
         radiance = filtered;
     }
-    CreateProbeOutputs(resources, m_extent, true, m_output);
-    graph.AddTransferPass("LumenProbeOutputs")
-        .ClearTexture(m_output[0], Color(0.0f))
-        .ClearTexture(m_output[1], Color(0.0f))
-        .ClearTexture(m_output[2], Color(0.0f));
-    m_gatheredDiffuse[0] = m_output[0];
-    m_gatheredDiffuse[1] = m_output[1];
-    m_recorded           = true;
+    // Lumen's ScreenProbeConvertToIrradianceCS: the SH3 of each probe's filtered sky, bounce and escape fraction.
+    buffer.name                   = "lumen_probe_irradiance";
+    buffer.size                   = uint64_t(count) * ZEN_LUMEN_PROBE_SH_WORDS * sizeof(float);
+    const RDGBuffer    irradiance = resources.CreateBuffer(buffer);
+    RDGComputePassDesc convert;
+    convert.SetShaderProgramName("LumenProbeIrradianceSP");
+    convert.SetPassTag("LumenProbeIrradiance");
+    Bind(convert, receiver, sampler);
+    convert.BindStorageBuffer("LumenProbeRadiance", radiance);
+    convert.BindStorageBuffer("LumenProbeIrradiance", irradiance, RDGContentGuarantee::eFullWrite);
+    Dispatch(graph, std::move(convert), count);
+    // Lumen's ScreenProbeIntegrateCS, one pixel per invocation in 8 x 8 groups. The glossy reflections trace and filter
+    // their receivers before it and trace the receivers neither path covers after it, as in the anchored mode.
+    RDGComputePassDesc gather = BeginGather("LumenProbe", voxelGI, scene, receiver, sampler);
+    gather.BindStorageBuffer("LumenProbeAdaptive", adaptive);
+    gather.BindStorageBuffer("LumenProbeIrradiance", irradiance);
+    if (m_useSpecular)
+    {
+        m_glossy.Record(voxelGI, scene, cache, receiver, sampler, reset);
+        m_glossy.BindGather(gather);
+    }
+    FinishGather(std::move(gather), 8u);
+    if (m_useSpecular)
+    {
+        m_glossy.RecordTrace(voxelGI, scene, cache, receiver, sampler, {}, m_output[2]);
+    }
+    m_recorded = true;
 }
 
 void ScreenProbeGI::RecordAnchored(VoxelGIRenderer&           voxelGI,
@@ -940,20 +1003,7 @@ void ScreenProbeGI::RecordAnchored(VoxelGIRenderer&           voxelGI,
     spread.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
     spread.BindStorageBuffer("ScreenProbeClipped", clipped);
     Dispatch(graph, std::move(spread), (count + 63u) / 64u);
-    RDGComputePassDesc gather;
-    if (m_uniforms.residualEnvironment != 0u)
-    {
-        gather.SetShaderProgramName(m_useSpecular ? "ScreenProbeGatherSourcesSP" : "ScreenProbeGatherDiffuseSourcesSP");
-        RecordSources(gather, voxelGI, scene, receiver, sampler);
-    }
-    else
-    {
-        gather.SetShaderProgramName(m_useSpecular ? "ScreenProbeGatherSP" : "ScreenProbeGatherDiffuseSP");
-    }
-    gather.SetPassTag("ScreenProbeGather");
-    Bind(gather, receiver, sampler);
-    voxelGI.BindLightingInputs(gather, m_useSpecular);
-    gather.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
+    RDGComputePassDesc gather = BeginGather("ScreenProbe", voxelGI, scene, receiver, sampler);
     gather.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
     if (m_useSpecular)
     {
@@ -982,18 +1032,7 @@ void ScreenProbeGI::RecordAnchored(VoxelGIRenderer&           voxelGI,
         m_glossy.BindGather(gather);
         gather.BindStorageBuffer("FilteredScreenProbeSpecular", filteredSpecular);
     }
-    const char* names[] = {"probeSky", "probeBounce", "probeSpecular"};
-    CreateProbeOutputs(resources, m_extent, false, m_output);
-    for (uint32_t signal = 0; signal < 3; ++signal)
-    {
-        gather.BindStorageImage(names[signal], m_output[signal], RDGContentGuarantee::eFullWrite);
-    }
-    const glm::uvec2 extent = (m_extent + glm::uvec2(ZEN_SCREEN_PROBE_SPACING - 1u)) / ZEN_SCREEN_PROBE_SPACING;
-    graph.AddComputePass(std::move(gather)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
-        encoder.Dispatch(extent.x, extent.y, 1);
-    });
-    m_gatheredDiffuse[0] = m_output[0];
-    m_gatheredDiffuse[1] = m_output[1];
+    FinishGather(std::move(gather), ZEN_SCREEN_PROBE_SPACING);
     if (m_pixelHistory[0].guide != nullptr)
     {
         RecordPixelHistory(voxelGI, scene, receiver, sampler, filtered, reset || pixelReset);
@@ -1017,6 +1056,7 @@ void ScreenProbeGI::OnRenderGraphExecuted(RenderFrameResult result)
         ++m_lumenFrame;
         m_lumenHistory      = true;
         m_lumenPreviousView = m_uniforms.projectionView;
+        m_needsClear        = false;
     }
     else if (m_recorded && result == RenderFrameResult::eSubmitted)
     {

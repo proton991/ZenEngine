@@ -8,7 +8,8 @@
 #ifdef SCREEN_PROBE_LUMEN
 #    include "Graphics/Shared/LumenProbeGI.h"
 #endif
-// For the Lumen probes, control holds the scene scale, whether last frame's probes are valid and the per-ray clamp.
+// For the Lumen probes, control holds the scene scale, whether last frame's probes are valid, the per-ray clamp and the
+// world units per metre.
 layout(std140, set = 1, binding = 80) uniform uScreenProbeData
 {
     mat4  projectionView;

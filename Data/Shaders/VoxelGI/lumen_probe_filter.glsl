@@ -1,10 +1,11 @@
 // Lumen's ScreenProbeFilterGatherTracesCS (Doc/HybridGI/LumenProbeModePlan.md section 6), one pass of three, one 64-lane
 // group per probe: each octahedral texel averages itself and the same texel of the uniform probes in the four
-// neighbouring tiles, weighted by their depth and by the angle to the neighbour's hit. Sky and bounce share the
-// weights. Adaptive probes filter with the uniform probes around their own tile, as in Lumen
+// neighbouring tiles, weighted by their depth and by the angle to the neighbour's hit. Sky, bounce and the escape
+// fraction share the weights. Adaptive probes filter with the uniform probes around their own tile, as in Lumen
 // (FILTER_SEARCH_ADAPTIVE_PROBES 0). The last pass also writes the luminance the next frame's rays are guided by.
 #define LUMEN_ADAPTIVE_UNUSED
 #define LUMEN_RADIANCE_READ
+#define LUMEN_HIT_DISTANCE_READ
 #define LUMEN_FILTER_WRITE
 #define LUMEN_DISOCCLUSION_READ
 #include "lumen_probe.glsl"
@@ -36,6 +37,7 @@ void LumenGatherNeighbour(ivec2       tile,
                           bool        relax,
                           inout vec3  sky,
                           inout vec3  bounce,
+                          inout float escape,
                           inout float total)
 {
     if (all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, ivec2(screenProbe.grid.xy))))
@@ -60,6 +62,7 @@ void LumenGatherNeighbour(ivec2       tile,
             uint address  = texel * ZEN_LUMEN_PROBE_RADIANCE_WORDS;
             sky          += ProbeUnpackRGBE(lumenRadiance[address]) * weight;
             bounce       += ProbeUnpackRGBE(lumenRadiance[address + 1u]) * weight;
+            escape       += uintBitsToFloat(lumenRadiance[address + 2u]) * weight;
             total        += weight;
         }
     }
@@ -75,6 +78,7 @@ void main()
         uint        address = texel * ZEN_LUMEN_PROBE_RADIANCE_WORDS;
         vec3        sky     = vec3(0);
         vec3        bounce  = vec3(0);
+        float       escape  = 0.0;
         // A probe without a surface keeps no light.
         if (probe.position.w != 0.0)
         {
@@ -92,13 +96,14 @@ void main()
             {
                 sky    = ProbeUnpackRGBE(lumenRadiance[address]);
                 bounce = ProbeUnpackRGBE(lumenRadiance[address + 1u]);
+                escape = uintBitsToFloat(lumenRadiance[address + 2u]);
                 total  = 1.0;
             }
             const ivec2 crossOffsets[4] = ivec2[](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
             for (uint offset = 0u; offset < 4u; ++offset)
             {
                 LumenGatherNeighbour(ivec2(tile) + crossOffsets[offset], lane, probe, dir, depth, hit, relax, sky, bounce,
-                                     total);
+                                     escape, total);
             }
             // Lumen widens the kernel where the temporal filter will be shortened.
             if (moving)
@@ -108,14 +113,16 @@ void main()
                 for (uint offset = 0u; offset < 8u; ++offset)
                 {
                     LumenGatherNeighbour(ivec2(tile) + wideOffsets[offset], lane, probe, dir, depth, hit, relax, sky, bounce,
-                                         total);
+                                         escape, total);
                 }
             }
             sky    = total > 0.0 ? sky / total : sky;
             bounce = total > 0.0 ? bounce / total : bounce;
+            escape = total > 0.0 ? escape / total : escape;
         }
         lumenFilteredRadiance[address]      = ProbePackRGBE(sky);
         lumenFilteredRadiance[address + 1u] = ProbePackRGBE(bounce);
+        lumenFilteredRadiance[address + 2u] = floatBitsToUint(escape);
 #ifdef LUMEN_LUMINANCE_WRITE
         lumenLuminance[texel] = HybridLuminance(sky + bounce);
 #endif

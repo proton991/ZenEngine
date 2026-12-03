@@ -77,7 +77,8 @@ public:
     }
     uint64_t GetHistoryBytes() const
     {
-        return m_lumen ? uint64_t(GetProbeCount()) * kLumenHistoryBytes * std::size(m_lumenProbes) : GetAnchoredHistoryBytes();
+        return m_lumen ? uint64_t(GetProbeCount()) * kLumenHistoryBytes * std::size(m_lumenProbes) + m_glossy.GetHistoryBytes()
+                       : GetAnchoredHistoryBytes();
     }
 
 private:
@@ -102,7 +103,7 @@ private:
     };
     bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
     bool PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine);
-    bool PrepareLumen(glm::uvec2 extent);
+    bool PrepareLumen(glm::uvec2 extent, bool useSpecular);
     void RecordAnchored(VoxelGIRenderer&           voxelGI,
                         RenderScene&               scene,
                         WorldRadianceCache&        cache,
@@ -157,6 +158,12 @@ private:
                                      RenderScene&               scene,
                                      const HybridGIUniformData& receiver,
                                      RHISampler*                sampler);
+    RDGComputePassDesc BeginGather(const char*                mode,
+                                   VoxelGIRenderer&           voxelGI,
+                                   RenderScene&               scene,
+                                   const HybridGIUniformData& receiver,
+                                   RHISampler*                sampler);
+    void               FinishGather(RDGComputePassDesc&& gather, uint32_t groupSize);
     RenderDevice*      m_device;
     GlossyReflections  m_glossy;
     ProbeRadianceCache m_radiance;
@@ -200,7 +207,7 @@ private:
         Mat4       projectionView{1};
         Mat4       previousProjectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1]{};
         glm::uvec4 grid{0};
-        Vec4       control{0}; // Lumen: scene scale, last frame's probes valid, per-ray clamp, unused
+        Vec4       control{0}; // Lumen: scene scale, last frame's probes valid, per-ray clamp, world units per metre
         alignas(16) uint32_t spacing{0};
         uint32_t   adaptiveTiles{0};
         uint32_t   residualEnvironment{0};

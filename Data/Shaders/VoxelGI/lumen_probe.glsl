@@ -214,15 +214,32 @@ layout(std430, set = 1, binding = 163) writeonly buffer LumenProbeLuminance
 #    else
 #        define LUMEN_RADIANCE_ACCESS readonly
 #    endif
-// A filter pass's input radiance (ZEN_LUMEN_PROBE_RADIANCE_WORDS per probe texel), which the composite writes, and
-// each texel's nearest hit: -1 where no ray landed. The filter passes keep the composite's hit distances.
+// A filter pass's input radiance (ZEN_LUMEN_PROBE_RADIANCE_WORDS per probe texel), which the composite writes. The
+// irradiance pass reads the last filter pass's output through it.
 layout(std430, set = 1, binding = 164) LUMEN_RADIANCE_ACCESS buffer LumenProbeRadiance
 {
     uint lumenRadiance[];
 };
+#endif
+#if defined(LUMEN_RADIANCE_WRITE) || defined(LUMEN_HIT_DISTANCE_READ)
+// Each texel's nearest hit: -1 where no ray landed. The filter passes keep the composite's hit distances.
 layout(std430, set = 1, binding = 166) LUMEN_RADIANCE_ACCESS buffer LumenProbeHitDistance
 {
     float lumenHitDistance[];
+};
+#endif
+#if defined(LUMEN_IRRADIANCE_WRITE) || defined(LUMEN_IRRADIANCE_READ)
+#    ifdef LUMEN_IRRADIANCE_WRITE
+#        define LUMEN_IRRADIANCE_ACCESS writeonly
+#    else
+#        define LUMEN_IRRADIANCE_ACCESS readonly
+#    endif
+// Per probe, the SH3 of its filtered radiance (Lumen's ScreenProbeRadianceSHAmbient and SHDirectional):
+// ZEN_LUMEN_PROBE_SH_WORDS coefficients, channel-major over sky RGB, bounce RGB and the escape fraction. Each
+// coefficient is the mean over the 64 texels of basis times value, as in ScreenProbeConvertToIrradianceCS.
+layout(std430, set = 1, binding = 169) LUMEN_IRRADIANCE_ACCESS buffer LumenProbeIrradiance
+{
+    float lumenIrradiance[];
 };
 #endif
 #ifdef LUMEN_FILTER_WRITE
@@ -310,5 +327,10 @@ void LumenSHBasis3(vec3 direction, out float basis[9])
     basis[6] = .315392 * (3.0 * direction.z * direction.z - 1.0);
     basis[7] = -1.092548 * direction.x * direction.z;
     basis[8] = .546274 * (direction.x * direction.x - direction.y * direction.y);
+}
+// Lumen's CalcDiffuseTransferSH3 band factors for the clamped cosine (exponent 1).
+float LumenCosineBand(uint coefficient)
+{
+    return coefficient == 0u ? HYBRID_PI : coefficient < 4u ? 2.0 * HYBRID_PI / 3.0 : HYBRID_PI / 4.0;
 }
 #endif
