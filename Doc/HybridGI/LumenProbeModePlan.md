@@ -4,16 +4,16 @@ A second mode of the screen-probe method that follows Lumen's screen probe gathe
 grid every frame with no probe lighting history, a wide probe filter, a per-ray clamp, per-pixel short-range AO, and
 one 10-frame per-pixel history. Today's world-anchored probes stay the default until the user's eye check decides.
 
-Status: stage P, L1 (`8f4b986a`) and L2 done. The Lumen mode
-places its probes and traces and composites 64 importance-sampled rays per probe, but nothing reads the composited
-radiance yet: its gathered images stay black until L4.
+Status: stage P, L1 (`8f4b986a`), L2 (`cf6cce46`) and L3 done. The Lumen
+mode places its probes, traces 64 importance-sampled rays per probe, composites and filters them, but nothing
+gathers the filtered radiance yet: its gathered images stay black until L4.
 
 ## Plan progress
 
 | Stage | Status | Notes |
 |---|---|---|
 | P · Commit the cleanup, record the anchored SPIR-V | Done | Cleanup `2bfb8480`, plan `f0a0c46f`. Hashes of 73 anchored SPIR-V modules (627 in all) and the pinned anchored pass lists in `build/lumen-probe/stage-p/` |
-| L1–L7 · Code stages, no measurements | L2 done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2: one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. Anchored SPIR-V 73/73 identical after each stage |
+| L1–L7 · Code stages, no measurements | L3 done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2 (`cf6cce46`): one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. L3: Lumen's 3-pass spatial filter (position and 10° angle weights, relaxed for probes no previous probe covers, unused moving-lighting hook); the lighting PDF reads the filtered luminance; untraced and invalid rays leave their texel without a sample; the cache-gap fallback is the probe's mean. Anchored SPIR-V 73/73 identical after each stage |
 | Code-finished checks | Not started | Builds, tests, validation launches, anchored SPIR-V unchanged |
 | E · The user's eye check | Not started | |
 | M · Captures for problems the user names | Not started | |
@@ -153,34 +153,47 @@ short-range AO pass, the Lumen pixel history and the AO application.
 - One fused pass (`lumen_probe_generate_rays.glsl`, one 64-lane group per probe) computes both PDFs, refines and
   writes the ray list and the hit records. Lumen uses separate passes.
 - BRDF PDF: SH of the cosine lobes of the tile's pixel normals.
-- Lighting PDF: luminance of last frame's probe radiance read at the reprojected position (`ProbeJitteredGuide`),
-  one float per texel. Where no previous probe passes the plane test, the world cache's lookup stands in for Lumen's
-  radiance cache; failing that, uniform. Last frame's probes count only behind a shader flag: never on the first
-  frame after the buffers are (re)created, after a mode switch or after a history reset. Nothing clears them.
+- Lighting PDF: luminance of last frame's filtered probe radiance read at the reprojected position
+  (`ProbeJitteredGuide`), one float per texel. For the share no previous probe covers, the world cache's lookup stands
+  in for Lumen's radiance cache. Where the cache has no usable cell, Lumen uses 1; here the texel takes the probe's own
+  mean instead (last frame's mean where last frame's probes count, else the mean of the texels the cache covers), so
+  the share does not depend on the scene's brightness. With neither, the lighting PDF is uniform (BRDF only). Last
+  frame's probes count only behind a shader flag: never on the first frame after the buffers are (re)created, after a
+  mode switch or after a history reset. Nothing clears them.
 - Directions whose combined PDF is below 0.1 are dropped; their rays subdivide the highest-PDF directions, as in
   `ScreenProbeGenerateRaysCS`.
 - The texel jitter of the ray directions uses Lumen's non-LUT alternative (Hammersley16 with Rand3DPCG16) in place
   of its blue-noise texture.
+- Directions below the probe's geometric surface are not traced. Their records carry no valid flag, and the composite
+  leaves them out like a direction Lumen culls.
 - Today's lamp lobes and learned lobes are not used: Lumen's lighting PDF covers the same bright directions.
 
 ### 5. Composite
 
 - One frame only. Per 8 × 8 octahedral texel: the weighted sum of its rays for two signals (sky and bounce, the
   split our deferred lighting needs) and the minimum hit distance. Each ray is dithered into a neighbouring texel as
-  in Lumen, with the same Hammersley alternative half a period on.
+  in Lumen, with the same Hammersley alternative half a period on. Rays without a valid result (untraced, invalid)
+  add nothing; a texel no ray landed in gets hit distance −1, which the filter skips, as in Lumen.
 - Per-ray clamp of the largest colour channel, as Lumen's `MaxRayIntensity`: setting `lumenMaxRayIntensity`
   (`voxel_gi_lumen_max_ray_intensity`, `--gi-lumen-max-ray-intensity`, the setup field), default 10, no editor
   control. Our renderer applies no exposure before its Reinhard tone map, so Lumen's pre-exposure is 1 here and its
   value carries over directly.
-- Stored per texel as sky RGBE, bounce RGBE and the distance as a float, in a transient buffer, plus the texel's
-  luminance for the next frame's lighting PDF.
+- Stored per texel as sky RGBE and bounce RGBE, with the distance as a float in a second buffer, both transient.
 
 ### 6. Spatial filter
 
-- 3 passes, each per texel over the probe and its 4 cross neighbours, with Lumen's position and angle weights.
-- Relaxed angle test for probes with no valid reprojection last frame (Lumen's disocclusion rule).
+- 3 passes (`lumen_probe_filter.glsl`, one 64-lane group per probe), each per texel over the probe and the uniform
+  probes of its 4 cross neighbour tiles, with Lumen's position weight `exp2(−1000 · (Δdepth / depth)²)` and 10° angle
+  weight, the neighbour's hit distance clamped to our own. Adaptive probes filter with the uniform probes around their
+  own tile, as in Lumen (`FILTER_SEARCH_ADAPTIVE_PROBES` 0). Sky and bounce share the weights. Each pass reads the
+  previous pass's radiance and the composite's hit distances.
+- Until L5, relaxed angle test for probes none of last frame's probes cover (the generate pass marks them). Lumen's rule counts
+  the tile's pixels whose pixel history holds fewer than 4 frames (relaxed at 40%); that needs the L5 pixel history,
+  which switches to it.
 - The wider kernel for moving traced lighting needs hit velocity. Our scenes move lights, not geometry, so this
   starts as an unused hook (see section 9).
+- The last pass also writes the luminance of the filtered radiance, which guides the next frame's rays, as Lumen
+  keeps its filtered radiance for importance sampling.
 
 ### 7. Irradiance and gather
 
@@ -223,6 +236,9 @@ short-range AO pass, the Lumen pixel history and the AO application.
 | Blue-noise texture for ray jitter and composite dither | Lumen's Hammersley16 + Rand3DPCG16 alternative | No blue-noise texture in the engine |
 | Float probe radiance textures | RGBE words per signal | Two signals in the memory of one |
 | Separate BRDF PDF, lighting PDF and ray generation passes | One fused generate pass | Fewer passes, same arithmetic |
+| Lighting PDF 1 where the radiance cache has no data | The probe's mean: last frame's, else that of the texels the cache covers | The share no longer depends on the scene's brightness |
+| Below-horizon directions traced | Not traced; their texels count as without a ray | They point into the probe's own surface |
+| Filter relaxes by pixel-history frame counts | Until L5, relaxes where no previous probe covers the probe | No pixel history until L5, which switches to Lumen's rule |
 
 ## Stages
 

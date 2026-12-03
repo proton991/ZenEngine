@@ -168,7 +168,7 @@ private:
     // The Lumen mode's probe records, this frame's and last frame's. They are re-placed every frame.
     bool       m_lumen{false};
     RHIBuffer* m_lumenProbes[2]{};
-    // The luminance of each Lumen probe's composited radiance per octahedral texel, this frame's and last frame's. Last
+    // The luminance of each Lumen probe's filtered radiance per octahedral texel, this frame's and last frame's. Last
     // frame's guides this frame's ray directions (Lumen's lighting PDF).
     RHIBuffer* m_lumenLuminance[2]{};
     // Submitted Lumen frames. It selects the probe side and the placement jitter, and advances on a still camera too.

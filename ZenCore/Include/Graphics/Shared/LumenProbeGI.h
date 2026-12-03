@@ -22,6 +22,8 @@
 #define ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON (2u * ZEN_LUMEN_PROBE_OCTAHEDRON)
 // Words per probe of the transient ray list: two 16-bit ray infos (texel and level) per word.
 #define ZEN_LUMEN_PROBE_RAY_WORDS (ZEN_LUMEN_PROBE_RAYS / 2u)
-// Words per probe texel of the composited radiance: sky RGBE, bounce RGBE and the minimum hit distance.
-#define ZEN_LUMEN_PROBE_RADIANCE_WORDS 3u
+// Words per probe texel of the composited and filtered radiance: sky RGBE and bounce RGBE.
+#define ZEN_LUMEN_PROBE_RADIANCE_WORDS 2u
+// Spatial filter passes over the probes (r.Lumen.ScreenProbeGather.SpatialFilterNumPasses).
+#define ZEN_LUMEN_PROBE_FILTER_PASSES 3u
 #endif

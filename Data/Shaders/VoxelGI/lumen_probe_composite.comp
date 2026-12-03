@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 // Lumen's ScreenProbeCompositeTracesWithScatterCS (Doc/HybridGI/LumenProbeModePlan.md section 5), one 64-lane group per
 // probe: each of this frame's rays, clamped, is added to an 8 x 8 octahedral texel, kept as sky and bounce, with the
-// texel's nearest hit.
+// texel's nearest hit. The spatial filter (lumen_probe_filter.glsl) reads both.
 #define LUMEN_ADAPTIVE_UNUSED
 #define LUMEN_RAYS_READ
 #define LUMEN_RADIANCE_WRITE
@@ -48,34 +48,39 @@ vec2 LumenCompositeDither(uvec2 tile)
     return LumenHammersley16(frame, kLumenRayDirectionFrames, LumenRand3DPCG16(ivec3(tile, 1)).xy);
 }
 // Add one ray to its texel: its radiance times its share of the texel, clamped to the largest channel value
-// (MaxRayIntensity), and its hit distance. Below-surface rays add darkness at distance zero.
+// (MaxRayIntensity), and its hit distance. A record without kHitValid adds nothing: a direction below the probe's
+// surface, which is not traced, or an invalid trace. Like a direction Lumen culls, it leaves its texel without a
+// sample unless another ray lands there, and the filter skips texels without one.
 void LumenAddRay(ScreenProbe probe, uint index, uint lane, float limit, float scale)
 {
-    uvec2 texel;
-    uint  level;
-    LumenUnpackRayInfo(lumenRays[index * ZEN_LUMEN_PROBE_RAY_WORDS + lane / 2u] >> (16u * (lane & 1u)), texel, level);
-    float mipSize   = float(ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON >> level);
-    float share     = float(ZEN_LUMEN_PROBE_OCTAHEDRON) / mipSize;
-    uint  rays      = uint(ZEN_SCREEN_PROBE_RAYS);
-    uint  address   = ProbeRecordAddress(ProbeRecordSlot(index, lane % rays, lane / rays));
-    uint  flags     = probeHits[address];
-    vec3  lighting  = ((flags & kHitValid) != 0u ? ProbeHitRadiance(address) : vec3(0)) * (share * share);
-    float largest   = max(lighting.r, max(lighting.g, lighting.b));
-    lighting       *= largest > limit ? limit / largest : 1.0;
-    // Dither the ray into a neighbouring texel by its exact direction, which hides the low-resolution octahedron.
-    uvec2 tile       = LumenProbeTile(probe.source.yz);
-    vec2  coordinate = (vec2(texel) + LumenProbeTexelCenter(tile)) * share - .5;
-    ivec2 quantized  = ivec2(floor(coordinate)) + ivec2(greaterThanEqual(fract(coordinate), LumenCompositeDither(tile)));
-    uvec2 target     = LumenWrapBorder(uvec2(quantized + 1), ZEN_LUMEN_PROBE_OCTAHEDRON + 2u, 1u);
-    uint  item       = target.x + target.y * ZEN_LUMEN_PROBE_OCTAHEDRON;
-    uvec3 amount     = uvec3(lighting * scale);
-    uint  signal     = (flags & kHitSurface) != 0u ? 3u : 0u;
-    for (uint channel = 0u; channel < 3u; ++channel)
+    uint rays    = uint(ZEN_SCREEN_PROBE_RAYS);
+    uint address = ProbeRecordAddress(ProbeRecordSlot(index, lane % rays, lane / rays));
+    uint flags   = probeHits[address];
+    if ((flags & kHitValid) != 0u)
     {
-        atomicAdd(accumulators[signal + channel][item], amount[channel]);
+        uvec2 texel;
+        uint  level;
+        LumenUnpackRayInfo(lumenRays[index * ZEN_LUMEN_PROBE_RAY_WORDS + lane / 2u] >> (16u * (lane & 1u)), texel, level);
+        float mipSize   = float(ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON >> level);
+        float share     = float(ZEN_LUMEN_PROBE_OCTAHEDRON) / mipSize;
+        vec3  lighting  = ProbeHitRadiance(address) * (share * share);
+        float largest   = max(lighting.r, max(lighting.g, lighting.b));
+        lighting       *= largest > limit ? limit / largest : 1.0;
+        // Dither the ray into a neighbouring texel by its exact direction, which hides the low-resolution octahedron.
+        uvec2 tile       = LumenProbeTile(probe.source.yz);
+        vec2  coordinate = (vec2(texel) + LumenProbeTexelCenter(tile)) * share - .5;
+        ivec2 quantized  = ivec2(floor(coordinate)) + ivec2(greaterThanEqual(fract(coordinate), LumenCompositeDither(tile)));
+        uvec2 target     = LumenWrapBorder(uvec2(quantized + 1), ZEN_LUMEN_PROBE_OCTAHEDRON + 2u, 1u);
+        uint  item       = target.x + target.y * ZEN_LUMEN_PROBE_OCTAHEDRON;
+        uvec3 amount     = uvec3(lighting * scale);
+        uint  signal     = (flags & kHitSurface) != 0u ? 3u : 0u;
+        for (uint channel = 0u; channel < 3u; ++channel)
+        {
+            atomicAdd(accumulators[signal + channel][item], amount[channel]);
+        }
+        atomicOr(accumulators[kLumenSampled][item], 1u);
+        atomicMin(accumulators[kLumenHitDistance][item], floatBitsToUint(max(uintBitsToFloat(probeHits[address + 5u]), 0.0)));
     }
-    atomicOr(accumulators[kLumenSampled][item], 1u);
-    atomicMin(accumulators[kLumenHitDistance][item], floatBitsToUint(max(uintBitsToFloat(probeHits[address + 5u]), 0.0)));
 }
 void main()
 {
@@ -110,7 +115,6 @@ void main()
         uint address                = texel * ZEN_LUMEN_PROBE_RADIANCE_WORDS;
         lumenRadiance[address]      = ProbePackRGBE(sky);
         lumenRadiance[address + 1u] = ProbePackRGBE(bounce);
-        lumenRadiance[address + 2u] = floatBitsToUint(distance);
-        lumenLuminance[texel]       = HybridLuminance(sky + bounce);
+        lumenHitDistance[texel]     = distance;
     }
 }

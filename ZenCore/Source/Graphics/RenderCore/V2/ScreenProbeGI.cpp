@@ -665,14 +665,17 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     spawn.BindStorageBuffer("LumenProbeAdaptive", adaptive);
     Dispatch(graph, std::move(spawn), groups);
 
-    const uint32_t bits     = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
-    const uint32_t slots    = count * ZEN_LUMEN_PROBE_RAYS;
-    buffer.name             = "lumen_probe_hits";
-    buffer.size             = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
-    const RDGBuffer hits    = resources.CreateBuffer(buffer);
-    buffer.name             = "lumen_probe_rays";
-    buffer.size             = uint64_t(count) * ZEN_LUMEN_PROBE_RAY_WORDS * sizeof(uint32_t);
-    const RDGBuffer    rays = resources.CreateBuffer(buffer);
+    const uint32_t bits             = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
+    const uint32_t slots            = count * ZEN_LUMEN_PROBE_RAYS;
+    buffer.name                     = "lumen_probe_hits";
+    buffer.size                     = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
+    const RDGBuffer hits            = resources.CreateBuffer(buffer);
+    buffer.name                     = "lumen_probe_rays";
+    buffer.size                     = uint64_t(count) * ZEN_LUMEN_PROBE_RAY_WORDS * sizeof(uint32_t);
+    const RDGBuffer rays            = resources.CreateBuffer(buffer);
+    buffer.name                     = "lumen_probe_disocclusion";
+    buffer.size                     = uint64_t(count) * sizeof(uint32_t);
+    const RDGBuffer    disocclusion = resources.CreateBuffer(buffer);
     RDGComputePassDesc generate;
     generate.SetShaderProgramName(NameID(fmt::format("LumenProbeGenerateRays{}SP", bits)));
     generate.SetPassTag("LumenProbeGenerateRays");
@@ -685,6 +688,7 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     generate.BindStorageBuffer("PreviousLumenProbeLuminance", history ? m_lumenLuminance[previous] : m_lumenProbes[current]);
     generate.BindStorageBuffer("ScreenProbeHits", hits, RDGContentGuarantee::eFullWrite);
     generate.BindStorageBuffer("LumenProbeRays", rays, RDGContentGuarantee::eFullWrite);
+    generate.BindStorageBuffer("LumenProbeDisocclusion", disocclusion, RDGContentGuarantee::eFullWrite);
     Dispatch(graph, std::move(generate), count);
     RDGRayTracingPassDesc trace;
     trace.SetShaderProgramName(NameID(fmt::format("LumenProbeTraceHits{}SP", bits)));
@@ -699,10 +703,13 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     voxelGI.BindSecondaryBRDF(shade);
     shade.BindStorageBuffer("ScreenProbeHits", hits);
     Dispatch(graph, std::move(shade), (slots + 63u) / 64u);
-    // This frame's composited radiance feeds the spatial filter (L3); its luminance guides the next frame's rays.
-    buffer.name                 = "lumen_probe_radiance";
-    buffer.size                 = uint64_t(slots) * ZEN_LUMEN_PROBE_RADIANCE_WORDS * sizeof(uint32_t);
-    const RDGBuffer    radiance = resources.CreateBuffer(buffer);
+    // This frame's composited radiance and nearest hits feed the spatial filter.
+    buffer.name                    = "lumen_probe_radiance";
+    buffer.size                    = uint64_t(slots) * ZEN_LUMEN_PROBE_RADIANCE_WORDS * sizeof(uint32_t);
+    RDGBuffer radiance             = resources.CreateBuffer(buffer);
+    buffer.name                    = "lumen_probe_hit_distance";
+    buffer.size                    = uint64_t(slots) * sizeof(float);
+    const RDGBuffer    hitDistance = resources.CreateBuffer(buffer);
     RDGComputePassDesc composite;
     composite.SetShaderProgramName("LumenProbeCompositeSP");
     composite.SetPassTag("LumenProbeComposite");
@@ -710,8 +717,31 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     composite.BindStorageBuffer("ScreenProbeHits", hits);
     composite.BindStorageBuffer("LumenProbeRays", rays);
     composite.BindStorageBuffer("LumenProbeRadiance", radiance, RDGContentGuarantee::eFullWrite);
-    composite.BindStorageBuffer("LumenProbeLuminance", m_lumenLuminance[current], RDGContentGuarantee::eFullWrite);
+    composite.BindStorageBuffer("LumenProbeHitDistance", hitDistance, RDGContentGuarantee::eFullWrite);
     Dispatch(graph, std::move(composite), count);
+    // Lumen's spatial filter. Each pass reads the previous pass's radiance and the composite's hits; the last also
+    // writes the luminance that guides the next frame's rays, as Lumen keeps its filtered radiance for them.
+    buffer.size = uint64_t(slots) * ZEN_LUMEN_PROBE_RADIANCE_WORDS * sizeof(uint32_t);
+    for (uint32_t pass = 0; pass < ZEN_LUMEN_PROBE_FILTER_PASSES; ++pass)
+    {
+        const bool last             = pass + 1u == ZEN_LUMEN_PROBE_FILTER_PASSES;
+        buffer.name                 = NameID(fmt::format("lumen_probe_filtered_radiance{}", pass));
+        const RDGBuffer    filtered = resources.CreateBuffer(buffer);
+        RDGComputePassDesc filter;
+        filter.SetShaderProgramName(last ? "LumenProbeFilterLastSP" : "LumenProbeFilterSP");
+        filter.SetPassTag(NameID(fmt::format("LumenProbeFilter{}", pass)));
+        Bind(filter, receiver, sampler);
+        filter.BindStorageBuffer("LumenProbeRadiance", radiance);
+        filter.BindStorageBuffer("LumenProbeHitDistance", hitDistance);
+        filter.BindStorageBuffer("LumenProbeDisocclusion", disocclusion);
+        filter.BindStorageBuffer("LumenProbeFilteredRadiance", filtered, RDGContentGuarantee::eFullWrite);
+        if (last)
+        {
+            filter.BindStorageBuffer("LumenProbeLuminance", m_lumenLuminance[current], RDGContentGuarantee::eFullWrite);
+        }
+        Dispatch(graph, std::move(filter), count);
+        radiance = filtered;
+    }
     CreateProbeOutputs(resources, m_extent, true, m_output);
     graph.AddTransferPass("LumenProbeOutputs")
         .ClearTexture(m_output[0], Color(0.0f))

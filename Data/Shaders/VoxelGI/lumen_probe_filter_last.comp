@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The last filter pass also writes the luminance of the filtered radiance.
+#define LUMEN_LUMINANCE_WRITE
+#include "lumen_probe_filter.glsl"

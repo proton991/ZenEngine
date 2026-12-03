@@ -749,6 +749,9 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         StoreProgram(
             ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeAdaptiveSpawnSP", "VoxelGI/lumen_probe_adaptive_spawn.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeCompositeSP", "VoxelGI/lumen_probe_composite.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeFilterSP", "VoxelGI/lumen_probe_filter.comp.spv"));
+        StoreProgram(ZEN_NEW()
+                         ComputeFileSP(pRenderDevice, "LumenProbeFilterLastSP", "VoxelGI/lumen_probe_filter_last.comp.spv"));
         for (uint32_t bits : {32u, 64u})
         {
             if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)

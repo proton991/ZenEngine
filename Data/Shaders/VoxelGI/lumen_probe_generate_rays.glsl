@@ -1,10 +1,12 @@
 // The Lumen probes' ray directions (Doc/HybridGI/LumenProbeModePlan.md section 4), one 64-lane group per probe: Lumen's
 // BRDF PDF (ScreenProbeGatherScreenDataCS), lighting PDF (ScreenProbeComputeLightingProbabilityDensityFunctionCS) and
 // ray refinement (ScreenProbeGenerateRaysCS). The rays go to the shared hit records (screen_probe_hits.glsl), which the
-// shared trace and shade passes resolve, and to the ray list the composite reads.
+// shared trace and shade passes resolve, and to the ray list the composite reads. Probes that none of last frame's
+// probes cover are marked for the filter's relaxed angle test.
 #define LUMEN_ADAPTIVE_UNUSED
 #define LUMEN_PROBE_HISTORY
 #define LUMEN_RAYS_WRITE
+#define LUMEN_DISOCCLUSION_WRITE
 // The records' first writer; the hit passes complete them (probe_hit_records.glsl).
 #define SCREEN_PROBE_SAMPLE_HITS
 #include "lumen_probe.glsl"
@@ -15,10 +17,15 @@ layout(local_size_x = ZEN_LUMEN_PROBE_RAYS) in;
 const float kLumenMinPDFToTrace = .1;
 // The 8 x 8 octahedron is level 1 of the refined 16 x 16 one.
 const uint kLumenUniformLevel = 1u;
-const uint kLumenSHRows       = 10u;
-// The BRDF PDF's SH3 coefficients of each lane's pixel, then whether the pixel counts; reduced into the first column.
-shared float brdfSH[kLumenSHRows][ZEN_LUMEN_PROBE_RAYS];
-shared float lightingSum[ZEN_LUMEN_PROBE_RAYS];
+// Per lane, reduced into the first column: the BRDF PDF's SH3 coefficients of the lane's pixel and whether the pixel
+// counts, then the lane's texel's lighting estimates: last frame's luminance, the world cache's luminance where usable,
+// and whether it is usable.
+const uint   kLumenAcceptedRow = 9u;
+const uint   kLumenHistoryRow  = 10u;
+const uint   kLumenCacheRow    = 11u;
+const uint   kLumenUsableRow   = 12u;
+const uint   kLumenSumRows     = 13u;
+shared float probeSums[kLumenSumRows][ZEN_LUMEN_PROBE_RAYS];
 // Last frame's 2 x 2 uniform probes around the reprojected position and their plane-test weights.
 shared uint  historySources[4];
 shared float historyWeights[4];
@@ -48,9 +55,9 @@ void LumenAddBRDF(ScreenProbe probe, float depth, uint lane)
     LumenSHBasis3(HybridNormal(pixel), basis);
     for (uint coefficient = 0u; coefficient < 9u; ++coefficient)
     {
-        brdfSH[coefficient][lane] = accepted ? basis[coefficient] * LumenCosineBand(coefficient) : 0.0;
+        probeSums[coefficient][lane] = accepted ? basis[coefficient] * LumenCosineBand(coefficient) : 0.0;
     }
-    brdfSH[9][lane] = accepted ? 1.0 : 0.0;
+    probeSums[kLumenAcceptedRow][lane] = accepted ? 1.0 : 0.0;
 }
 // Lumen's PROBE_RADIANCE_HISTORY branch, as ProbeJitteredGuide (e4898fe7) ported it: last frame's 2 x 2 uniform
 // probes around the reprojected position, each kept by a binary plane test. Lanes 0-3 test one probe each.
@@ -78,12 +85,19 @@ void LumenFindHistory(ScreenProbe probe, vec4 plane, float depth, uint lane)
     }
     barrier();
 }
-// The luminance of the light arriving through a texel: last frame's probes where they pass the plane test, the world
-// cache at the probe for the share they miss, and uniform where the cache has no cell either.
-float LumenTexelLighting(ScreenProbe probe, uint texel, vec2 texelCenter)
+// The summed plane-test weight of last frame's 2 x 2 probes: 4 when all pass, 0 when none does.
+float LumenHistoryWeight()
 {
-    float history   = 0.0;
+    return historyWeights[0] + historyWeights[1] + historyWeights[2] + historyWeights[3];
+}
+// The luminance estimates of the light arriving through a texel: last frame's probes where they pass the plane test,
+// and the world cache at the probe (Lumen's radiance cache) when they do not all pass.
+void LumenTexelLighting(ScreenProbe probe, uint texel, vec2 texelCenter, out float history, out float cache, out bool usable)
+{
     float weightSum = 0.0;
+    history         = 0.0;
+    cache           = 0.0;
+    usable          = false;
     for (uint tap = 0u; tap < 4u; ++tap)
     {
         float weight = historyWeights[tap];
@@ -93,30 +107,38 @@ float LumenTexelLighting(ScreenProbe probe, uint texel, vec2 texelCenter)
             weightSum += weight;
         }
     }
-    float lighting     = weightSum > 0.0 ? history / weightSum : 0.0;
-    float transparency = 1.0 - clamp(weightSum / 4.0, 0.0, 1.0);
-    if (transparency > 0.0)
+    history = weightSum > 0.0 ? history / weightSum : 0.0;
+    if (weightSum < 4.0)
     {
         uvec2 cell      = uvec2(texel % ZEN_LUMEN_PROBE_OCTAHEDRON, texel / ZEN_LUMEN_PROBE_OCTAHEDRON);
         vec3  direction = LumenEquiAreaDirection((vec2(cell) + texelCenter) / float(ZEN_LUMEN_PROBE_OCTAHEDRON));
-        bool  found, usable;
+        bool  found;
         vec3  world = WorldLookup(probe.position.xyz, probe.normal.xyz, direction, found, usable);
-        lighting    = usable ? lighting + HybridLuminance(world) * transparency : 1.0;
+        cache       = usable ? HybridLuminance(world) : 0.0;
     }
-    return lighting;
 }
-// Sum the BRDF SH rows and the lighting over the group's lanes into their first column.
+// The estimate of a texel the cache does not cover, for the share last frame's probes miss. Lumen uses 1 there, which
+// weighs against real luminance by the scene's brightness; this takes the probe's own mean: last frame's mean where
+// last frame's probes count, else the mean of the texels the cache covers. With neither, every texel gets the same
+// value and the lighting PDF is uniform.
+float LumenLightingFill(float weightSum)
+{
+    float usable = probeSums[kLumenUsableRow][0];
+    return weightSum > 0.0 ? probeSums[kLumenHistoryRow][0] / float(ZEN_LUMEN_PROBE_RAYS)
+         : usable > 0.0    ? probeSums[kLumenCacheRow][0] / usable
+                           : 1.0;
+}
+// Sum every row over the group's lanes into its first column.
 void LumenReduce(uint lane)
 {
     for (uint stride = ZEN_LUMEN_PROBE_RAYS / 2u; stride > 0u; stride /= 2u)
     {
         if (lane < stride)
         {
-            for (uint row = 0u; row < kLumenSHRows; ++row)
+            for (uint row = 0u; row < kLumenSumRows; ++row)
             {
-                brdfSH[row][lane] += brdfSH[row][lane + stride];
+                probeSums[row][lane] += probeSums[row][lane + stride];
             }
-            lightingSum[lane] += lightingSum[lane + stride];
         }
         barrier();
     }
@@ -129,9 +151,9 @@ float LumenBRDFPdf(uvec2 texel)
     float pdf = 0.0;
     for (uint coefficient = 0u; coefficient < 9u; ++coefficient)
     {
-        pdf += brdfSH[coefficient][0] * basis[coefficient];
+        pdf += probeSums[coefficient][0] * basis[coefficient];
     }
-    return max(pdf / brdfSH[9][0], 0.0);
+    return max(pdf / probeSums[kLumenAcceptedRow][0], 0.0);
 }
 uvec2 LumenPackRaySort(uvec2 texel, uint level, float pdf)
 {
@@ -206,8 +228,8 @@ void LumenRefineRays(uint lane)
     }
     barrier();
 }
-// Write a lane's sorted ray as a hit record. Directions below the probe's surface are resolved dark at once, as the
-// anchored probes resolve them; their nearest hit is the surface itself.
+// Write a lane's sorted ray as a hit record. Directions below the probe's surface are not traced: they stay resolved
+// without kHitValid, as the anchored probes leave them, and the composite adds nothing for them.
 void LumenWriteRay(ScreenProbe probe, uint index, uint lane, vec2 texelCenter)
 {
     uvec2 texel;
@@ -225,12 +247,13 @@ void LumenWriteRay(ScreenProbe probe, uint index, uint lane, vec2 texelCenter)
     probeHits[address + 3u] = 0u;
     probeHits[address + 4u] = packed;
     // The shade pass replaces it with the hit's distance.
-    probeHits[address + 5u] = floatBitsToUint(above ? kLumenMaxHitDistance : 0.0);
+    probeHits[address + 5u] = floatBitsToUint(kLumenMaxHitDistance);
 }
 void main()
 {
-    uint index = ProbeGroupIndex();
-    uint lane  = gl_LocalInvocationID.x;
+    uint index       = ProbeGroupIndex();
+    uint lane        = gl_LocalInvocationID.x;
+    bool disoccluded = false;
     // The condition is uniform over the group, so the whole group reaches each barrier below or none does.
     if (index < screenProbe.grid.w && probes[index].position.w != 0.0)
     {
@@ -238,14 +261,25 @@ void main()
         float       depth       = LumenProbeSceneDepth(probe.position.xyz);
         vec2        texelCenter = LumenProbeTexelCenter(LumenProbeTile(probe.source.yz));
         uvec2       texel       = uvec2(lane % ZEN_LUMEN_PROBE_OCTAHEDRON, lane / ZEN_LUMEN_PROBE_OCTAHEDRON);
+        float       history, cache;
+        bool        usable;
         LumenAddBRDF(probe, depth, lane);
         LumenFindHistory(probe, LumenReceiverPlane(ivec2(probe.source.yz)), depth, lane);
-        float lighting    = LumenTexelLighting(probe, lane, texelCenter);
-        lightingSum[lane] = lighting;
+        LumenTexelLighting(probe, lane, texelCenter, history, cache, usable);
+        probeSums[kLumenHistoryRow][lane] = history;
+        probeSums[kLumenCacheRow][lane]   = cache;
+        probeSums[kLumenUsableRow][lane]  = usable ? 1.0 : 0.0;
         barrier();
         LumenReduce(lane);
-        float brdf = LumenBRDFPdf(texel);
-        float pdf  = brdf * lighting / max(lightingSum[0], .0001) * float(ZEN_LUMEN_PROBE_RAYS);
+        float weightSum    = LumenHistoryWeight();
+        float transparency = 1.0 - clamp(weightSum / 4.0, 0.0, 1.0);
+        float fill         = LumenLightingFill(weightSum);
+        float lighting     = history + transparency * (usable ? cache : fill);
+        float uncovered    = float(ZEN_LUMEN_PROBE_RAYS) - probeSums[kLumenUsableRow][0];
+        float total        = probeSums[kLumenHistoryRow][0] + transparency * (probeSums[kLumenCacheRow][0] + uncovered * fill);
+        float brdf         = LumenBRDFPdf(texel);
+        float pdf          = brdf * lighting / max(total, .0001) * float(ZEN_LUMEN_PROBE_RAYS);
+        disoccluded        = weightSum == 0.0;
         // A direction the BRDF keeps is not dropped for lack of incoming light.
         pdf                = brdf >= kLumenMinPDFToTrace ? max(pdf, kLumenMinPDFToTrace) : pdf;
         raysToRefine[lane] = LumenPackRaySort(texel, kLumenUniformLevel, pdf);
@@ -265,5 +299,9 @@ void main()
             }
             lumenRays[index * ZEN_LUMEN_PROBE_RAY_WORDS + lane] = info[0] | (info[1] << 16u);
         }
+    }
+    if (index < screenProbe.grid.w && lane == 0u)
+    {
+        lumenDisocclusion[index] = disoccluded ? 1u : 0u;
     }
 }

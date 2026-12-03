@@ -190,7 +190,7 @@ vec2 LumenAdaptiveWeight(ivec2 pixel, vec4 plane, float depth, ivec2 probePixel,
     return vec2(exp2(kLumenProbeDepthWeight * relative), exp2(kLumenProbeFallbackDepthWeight * relative)) * corner;
 }
 #ifdef LUMEN_PROBE_HISTORY
-// Last frame's probe records and the luminance of their composited radiance per octahedral texel. Only read when
+// Last frame's probe records and the luminance of their filtered radiance per octahedral texel. Only read when
 // screenProbe.control.y is set: on the first frame after an allocation, a reset or a mode switch they hold nothing.
 layout(std430, set = 1, binding = 161) readonly buffer PreviousLumenProbes
 {
@@ -201,16 +201,48 @@ layout(std430, set = 1, binding = 162) readonly buffer PreviousLumenProbeLuminan
     float previousLumenLuminance[];
 };
 #endif
-#ifdef LUMEN_RADIANCE_WRITE
-// This frame's composited radiance (ZEN_LUMEN_PROBE_RADIANCE_WORDS per probe texel) and its luminance, which guides
-// the next frame's rays.
+#ifdef LUMEN_LUMINANCE_WRITE
+// The luminance of this frame's filtered radiance per probe texel, which guides the next frame's rays.
 layout(std430, set = 1, binding = 163) writeonly buffer LumenProbeLuminance
 {
     float lumenLuminance[];
 };
-layout(std430, set = 1, binding = 164) writeonly buffer LumenProbeRadiance
+#endif
+#if defined(LUMEN_RADIANCE_WRITE) || defined(LUMEN_RADIANCE_READ)
+#    ifdef LUMEN_RADIANCE_WRITE
+#        define LUMEN_RADIANCE_ACCESS writeonly
+#    else
+#        define LUMEN_RADIANCE_ACCESS readonly
+#    endif
+// A filter pass's input radiance (ZEN_LUMEN_PROBE_RADIANCE_WORDS per probe texel), which the composite writes, and
+// each texel's nearest hit: -1 where no ray landed. The filter passes keep the composite's hit distances.
+layout(std430, set = 1, binding = 164) LUMEN_RADIANCE_ACCESS buffer LumenProbeRadiance
 {
     uint lumenRadiance[];
+};
+layout(std430, set = 1, binding = 166) LUMEN_RADIANCE_ACCESS buffer LumenProbeHitDistance
+{
+    float lumenHitDistance[];
+};
+#endif
+#ifdef LUMEN_FILTER_WRITE
+// A filter pass's output radiance, in the layout of its input.
+layout(std430, set = 1, binding = 167) writeonly buffer LumenProbeFilteredRadiance
+{
+    uint lumenFilteredRadiance[];
+};
+#endif
+#if defined(LUMEN_DISOCCLUSION_WRITE) || defined(LUMEN_DISOCCLUSION_READ)
+#    ifdef LUMEN_DISOCCLUSION_WRITE
+#        define LUMEN_DISOCCLUSION_ACCESS writeonly
+#    else
+#        define LUMEN_DISOCCLUSION_ACCESS readonly
+#    endif
+// Per probe: 1 where none of last frame's probes passed its plane test (Lumen's ScreenProbeDisocclusion), which
+// relaxes the filter's angle test.
+layout(std430, set = 1, binding = 168) LUMEN_DISOCCLUSION_ACCESS buffer LumenProbeDisocclusion
+{
+    uint lumenDisocclusion[];
 };
 #endif
 #if defined(LUMEN_RAYS_WRITE) || defined(LUMEN_RAYS_READ)
