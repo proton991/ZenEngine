@@ -255,8 +255,8 @@ layout(std430, set = 1, binding = 167) writeonly buffer LumenProbeFilteredRadian
 #    else
 #        define LUMEN_DISOCCLUSION_ACCESS readonly
 #    endif
-// Per probe: 1 where none of last frame's probes passed its plane test (Lumen's ScreenProbeDisocclusion), which
-// relaxes the filter's angle test.
+// Per probe: 1 where at least 40% of the pixels its BRDF PDF counts have a pixel history of fewer than 4 frames
+// (Lumen's ScreenProbeDisocclusion, lumen_probe_generate_rays.glsl), which relaxes the filter's angle test.
 layout(std430, set = 1, binding = 168) LUMEN_DISOCCLUSION_ACCESS buffer LumenProbeDisocclusion
 {
     uint lumenDisocclusion[];

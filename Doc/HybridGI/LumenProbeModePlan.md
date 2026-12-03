@@ -4,16 +4,17 @@ A second mode of the screen-probe method that follows Lumen's screen probe gathe
 grid every frame with no probe lighting history, a wide probe filter, a per-ray clamp, per-pixel short-range AO, and
 one 10-frame per-pixel history. Today's world-anchored probes stay the default until the user's eye check decides.
 
-Status: stage P, L1 (`8f4b986a`), L2 (`cf6cce46`), L3 (`a796779b`) and L4 done. The Lumen mode places its probes,
-traces 64 importance-sampled rays per probe, composites and filters them, and gathers them per pixel through SH3, with
-the glossy reflections below roughness 0.4. Its gathered images are the raw gather until the pixel history (L5).
+Status: stage P, L1 (`8f4b986a`), L2 (`cf6cce46`), L3 (`a796779b`), L4 (`238c3c8f`) and L5 done. The Lumen mode
+places its probes, traces 64 importance-sampled rays per probe, composites and filters them, and gathers them per pixel
+through SH3, with the glossy reflections below roughness 0.4. A 10-frame per-pixel history gives the final sky, bounce
+and specular; the raw images stay the gather.
 
 ## Plan progress
 
 | Stage | Status | Notes |
 |---|---|---|
 | P · Commit the cleanup, record the anchored SPIR-V | Done | Cleanup `2bfb8480`, plan `f0a0c46f`. Hashes of 73 anchored SPIR-V modules (627 in all) and the pinned anchored pass lists in `build/lumen-probe/stage-p/` |
-| L1–L7 · Code stages, no measurements | L4 done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2 (`cf6cce46`): one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. L3: Lumen's 3-pass spatial filter (position and 10° angle weights, relaxed for probes no previous probe covers, unused moving-lighting hook); the lighting PDF reads the filtered luminance; untraced and invalid rays leave their texel without a sample; the cache-gap fallback is the probe's mean. L3 (`a796779b`). L4: the composite and filter carry each texel's escape fraction; SH3 per probe of sky, bounce and escape fraction; per-pixel gather (plane-weighted 2 × 2 plus adaptive probes and fallback weights, random pick, lookup jitter from `HybridSample`); diffuse at the normal, rough specular at the off-specular direction mapped to the anchored `rgb` + escape `a`; per-pixel environment sources; glossy reflections below 0.4; raw outputs. Anchored SPIR-V 73/73 identical after each stage |
+| L1–L7 · Code stages, no measurements | L5 done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2 (`cf6cce46`): one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. L3: Lumen's 3-pass spatial filter (position and 10° angle weights, relaxed for probes no previous probe covers, unused moving-lighting hook); the lighting PDF reads the filtered luminance; untraced and invalid rays leave their texel without a sample; the cache-gap fallback is the probe's mean. L3 (`a796779b`). L4: the composite and filter carry each texel's escape fraction; SH3 per probe of sky, bounce and escape fraction; per-pixel gather (plane-weighted 2 × 2 plus adaptive probes and fallback weights, random pick, lookup jitter from `HybridSample`); diffuse at the normal, rough specular at the off-specular direction mapped to the anchored `rgb` + escape `a`; per-pixel environment sources; glossy reflections below 0.4; raw outputs. L4 (`238c3c8f`). L5: Lumen's pixel history for sky, bounce and rough specular in one pass (bilinear 2 × 2 reprojection with depth and normal tests, `α = 1 / (1 + n)` up to 10 frames, `1 / (1 + 4n)` without lighting, no clamp, fast-update hook), per-pixel frame counts, the sources kept out of the history, the final images from the history; the filter relaxes by Lumen's 40% / 4-frame rule. Anchored SPIR-V 73/73 identical after each stage |
 | Code-finished checks | Not started | Builds, tests, validation launches, anchored SPIR-V unchanged |
 | E · The user's eye check | Not started | |
 | M · Captures for problems the user names | Not started | |
@@ -189,9 +190,11 @@ short-range AO pass, the Lumen pixel history and the AO application.
   weight, the neighbour's hit distance clamped to our own. Adaptive probes filter with the uniform probes around their
   own tile, as in Lumen (`FILTER_SEARCH_ADAPTIVE_PROBES` 0). Sky, bounce and the escape fraction share the weights.
   Each pass reads the previous pass's radiance and the composite's hit distances.
-- Until L5, relaxed angle test for probes none of last frame's probes cover (the generate pass marks them). Lumen's rule counts
-  the tile's pixels whose pixel history holds fewer than 4 frames (relaxed at 40%); that needs the L5 pixel history,
-  which switches to it.
+- Relaxed angle test for disoccluded probes, by Lumen's rule (`ScreenProbeComputeBRDFProbabilityDensityFunctionCS`):
+  the fused generate pass counts the probe tile's pixels that it accepts for the BRDF PDF, and among them those with no
+  valid reprojected history tap or fewer than 4 accumulated frames (section 9's reprojection on last frame's pixel
+  history). The probe is disoccluded when that count reaches 40% of the accepted pixels. Without a pixel history
+  (temporal off, a reset, or the first frame) every pixel counts, so every probe relaxes, as in Lumen.
 - The wider kernel for moving traced lighting needs hit velocity. Our scenes move lights, not geometry, so this
   starts as an unused hook (see section 9).
 - The last pass also writes the luminance of the filtered radiance, which guides the next frame's rays, as Lumen
@@ -233,8 +236,8 @@ short-range AO pass, the Lumen pixel history and the AO application.
   receivers neither covers are marked for `GlossyUncovered` (`a` = −1).
 - Per-pixel environment sources: with `residualEnvironment`, `RecordSources` resolves them and the gather adds them to
   sky (and specular), so each source tile is lit once.
-- Outputs go to the raw sky, bounce and specular images, as the anchored gather writes them. Until L5 they are also
-  the final images.
+- Outputs go to the raw sky, bounce and specular images, as the anchored gather writes them. The pixel history
+  (section 9) gives the final images; without it (temporal off) the raw gather is final.
 
 ### 8. Short-range AO
 
@@ -252,6 +255,28 @@ short-range AO pass, the Lumen pixel history and the AO application.
   invalid, and no neighbourhood clamp on lighting.
 - Fast-update mode is ported with its rule, driven by hit velocity. Our hits carry no velocity yet, so it stays at
   zero; light edits rely on the 10-frame window, as in Lumen.
+- Done in L5 (`lumen_probe_history.glsl`, `lumen_probe_reprojection.glsl`, one 8 × 8 group pass after the gather):
+  - Reprojection as Lumen's `REPROJECT_LUMEN` tile classification: the history position from the G-buffer motion
+    (camera and object motion together), exact where the CPU reports no change; per tap a depth test against last
+    frame's view depth with threshold `previous clip w · 0.01 · mix(0.5, 1.5, noise) / mix(0.1, 1, N·V)` and a 45°
+    normal test; taps of bilinear weight 0.01 or less are left out. Lumen's FinalWeights are the bilinear weights times
+    validity, renormalized.
+  - `n = min(weighted mean of (tap count + 1), 10)` limited by the fast-update amount, 0 without a valid tap.
+    `α = 1 / (1 + n)`, or `1 / (1 + 4n)` where the gather found no probe support (bounce age −1). Sky and bounce are
+    clamped at 0, as Lumen clamps its lighting.
+  - Per pixel, a 12-byte record holds the view depth, the encoded normal and the count and fast-update amount as two
+    halves. The images and records are double-buffered (two sides × three RGBA16F + 12 B, 72 B per pixel).
+  - Rough specular blends with its history above the glossy band (`smoothstep(0.35, 0.4, roughness)`, as `e4898fe7`'s
+    `screen_probe_history.glsl`), never on receivers marked for `GlossyUncovered`, whose marks also never serve as
+    history. Its `rgb` is not clamped, since it may hold the subtracted environment term.
+  - With per-pixel environment sources, the history keeps the sky and specular without them, as the anchored history
+    keeps the residual sky; this frame's sources are added to the final images after the blend. The specular share of
+    the sources is recomputed with the gather's glossy weight in the 0.35–0.4 band.
+  - Sky and bounce ages (alpha) are the accumulated count `n`, as the anchored history writes its age; −1 marks only
+    appear in the raw images.
+  - Resets: `pixelReset`, a submitted reset, the mode switch, a resize and a change of the residual-sources setting
+    clear the history (`hybrid.sampling.w` = 0: no tap is valid, every count starts at 0). The history needs
+    `settings.temporal`; without it, the raw gather is final and every probe relaxes in the filter.
 
 ### 10. Deliberate differences from Lumen
 
@@ -269,7 +294,13 @@ short-range AO pass, the Lumen pixel history and the AO application.
 | Separate BRDF PDF, lighting PDF and ray generation passes | One fused generate pass | Fewer passes, same arithmetic |
 | Lighting PDF 1 where the radiance cache has no data | The probe's mean: last frame's, else that of the texels the cache covers | The share no longer depends on the scene's brightness |
 | Below-horizon directions traced | Not traced; their texels count as without a ray | They point into the probe's own surface |
-| Filter relaxes by pixel-history frame counts | Until L5, relaxes where no previous probe covers the probe | No pixel history until L5, which switches to Lumen's rule |
+| History tap rejection by depth only (`RejectBasedOnNormal` 0) | Depth and a 45° normal test (`NormalThreshold`) | The plan asks for per-tap depth and normal validity |
+| History taps rejected on foliage and hair; pre-exposure ratio applied to history | Neither | No such shading-model flags and no pre-exposure in our lighting images |
+| Frame count and fast-update amount packed into the tile classification's pixel data | Exact counts as two halves in a 12-byte record per pixel, beside view depth and normal | No classification pass to pack them into; the record also feeds the next frame's taps |
+| Reprojection computed once per pixel in the tile classification | Computed in the history pass and again in the generate pass (for the filter's disocclusion count) from the same inputs and noise | No tile classification pass; both see the same taps |
+| Rough specular history for every pixel | Only above the glossy band (`smoothstep(0.35, 0.4, roughness)`, from `e4898fe7`); receivers marked for `GlossyUncovered` neither blend nor serve as history | The glossy reflections keep their own history, and the uncovered trace completes those receivers after the pass |
+| No per-pixel sources | The history keeps sky and specular without the per-pixel environment sources; they are added back after the blend | As the anchored history: hard source shadows are never resampled, and both modes treat the sources alike |
+| Temporal history always on (`Temporal` 1) | Follows `settings.temporal`; off gives the raw gather, and every probe relaxes in the filter | The setting gates the anchored history too; without a history Lumen's rule marks every probe disoccluded |
 | One radiance signal | An escape fraction per texel, filtered and projected to SH3 with the radiance | The specular image's alpha (section 7) needs it |
 | Blue-noise texture for the lookup jitter and probe pick | `HybridSample` | No blue-noise texture in the engine |
 | Rough specular from the diffuse SH or BRDF-sampled probe reads (default) | SH3 at the off-specular direction (`ROUGH_SPECULAR_ALONG_REFLECTION_DIRECTION`) | The plan's choice: one representation for diffuse and rough specular |
@@ -337,6 +368,8 @@ The user decides after E and any M rounds. Removing the anchored mode is not par
 - Filter: 3 passes × 5 taps × 64 texels × 2 signals per probe, on a quarter of the anchored probe count.
 - Hit records at 4K, adaptive slots included: about 48,600 probes × 64 rays × 24 bytes, about 75 MB, against
   194,400 × 48 × 24 bytes, about 224 MB, for anchored probes with reflections.
+- Pixel history with rough specular: two sides × (three RGBA16F images + a 12-byte record) = 72 bytes per pixel, about
+  597 MB at 4K, against 56 bytes, about 464 MB, for the anchored pixel history's two images.
 
 ## Risks and abandon criteria
 

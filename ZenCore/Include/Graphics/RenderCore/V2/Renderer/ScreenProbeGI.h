@@ -77,7 +77,8 @@ public:
     }
     uint64_t GetHistoryBytes() const
     {
-        return m_lumen ? uint64_t(GetProbeCount()) * kLumenHistoryBytes * std::size(m_lumenProbes) + m_glossy.GetHistoryBytes()
+        return m_lumen ? uint64_t(GetProbeCount()) * kLumenHistoryBytes * std::size(m_lumenProbes) + GetPixelHistoryBytes()
+                             + m_glossy.GetHistoryBytes()
                        : GetAnchoredHistoryBytes();
     }
 
@@ -93,17 +94,25 @@ private:
                     + (m_useSpecular ? (ZEN_SCREEN_PROBE_SPECULAR_TEXELS + 1u) * 8u : 0u)
                     + m_uniforms.layoutInfo.z * sizeof(uint32_t))
                  * ZEN_SCREEN_PROBE_HISTORY_FRAMES
-             + (m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * (16u + kPixelGuideBytes) : 0u)
-             + m_glossy.GetHistoryBytes();
+             + GetPixelHistoryBytes() + m_glossy.GetHistoryBytes();
+    }
+    // Both sides of the pixel history: sky and bounce, the Lumen mode's specular, and the per-pixel guide.
+    uint64_t GetPixelHistoryBytes() const
+    {
+        const uint64_t signals = m_pixelHistory[0].specular != nullptr ? 3u : 2u;
+        return m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * (signals * 8u + kPixelGuideBytes)
+                                                  : 0u;
     }
     struct PixelHistorySide
     {
         RHITexture* diffuse[2]{};
+        // The Lumen mode keeps rough specular in its pixel history too.
+        RHITexture* specular{nullptr};
         RHIBuffer*  guide{nullptr};
     };
-    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
+    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool specular);
     bool PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine);
-    bool PrepareLumen(glm::uvec2 extent, bool useSpecular);
+    bool PrepareLumen(glm::uvec2 extent, bool useSpecular, bool temporal);
     void RecordAnchored(VoxelGIRenderer&           voxelGI,
                         RenderScene&               scene,
                         WorldRadianceCache&        cache,
@@ -120,7 +129,13 @@ private:
                      const Mat4&                projectionView,
                      RHISampler*                sampler,
                      bool                       reset,
+                     bool                       pixelReset,
                      bool                       skyLight);
+    // receiver's sampling.w says whether last frame's pixel history is valid (RecordLumen).
+    void RecordLumenHistory(VoxelGIRenderer&           voxelGI,
+                            RenderScene&               scene,
+                            const HybridGIUniformData& receiver,
+                            RHISampler*                sampler);
     void DestroyPixelHistory();
     void RecordPixelHistory(VoxelGIRenderer&           voxelGI,
                             RenderScene&               scene,
@@ -164,6 +179,7 @@ private:
                                    const HybridGIUniformData& receiver,
                                    RHISampler*                sampler);
     void               FinishGather(RDGComputePassDesc&& gather, uint32_t groupSize);
+    RDGTexture         CreateSignalImage(RDGResourceManager& resources, const char* name) const;
     RenderDevice*      m_device;
     GlossyReflections  m_glossy;
     ProbeRadianceCache m_radiance;

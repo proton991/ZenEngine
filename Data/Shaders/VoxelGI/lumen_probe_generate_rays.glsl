@@ -1,8 +1,8 @@
 // The Lumen probes' ray directions (Doc/HybridGI/LumenProbeModePlan.md section 4), one 64-lane group per probe: Lumen's
 // BRDF PDF (ScreenProbeGatherScreenDataCS), lighting PDF (ScreenProbeComputeLightingProbabilityDensityFunctionCS) and
 // ray refinement (ScreenProbeGenerateRaysCS). The rays go to the shared hit records (screen_probe_hits.glsl), which the
-// shared trace and shade passes resolve, and to the ray list the composite reads. Probes that none of last frame's
-// probes cover are marked for the filter's relaxed angle test.
+// shared trace and shade passes resolve, and to the ray list the composite reads. Probes over pixels whose history holds
+// few frames are marked for the filter's relaxed angle test (Lumen's ScreenProbeDisocclusion).
 #define LUMEN_ADAPTIVE_UNUSED
 #define LUMEN_PROBE_HISTORY
 #define LUMEN_RAYS_WRITE
@@ -12,6 +12,7 @@
 #include "lumen_probe.glsl"
 #include "world_cache.glsl"
 #include "screen_probe_hits.glsl"
+#include "lumen_probe_reprojection.glsl"
 layout(local_size_x = ZEN_LUMEN_PROBE_RAYS) in;
 // Directions below this combined PDF give their rays to refinement (r.Lumen.ScreenProbeGather.ImportanceSample.MinPDFToTrace).
 const float kLumenMinPDFToTrace = .1;
@@ -19,12 +20,18 @@ const float kLumenMinPDFToTrace = .1;
 const uint kLumenUniformLevel = 1u;
 // Per lane, reduced into the first column: the BRDF PDF's SH3 coefficients of the lane's pixel and whether the pixel
 // counts, then the lane's texel's lighting estimates: last frame's luminance, the world cache's luminance where usable,
-// and whether it is usable.
-const uint   kLumenAcceptedRow = 9u;
-const uint   kLumenHistoryRow  = 10u;
-const uint   kLumenCacheRow    = 11u;
-const uint   kLumenUsableRow   = 12u;
-const uint   kLumenSumRows     = 13u;
+// and whether it is usable; and whether the lane's pixel counts as disoccluded.
+const uint kLumenAcceptedRow    = 9u;
+const uint kLumenHistoryRow     = 10u;
+const uint kLumenCacheRow       = 11u;
+const uint kLumenUsableRow      = 12u;
+const uint kLumenDisoccludedRow = 13u;
+const uint kLumenSumRows        = 14u;
+// r.Lumen.ScreenProbeGather.SpatialFilter.DisocclusionMaxFrames and DisocclusionFraction: a pixel whose history would
+// hold fewer frames than this counts as disoccluded, and a probe whose counted pixels are at least this share
+// disoccluded relaxes the filter's angle test.
+const float  kLumenDisocclusionMaxFrames = 4.0;
+const float  kLumenDisocclusionFraction  = .4;
 shared float probeSums[kLumenSumRows][ZEN_LUMEN_PROBE_RAYS];
 // Last frame's 2 x 2 uniform probes around the reprojected position and their plane-test weights.
 shared uint  historySources[4];
@@ -53,6 +60,18 @@ void LumenAddBRDF(ScreenProbe probe, float depth, uint lane)
         probeSums[coefficient][lane] = accepted ? basis[coefficient] * LumenCosineBand(coefficient) : 0.0;
     }
     probeSums[kLumenAcceptedRow][lane] = accepted ? 1.0 : 0.0;
+    // Lumen's disocclusion pixel: one without a valid history tap, or whose history would hold fewer frames than the
+    // limit with this frame's. Without any history every pixel counts.
+    bool disoccluded = true;
+    if (accepted)
+    {
+        LumenReprojection reprojection = LumenReprojectPixel(pixel);
+        if (LumenAnyHistory(reprojection))
+        {
+            disoccluded = LumenHistoryFrames(reprojection) < kLumenDisocclusionMaxFrames;
+        }
+    }
+    probeSums[kLumenDisoccludedRow][lane] = accepted && disoccluded ? 1.0 : 0.0;
 }
 // Lumen's PROBE_RADIANCE_HISTORY branch, as ProbeJitteredGuide (e4898fe7) ported it: last frame's 2 x 2 uniform
 // probes around the reprojected position, each kept by a binary plane test. Lanes 0-3 test one probe each.
@@ -274,7 +293,7 @@ void main()
         float total        = probeSums[kLumenHistoryRow][0] + transparency * (probeSums[kLumenCacheRow][0] + uncovered * fill);
         float brdf         = LumenBRDFPdf(texel);
         float pdf          = brdf * lighting / max(total, .0001) * float(ZEN_LUMEN_PROBE_RAYS);
-        disoccluded        = weightSum == 0.0;
+        disoccluded        = probeSums[kLumenDisoccludedRow][0] >= probeSums[kLumenAcceptedRow][0] * kLumenDisocclusionFraction;
         // A direction the BRDF keeps is not dropped for lack of incoming light.
         pdf                = brdf >= kLumenMinPDFToTrace ? max(pdf, kLumenMinPDFToTrace) : pdf;
         raysToRefine[lane] = LumenPackRaySort(texel, kLumenUniformLevel, pdf);
