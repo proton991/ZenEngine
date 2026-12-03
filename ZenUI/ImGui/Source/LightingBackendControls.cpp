@@ -127,6 +127,10 @@ void DrawProbeMode(rc::VoxelGISettings& cone, GITracing active, GIChanges& chang
         cone.probeMode    = static_cast<rc::VoxelGISettings::ScreenProbeMode>(mode);
         changes.probeMode = true;
     }
+    ImGui::SetItemTooltip("Anchored: world-anchored probes that keep their lighting history (default).\n"
+                          "Lumen: Lumen's screen probe gather. 16-pixel probes are re-placed on a jittered grid every "
+                          "frame and filtered, then gathered per pixel with a 10-frame pixel history and short-range "
+                          "AO. RT pipeline tier only (Doc/HybridGI/LumenProbeModePlan.md).");
     if (cone.probeMode == rc::VoxelGISettings::ScreenProbeMode::Lumen && active != GITracing::RayTracingPipeline)
     {
         Hint("Lumen probes need the RT pipeline tier; anchored probes run on this tier.");

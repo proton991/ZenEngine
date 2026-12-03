@@ -672,11 +672,11 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     }
 }
 
-// Lumen's screen probe gather (Doc/HybridGI/LumenProbeModePlan.md L1-L5): placement (ScreenProbeDownsampleDepthUniformCS,
+// Lumen's screen probe gather (Doc/HybridGI/LumenProbeModePlan.md): placement (ScreenProbeDownsampleDepthUniformCS,
 // ScreenProbeAdaptivePlacementMarkCS and SpawnCS), ray directions from the BRDF and last frame's lighting, 64 rays per
 // probe through the shared hit passes, the composite, the spatial filter, SH3 irradiance, the per-pixel gather with
-// the glossy reflections below their roughness limit, and the pixel history. The final images come from the pixel
-// history; the raw images are the gather.
+// the glossy reflections below their roughness limit, the short-range AO and the pixel history. The final images come
+// from the pixel history, with the AO applied; the raw images are the gather.
 void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
                                 RenderScene&               scene,
                                 WorldRadianceCache&        cache,

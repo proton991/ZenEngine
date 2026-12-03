@@ -4,7 +4,8 @@ A second mode of the screen-probe method that follows Lumen's screen probe gathe
 grid every frame with no probe lighting history, a wide probe filter, a per-ray clamp, per-pixel short-range AO, and
 one 10-frame per-pixel history. Today's world-anchored probes stay the default until the user's eye check decides.
 
-Status: stage P, L1 (`8f4b986a`), L2 (`cf6cce46`), L3 (`a796779b`), L4 (`238c3c8f`), L5 (`821e359d`) and L6 done.
+Status: stage P, L1 (`8f4b986a`), L2 (`cf6cce46`), L3 (`a796779b`), L4 (`238c3c8f`), L5 (`821e359d`), L6 (`f843ec07`),
+L7 and the code-finished checks done; the user's eye check (E) is prepared.
 The Lumen mode places its probes, traces 64 importance-sampled rays per probe, composites and filters them, and gathers
 them per pixel through SH3, with the glossy reflections below roughness 0.4. A 10-frame per-pixel history gives the
 final sky, bounce and specular, occluded by a half-resolution hardware-ray short-range AO that the history accumulates;
@@ -15,9 +16,9 @@ the raw images stay the un-occluded gather.
 | Stage | Status | Notes |
 |---|---|---|
 | P · Commit the cleanup, record the anchored SPIR-V | Done | Cleanup `2bfb8480`, plan `f0a0c46f`. Hashes of 73 anchored SPIR-V modules (627 in all) and the pinned anchored pass lists in `build/lumen-probe/stage-p/` |
-| L1–L7 · Code stages, no measurements | L6 done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2 (`cf6cce46`): one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. L3: Lumen's 3-pass spatial filter (position and 10° angle weights, relaxed for probes no previous probe covers, unused moving-lighting hook); the lighting PDF reads the filtered luminance; untraced and invalid rays leave their texel without a sample; the cache-gap fallback is the probe's mean. L3 (`a796779b`). L4: the composite and filter carry each texel's escape fraction; SH3 per probe of sky, bounce and escape fraction; per-pixel gather (plane-weighted 2 × 2 plus adaptive probes and fallback weights, random pick, lookup jitter from `HybridSample`); diffuse at the normal, rough specular at the off-specular direction mapped to the anchored `rgb` + escape `a`; per-pixel environment sources; glossy reflections below 0.4; raw outputs. L4 (`238c3c8f`). L5: Lumen's pixel history for sky, bounce and rough specular in one pass (bilinear 2 × 2 reprojection with depth and normal tests, `α = 1 / (1 + n)` up to 10 frames, `1 / (1 + 4n)` without lighting, no clamp, fast-update hook), per-pixel frame counts, the sources kept out of the history, the final images from the history; the filter relaxes by Lumen's 40% / 4-frame rule. L5 (`821e359d`). L6: short-range AO traced at half resolution with 4 cosine visibility rays (`lumen_probe_ao.rgen`, Lumen's length rule, bent normal), upsampled stochastically and accumulated in the history pass with a neighbourhood clamp (scale 1), applied there to the final sky, bounce (`AOMultiBounce`) and rough specular (bent-normal specular occlusion); the history keeps only the sky's sources out, as the anchored history does, and the gather is L4's again. Anchored SPIR-V 73/73 identical after each stage |
-| Code-finished checks | Not started | Builds, tests, validation launches, anchored SPIR-V unchanged |
-| E · The user's eye check | Not started | |
+| L1–L7 · Code stages, no measurements | Done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2 (`cf6cce46`): one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. L3: Lumen's 3-pass spatial filter (position and 10° angle weights, relaxed for probes no previous probe covers, unused moving-lighting hook); the lighting PDF reads the filtered luminance; untraced and invalid rays leave their texel without a sample; the cache-gap fallback is the probe's mean. L3 (`a796779b`). L4: the composite and filter carry each texel's escape fraction; SH3 per probe of sky, bounce and escape fraction; per-pixel gather (plane-weighted 2 × 2 plus adaptive probes and fallback weights, random pick, lookup jitter from `HybridSample`); diffuse at the normal, rough specular at the off-specular direction mapped to the anchored `rgb` + escape `a`; per-pixel environment sources; glossy reflections below 0.4; raw outputs. L4 (`238c3c8f`). L5: Lumen's pixel history for sky, bounce and rough specular in one pass (bilinear 2 × 2 reprojection with depth and normal tests, `α = 1 / (1 + n)` up to 10 frames, `1 / (1 + 4n)` without lighting, no clamp, fast-update hook), per-pixel frame counts, the sources kept out of the history, the final images from the history; the filter relaxes by Lumen's 40% / 4-frame rule. L5 (`821e359d`). L6: short-range AO traced at half resolution with 4 cosine visibility rays (`lumen_probe_ao.rgen`, Lumen's length rule, bent normal), upsampled stochastically and accumulated in the history pass with a neighbourhood clamp (scale 1), applied there to the final sky, bounce (`AOMultiBounce`) and rough specular (bent-normal specular occlusion); the history keeps only the sky's sources out, as the anchored history does, and the gather is L4's again. L6 (`f843ec07`). L7: the Lumen pass lists pinned in `HybridGIPassListTests.inl` (two tiers: specular with sky and temporal accumulation, and diffuse only without temporal accumulation; 54 probes in the 96 × 96 fixture; the history reads the gather's three signals and the AO and feeds scene lighting's sky and bounce), a [GIConfiguration.md section](GIConfiguration.md#screen-probe-layout), a tooltip on the editor's **Probe layout** combo (`ZenApp --help` already lists both options). Anchored SPIR-V 73/73 identical after each stage |
+| Code-finished checks | Done | Records in `build/lumen-probe/checks/`. Release and debug builds of every target (only the known gli C4005 warning). RenderCore 661, Common 20, RuntimeLaunch 25, ConfigLoader 20, EditorRendering 77 and UIDrawPacket 18 tests pass; the pass-list pins pass in all four submission modes with both Lumen tiers. `--validation=required` launches of `anchored` and `lumen`: exit 0, no validation errors. Anchored SPIR-V 73/73 and the other 554 files identical to stage P; the anchored pins are unchanged. Every file the stages touched is LF without a BOM |
+| E · The user's eye check | Prepared | Commands and checklist in section E; not run |
 | M · Captures for problems the user names | Not started | |
 | D · Default decision | Not started | The user decides |
 
@@ -372,12 +373,39 @@ Each stage builds and leaves the anchored mode untouched.
 
 ### E · The user's eye check
 
-The launch command and a checklist go here when the code is done:
+Prepared, not yet run. The setup is the New Sponza setup of the earlier GI eye checks
+([ProbeFreeGatherPlan.md](ProbeFreeGatherPlan.md#e-the-users-eye-check)) with the optimal preset: screen probes on the
+RT pipeline at native resolution. `--gi-probe-mode` is not a configuration key, so the preset stays on. Close RTSS
+first.
+
+**Lumen layout** (windowed 1080p; for the 4K check use `--width=3840 --height=2160 --fullscreen`):
+
+```powershell
+build/x64-windows-msvc-release/bin/ZenApp.exe --setup=build/checks/pass-fusion-20261129/A1/setup.zenrender --width=1920 --height=1080 --windowed --gi-probe-mode=lumen
+```
+
+**Anchored probes, for the A/B check** (the same command with the other layout):
+
+```powershell
+build/x64-windows-msvc-release/bin/ZenApp.exe --setup=build/checks/pass-fusion-20261129/A1/setup.zenrender --width=1920 --height=1080 --windowed --gi-probe-mode=anchored
+```
+
+- **Compare in one launch.** Press F1, expand **GI settings** and switch **Probe layout**. A switch resets the GI
+  history, so wait a few seconds before judging.
+- **Scripted motion.** Add `--fixed-step --camera-path=Doc/HybridGI/ProbeFreeEyeCheck/turn-10.json`; the
+  [eye-check inputs](ProbeFreeEyeCheck/) also hold `turn-45.json`, `turn-180.json`, `stop.json`, `walk.json`,
+  `pan.json` and `pan-stop-go.json`. For the junction turns, stop and walk, add
+  `--light-path=Doc/HybridGI/ProbeFreeEyeCheck/light-3-on.json` (the lantern intensity of the reproduction).
+- **Free navigation** works as in any ZenApp run.
+
+**Checklist:**
 - concave junctions during turns (wall–floor lines, bench feet);
 - bright specks and flashes when a turn lands, and on lantern trim;
 - wall pan blotches, walking toward a wall;
 - the still camera: any 8-frame shimmer from the jitter cycle;
-- softness against anchored probes, and how dark the lantern surroundings get under the clamp.
+- softness against anchored probes, and how dark the lantern surroundings get under the clamp;
+- contact shading from the short-range AO: corners, bench feet and column bases against anchored probes, and any
+  dark halo or crawling at depth edges.
 
 ### M · Captures, only for a problem the user names
 
