@@ -17,6 +17,15 @@ namespace zen::runtime
 {
 namespace
 {
+// GI fields removed on 2026-12-03 with the cleanup to two GI methods: the rejected hit cache, the probe benchmark,
+// the junction-drift switches and the probe placement and sampling experiments. Older setups still load.
+const char* const kRemovedGIFields[] = {
+    "radianceCache",      "nativeProbeBenchmark", "probeSamplingPattern", "probePlacement",        "probeJitterIndex",
+    "probeNearField",     "nearFieldSpacing",     "probeSpatialFilter",   "probeGatherDiagnostic", "probeAnchorOwnership",
+    "probeFilterAnchors", "probeStillRecenter",   "probeGatherSlope",     "probeAnchorPersist",    "probeGatherDedupe",
+    "probeAdaptive",      "probeStableAnchors",   "probeFilterDirect",    "probeFilterFast",       "probeStableGather",
+    "probeAnchorRamp",    "glossySurfaceHistory", "roughFootprintHistory"};
+
 // One field list drives both directions; nested values remain ordinary engine types.
 template <class Archive> void Fields(Archive& archive, rc::SceneLight& value)
 {
@@ -128,34 +137,11 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("pixelResolutionDivisor", value.pixelResolutionDivisor, false);
     archive.Field("restirGI", value.restirGI, false);
     archive.Field("restirSpatialSamples", value.restirSpatialSamples, false);
-    archive.Field("radianceCache", value.radianceCache, false);
-    archive.Field("nativeProbeBenchmark", value.nativeProbeBenchmark, false);
     archive.Field("worldRadianceCache", value.worldRadianceCache, false);
     archive.Field("probeCacheRefine", value.probeCacheRefine, false);
     archive.Field("probeCachePrefetch", value.probeCachePrefetch, false);
     archive.Field("probeCacheMatureMix", value.probeCacheMatureMix, false);
     archive.Field("probeRadianceCache", value.probeRadianceCache, false);
-    archive.Field("probeSamplingPattern", value.probeSamplingPattern, false);
-    archive.Field("probePlacement", value.probePlacement, false);
-    archive.Field("probeJitterIndex", value.probeJitterIndex, false);
-    archive.Field("probeNearField", value.probeNearField, false);
-    archive.Field("nearFieldSpacing", value.nearFieldSpacing, false);
-    archive.Field("probeSpatialFilter", value.probeSpatialFilter, false);
-    archive.Field("probeGatherDiagnostic", value.probeGatherDiagnostic, false);
-    archive.Field("probeAnchorOwnership", value.probeAnchorOwnership, false);
-    archive.Field("probeFilterAnchors", value.probeFilterAnchors, false);
-    archive.Field("probeStillRecenter", value.probeStillRecenter, false);
-    archive.Field("probeGatherSlope", value.probeGatherSlope, false);
-    archive.Field("probeAnchorPersist", value.probeAnchorPersist, false);
-    archive.Field("probeGatherDedupe", value.probeGatherDedupe, false);
-    archive.Field("probeAdaptive", value.probeAdaptive, false);
-    archive.Field("probeStableAnchors", value.probeStableAnchors, false);
-    archive.Field("probeFilterDirect", value.probeFilterDirect, false);
-    archive.Field("probeFilterFast", value.probeFilterFast, false);
-    archive.Field("probeStableGather", value.probeStableGather, false);
-    archive.Field("probeAnchorRamp", value.probeAnchorRamp, false);
-    archive.Field("glossySurfaceHistory", value.glossySurfaceHistory, false);
-    archive.Field("roughFootprintHistory", value.roughFootprintHistory, false);
     archive.LegacyField("localHistoryResponse");
     archive.Field("worldCacheTileSize", value.worldCacheTileSize, false);
     archive.Field("worldCacheHistory", value.worldCacheHistory, false);
@@ -165,6 +151,10 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("denoiserValidation", value.denoiserValidation, false);
     // Removed 2026-11-14: the GI denoiser no longer has an alternative. Older setups still load.
     archive.LegacyField("relaxDenoiser");
+    for (const char* name : kRemovedGIFields)
+    {
+        archive.LegacyField(name);
+    }
     archive.Field("indirectDiffuse", value.indirectDiffuse);
     archive.Field("specularOcclusion", value.specularOcclusion);
     archive.Field("reflections", value.reflections);

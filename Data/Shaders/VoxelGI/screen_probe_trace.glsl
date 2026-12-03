@@ -330,28 +330,6 @@ uint ProbeAnchorSeed(ScreenProbe probe)
     uvec3 anchor = floatBitsToUint(probe.position.xyz);
     return HybridHash(anchor.x ^ HybridHash(anchor.y) ^ HybridHash(anchor.z));
 }
-#ifdef PROBE_TILE_SAMPLING
-layout(std140, set = 1, binding = 132) uniform uProbeBlueNoise
-{
-    uvec4 ranks[1024]; // 16 x 16 x 64 scalar temporal ranks, packed four per word.
-}
-probeBlueNoise;
-vec2 ProbeBlueNoiseSample(uvec2 tile, uint sampleIndex, uint key)
-{
-    uint  offset  = HybridHash(key ^ (sampleIndex >> 6u));
-    uvec2 point   = (tile + uvec2(offset, offset >> 8u)) & 15u;
-    uint  t       = (sampleIndex + (offset >> 16u)) & 63u;
-    uint  address = (t * 16u + point.y) * 16u + point.x;
-    uint  word    = probeBlueNoise.ranks[address >> 4u][(address >> 2u) & 3u];
-    uint  rank    = bitfieldExtract(word, int(8u * (address & 3u)), 8);
-    // Preserve the complete 64-point 2D Sobol net on a held tile. Rank orders its first
-    // coordinate in blue-noise order. Independent block jitters cover sub-bin positions.
-    uint index  = bitfieldReverse(rank) >> 26u;
-    uint jitter = HybridHash(offset ^ 0x231f57abu);
-    uint x      = ((rank << 26u) | (jitter & 0x03ffffffu)) ^ (0u - (jitter >> 31u));
-    return vec2(uvec2(x, HybridSobol1(index) ^ HybridHash(offset)) >> 8u) / 16777216.0;
-}
-#endif
 // Each 64-frame block has an independent scramble and a fixed proposal. Later batches take a
 // contiguous power-of-two Sobol interval, which covers each new receiver within this frame.
 vec2 ProbeBatchSample(ScreenProbe probe, uint index, uint seed, uint ray, uint batch, uint batches)
@@ -365,14 +343,7 @@ vec2 ProbeBatchSample(ScreenProbe probe, uint index, uint seed, uint ray, uint b
         dimension   = 0x7c51a3u ^ HybridHash(count);
     }
     uint key = HybridHash((hybrid.sampling.x >> 6u) ^ dimension);
-#ifdef PROBE_TILE_SAMPLING
-    uint  birth = uint(probe.position.w) - 1u;
-    uvec2 tile  = screenProbe.layoutInfo.w == 2u ? uvec2(birth % screenProbe.grid.x, birth / screenProbe.grid.x)
-                                                 : probe.source.yz / screenProbe.spacing;
-    vec2  u     = ProbeBlueNoiseSample(tile, sampleIndex, key ^ HybridHash(ray));
-#else
-    vec2 u = HybridSkySample(uvec2(seed, ray), sampleIndex, key);
-#endif
+    vec2 u   = HybridSkySample(uvec2(seed, ray), sampleIndex, key);
     // Stratify all three batches in both coordinates on a newly exposed surface. Shuffle
     // the permutation each frame so every joint stratum remains represented over time.
     if (ProbeColdAge(index) <= kProbeColdFrames && batches == 3u)
@@ -580,13 +551,7 @@ void main()
     uint index, ray, batch;
     if (ProbeSlotSample(record, index, ray, batch) && (probeHits[address] & 0xffu) == kHitRecorded)
     {
-        ScreenProbe probe    = probes[index];
-        vec3        position = ProbeShadeRecorded(address, ProbePathSeed(ProbeAnchorSeed(probe), ray, batch));
-        if (ProbeNearFieldMode() != kProbeNearFieldOff
-            && distance(position, probe.position.xyz) < ProbeNearFieldRadius(probe.position.xyz, probe.normal.xyz))
-        {
-            probeHits[address] |= kHitNear;
-        }
+        ProbeShadeRecorded(address, ProbePathSeed(ProbeAnchorSeed(probes[index]), ray, batch));
     }
 #    endif
 }

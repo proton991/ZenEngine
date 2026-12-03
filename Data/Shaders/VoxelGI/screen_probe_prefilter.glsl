@@ -16,9 +16,6 @@ shared float sampleWeights[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 shared vec4  radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 shared float densities[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 #include "stochastic_half.glsl"
-#ifdef PROBE_ROUGH_FOOTPRINT
-#    include "screen_probe_atlas_history.glsl"
-#endif
 void main()
 {
     uint index = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
@@ -60,14 +57,6 @@ void main()
             densities[sampleIndex]     = nl / ray.w;
         }
         barrier();
-#ifdef PROBE_ROUGH_FOOTPRINT
-        bool relocated = probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0
-                      && probe.position.xyz != PreviousProbe(probe.source.x).position.xyz;
-        if (relocated)
-        {
-            ProbeHistoryFootprint(probe, lane);
-        }
-#endif
         // The cosine-weighted mean radiance of this frame's samples, the probe's irradiance over pi. It stands
         // in for atlas cells that have no samples yet.
         vec4  meanRadiance = vec4(0);
@@ -112,12 +101,6 @@ void main()
                 vec4  history = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
                 // The source holds radiance only for cells above its own horizon.
                 float supported = float(dot(axis, PreviousProbe(probe.source.x).normal.xyz) > 0.0);
-#ifdef PROBE_ROUGH_FOOTPRINT
-                if (relocated)
-                {
-                    history = ProbeAtlasHistory(cell, axis, 18u, pastWeightSum, supported);
-                }
-#endif
                 // The atlas keeps the probe's constant window (kProbeHistoryFrames) of its observed frames.
                 float age    = min(min(probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 8u].z,
                                        probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 9u].z),

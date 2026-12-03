@@ -95,7 +95,6 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     source.rendering.gi.cone.restirGI               = true;
     source.rendering.gi.cone.restirSpatial          = false;
     source.rendering.gi.cone.restirSpecular         = false;
-    source.rendering.gi.cone.nativeProbeBenchmark   = true;
     source.rendering.gi.cone.worldRadianceCache     = true;
     source.rendering.gi.cone.worldCacheFeedback     = false;
     source.rendering.gi.cone.worldCacheTileSize     = 6;
@@ -106,24 +105,6 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     source.rendering.gi.cone.probeCacheRefine       = true;
     source.rendering.gi.cone.probeCachePrefetch     = true;
     source.rendering.gi.cone.probeCacheMatureMix    = true;
-    source.rendering.gi.cone.probePlacement         = rc::VoxelGISettings::ProbePlacement::Jittered;
-    source.rendering.gi.cone.probeJitterIndex       = 3;
-    source.rendering.gi.cone.probeNearField         = rc::VoxelGISettings::ProbeNearField::NearOnly;
-    source.rendering.gi.cone.nearFieldSpacing       = 1;
-    source.rendering.gi.cone.probeSpatialFilter     = false;
-    source.rendering.gi.cone.probeGatherDiagnostic  = 5;
-    source.rendering.gi.cone.probeAnchorOwnership   = rc::VoxelGISettings::ProbeAnchorOwnership::Strict;
-    source.rendering.gi.cone.probeFilterAnchors     = true;
-    source.rendering.gi.cone.probeStillRecenter     = false;
-    source.rendering.gi.cone.probeGatherSlope       = rc::VoxelGISettings::ProbeGatherSlope::Full;
-    source.rendering.gi.cone.probeAnchorPersist     = true;
-    source.rendering.gi.cone.probeGatherDedupe      = true;
-    source.rendering.gi.cone.probeAdaptive          = rc::VoxelGISettings::ProbeAdaptive::Off;
-    source.rendering.gi.cone.probeStableAnchors     = true;
-    source.rendering.gi.cone.probeFilterDirect      = true;
-    source.rendering.gi.cone.probeAnchorRamp        = 6;
-    source.rendering.gi.cone.probeFilterFast        = true;
-    source.rendering.gi.cone.probeStableGather      = true;
     source.rendering.gi.cone.rayProvider            = rc::VoxelGISettings::RayProvider::Hardware;
     source.rendering.gi.reflectanceBudgetBytes      = 4294967296ull;
     source.rendering.gi.cone.indirectIntensity      = 0.25f;
@@ -204,6 +185,23 @@ TEST(RuntimeLaunch, OlderSetupsKeepWorldCacheFeedbackEnabled)
     RuntimeLaunchSettings loaded;
     ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
     EXPECT_TRUE(loaded.rendering.gi.cone.worldCacheFeedback);
+}
+
+// Archived setups name GI fields that the 2026-12-03 cleanup removed; they load and the fields are ignored.
+TEST(RuntimeLaunch, OlderSetupsWithRemovedGIFieldsLoad)
+{
+    std::string json;
+    std::string error;
+    ASSERT_TRUE(EncodeRuntimeLaunchSettings(Fixture(), json, error));
+    const std::string field    = "\"worldCacheFeedback\":true,";
+    const size_t      position = json.find(field);
+    ASSERT_NE(position, std::string::npos);
+    json.insert(position, "\"radianceCache\":true,\"probePlacement\":1,\"probeNearField\":3,\"probeAdaptive\":0,");
+    RuntimeLaunchSettings loaded;
+    ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
+    std::string encoded;
+    ASSERT_TRUE(EncodeRuntimeLaunchSettings(loaded, encoded, error)) << error;
+    EXPECT_EQ(encoded.find("probePlacement"), std::string::npos);
 }
 
 TEST(RuntimeLaunch, OlderSetupsGiveLightsFullIndirectIntensity)

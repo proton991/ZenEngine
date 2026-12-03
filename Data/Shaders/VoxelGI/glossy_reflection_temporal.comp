@@ -7,74 +7,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // Lumen's reflection temporal filter keeps at most twelve frames (r.Lumen.Reflections.Temporal.MaxFramesAccumulated),
 // whatever changed.
 const float kGlossyHistoryFrames = 12.0;
-// Try a four-tap surface reprojection when the virtual footprint loses support.
-void GlossySurfaceCandidate(ivec2          pixel,
-                            GIDenoiseGuide guide,
-                            inout vec4     slow,
-                            inout vec4     fast,
-                            inout vec4     moments,
-                            inout float    weight)
-{
-    vec4 clip = hybrid.previousProjectionView * vec4(guide.position, 1);
-    if (clip.w <= 0.0)
-    {
-        return;
-    }
-    vec2  uv          = GlossyCoordinate((.5 * clip.xy / clip.w + .5) * vec2(hybrid.resolution.xy) - .5);
-    ivec2 base        = ivec2(floor(uv));
-    vec2  fraction    = fract(uv);
-    vec4  surfaceSlow = vec4(0), surfaceFast = vec4(0), surfaceMoments = vec4(0);
-    float support = 0.0;
-    for (int y = 0; y < 2; ++y)
-    {
-        for (int x = 0; x < 2; ++x)
-        {
-            ivec2 q = base + ivec2(x, y);
-            if (GlossyInView(q))
-            {
-                GlossyHistory old = glossyPrevious[GlossyIndex(q)];
-                if (old.moments.z > 0.0 && DenoiseHistoryRejection(guide, GlossyHistoryGuide(old), true) == 0.0)
-                {
-                    vec2  axes      = mix(1.0 - fraction, fraction, vec2(x, y));
-                    float tap       = axes.x * axes.y;
-                    surfaceSlow    += tap * old.slow;
-                    surfaceFast    += tap * old.fast;
-                    surfaceMoments += tap * old.moments;
-                    support        += tap;
-                }
-            }
-        }
-    }
-    if (support >= .25 && support > weight)
-    {
-        vec4  reference = vec4(0);
-        float count     = 0.0;
-        for (int y = -1; y <= 1; ++y)
-        {
-            for (int x = -1; x <= 1; ++x)
-            {
-                ivec2 q = pixel + ivec2(x, y);
-                if (GlossyInView(q))
-                {
-                    GIDenoiseGuide other  = DenoiseGuide(GlossyPixel(q));
-                    float          tap    = DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other);
-                    reference            += tap * glossyRaw[GlossyIndex(q) * 2u];
-                    count                += tap;
-                }
-            }
-        }
-        reference         /= max(count, 1e-6);
-        vec4 surfaceError = abs(surfaceFast / support - reference), virtualError = abs(fast / max(weight, 1e-6) - reference);
-        if (weight < .01 || GlossyLuma(surfaceError.rgb) + surfaceError.a < GlossyLuma(virtualError.rgb) + virtualError.a)
-        {
-            slow    = surfaceSlow;
-            fast    = surfaceFast;
-            moments = surfaceMoments;
-            weight  = support;
-        }
-    }
-}
-void main()
+void        main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (GlossyInView(p))
@@ -170,11 +103,6 @@ void main()
                 // on exact texel hits and replace interpolated history more quickly.
                 vec2 interpolation  = fraction * (1.0 - fraction);
                 moments.z          *= 1.0 - .25 * max(interpolation.x, interpolation.y);
-            }
-            if (glossy.control.x == 2.0 && historyValid && parallax && distance > 0.0 && guide.roughness >= glossy.control.w
-                && weight < .75)
-            {
-                GlossySurfaceCandidate(p, guide, slow, fast, moments, weight);
             }
             slow /= max(weight, 1e-20);
             fast /= max(weight, 1e-20);

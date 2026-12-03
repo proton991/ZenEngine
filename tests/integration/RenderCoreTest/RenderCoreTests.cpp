@@ -8164,19 +8164,20 @@ TEST(RenderCoreSceneInputTest, RadianceCacheShrinksToZeroBeforeMemoryPressure)
     gpu.storageBufferAlignment = 256;
     RHIGPUMemoryStats memory;
     const Vec3        extent(10);
-    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0), 0u);
+    const uint32_t    strides[] = {8, 16, 16};
+    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0, strides), 0u);
     memory.budgetAvailable  = true;
     memory.heapCount        = 1;
     memory.heaps[0]         = {uint64_t(8) << 30, uint64_t(4) << 30, uint64_t(8) << 30, true};
-    const uint32_t capacity = PlanGIRadianceCache(memory, gpu, extent, 0);
+    const uint32_t capacity = PlanGIRadianceCache(memory, gpu, extent, 0, strides);
     EXPECT_GT(capacity, 0u);
     EXPECT_EQ(capacity & (capacity - 1u), 0u);
     memory.heaps[0].usageBytes = memory.heaps[0].budgetBytes;
-    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, uint64_t(capacity) * 40), 0u);
+    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, uint64_t(capacity) * 40, strides), 0u);
     memory.heaps[0].usageBytes = memory.heaps[0].budgetBytes - memory.heaps[0].budgetBytes / 10 - 4 * 768;
-    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0), 16u);
+    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0, strides), 16u);
     memory.heaps[0].usageBytes += 1;
-    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0), 0u);
+    EXPECT_EQ(PlanGIRadianceCache(memory, gpu, extent, 0, strides), 0u);
 }
 
 TEST(RenderCoreSceneInputTest, LiveRadianceCacheKeepsItsSizeUntilMemoryPressure)

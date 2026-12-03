@@ -41,7 +41,7 @@ glossy pixels only ──> reflection rays ──> cache at hit ──> glossy d
 ### Layer 1: world radiance cache (WRC)
 
 - **Structure:** a sparse hash grid of world-space cells, sized by distance to the camera. The
-  rejected [HW radiance cache experiment](HybridGI/RadianceCache.md) already provides keys, linear
+  rejected [HW radiance cache experiment](GIRefinementPlan.md#phase-2-record-2026-11-14) already provides keys, linear
   probing, eviction, budget-bounded capacity and invalidation, and they are reused.
 - **Payload:** irradiance per cell in a few directions (L1 spherical harmonics or six axes), so a
   lookup can be evaluated for any normal.
@@ -2375,7 +2375,6 @@ tests covering lighting recovery, moving receivers, pass ordering and directiona
 The seven native GI Python tools passed syntax compilation. These checks do not supersede the
 failed image-quality and performance gates recorded above.
 
-- `tools/native_gi_probe_gate.py`: isolated cache-hit ray cost and validation.
 - `tools/native_gi_reference.py`: matched one-/sixteen-vertex CUDA references.
 - `tools/native_gi_energy_gate.py`: native or cache-backed pixel energy, RMS and receiver coverage.
 - `tools/native_gi_quality.py`: settled-reference motion, light recovery, flicker and sparks.
@@ -2407,36 +2406,12 @@ re-analysing an image or buffer requires a new launch. Earlier statements that c
 readable describe the state before this deletion. `raw-capture-deletion-20261118.json` lists
 every deleted file and its size.
 
-Set `rendering.gi.cone.nativeProbeBenchmark=true` in a `.zenrender` setup (or
-`voxel_gi_native_probe_benchmark=true` in configuration). It requires an active HW RT pipeline
-and nonzero cache capacity. `NativeProbeBenchmark` reads the full-resolution receiver G-buffer,
-places one sample at each 16x16 tile center and a second sample in every fourth tile, and launches
-64 jittered octahedral directions per sample. The second sample reserves the adaptive budget;
-it is not Phase 2's adaptive placement algorithm. Directions fold into the surface hemisphere.
-Alpha-tested geometry uses the existing acceptance rules. Closest-hit evaluates the hit material
-and queries the cache without exact-lighting fallback; misses contribute zero to the diagnostic.
-The result buffer stores one RGBA value per ray slot and does not feed scene lighting.
-
-At 3840x2160 this is 40,500 probes and 2,592,000 ray slots, with a 39.55 MiB result buffer.
-Background receivers skip tracing, so the slot count is not a measured traversal count. Captures
-report `nativeProbeBenchmark`, `nativeProbeRaySlots` and `radianceCacheCapacity`; the gate rejects
-a launch in which the cache or benchmark was unavailable. Both 32-bit and 64-bit key shaders build;
-the RTX 5080 launches the 64-bit variant.
-
-Run the reproducible gate with:
-
-```powershell
-build/venv/Scripts/python.exe tools/native_gi_probe_gate.py `
-  --setup build/checks/native-gi/baseline/hardware/native/nsight/setup.zenrender `
-  --output build/checks/native-gi/probe-gate
-```
-
-The runner uses canonical ZenApp, an explicit derived setup, a validation-enabled launch, and
-repeated base-clock captures through `tools/profile_hybrid_gi.py`. It retains commands, hashes,
-actual rendering/presentation state, final cache capacity and timing summaries. The retained
-per-pixel path runs at half resolution to leave memory for both RT pipelines; **probe receivers
-and placement still use the full 4K G-buffer**. Whole-frame times include that retained renderer
-and cannot be compared with the planned 15.3 ms cached-GI frame. No 4K/60 fps claim is made.
+**Phase 0 probe benchmark (removed 2026-12-03).** `nativeProbeBenchmark` traced 64 jittered octahedral directions
+from one sample at each 16x16 tile centre and a second sample in every fourth tile, reading only the rejected hit cache
+at each hit (misses stayed dark). At 3840x2160 that is 40,500 probes and 2,592,000 ray slots. Its gate runner was
+`tools/native_gi_probe_gate.py`. The benchmark, the runner and the hit cache it read were removed with the cleanup to
+two GI methods; the [Phase 2 record](GIRefinementPlan.md#phase-2-record-2026-11-14) summarizes both, and the code is
+in the local checkpoint commit e4898fe7. The measurements below are historical.
 
 Initial captures in `build/checks/native-gi/phase0-probes` measured 1.1480 and 1.1495 ms, but
 also selected cached shading for the per-pixel path and shrank the cache under memory pressure.

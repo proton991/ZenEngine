@@ -444,12 +444,12 @@ resolved method and tracing tier. Editing a configuration control switches to **
 Lighting content (diffuse and specular GI, intensity, light sources, reflections, cast shadows)
 stays as set in either mode.
 
-- **Method** lists every method: per-pixel, per-pixel ReSTIR, per-pixel with world-cache hit
-  shading, both together, and screen probes with the world cache. **All combinations** shows each
-  method against Compute, ray queries and the RT pipeline, marks what this GPU runs and the optimal
-  cell, and selects a combination when clicked. A method the active tier cannot run names its
-  requirement and renders the per-pixel trace.
-- **Tracing**: Automatic, Compute (distance field), hardware ray queries or the hardware RT pipeline.
+- **Method**: screen probes with the world cache, or pixel gather. **All combinations** shows each
+  method against Compute and the RT pipeline, marks what this GPU runs and the optimal cell, and
+  selects a combination when clicked. A method the active tier cannot run names its requirement and
+  renders the per-pixel trace. The other per-pixel methods and hardware ray queries remain only as
+  fallbacks; a configuration that names one still loads and shows it as the current method.
+- **Tracing**: Automatic, Compute (distance field) or the hardware RT pipeline.
 - **Denoiser**: spatiotemporal, temporal only, spatial only or off. Per-pixel methods use the pixel
   denoiser (temporal accumulation, history repair, three à-trous passes and an output stabilizer;
   its individual features are under **Denoiser details**); screen probes filter in probe space.
@@ -464,7 +464,7 @@ The editor reads `Data/engine.cfg` at startup. ZenApp reads the settings saved i
 setup, which records whether they are optimal; setups saved before this option keep their explicit
 configuration. Pass `--gi-config=Data/engine.cfg` to use the editor's startup GI settings, or
 `--gi-preset=optimal` to choose for the GPU. Options such as
-`--gi-method=per-pixel-restir --gi-denoiser=temporal --gi-pixel-resolution-divisor=2` override the
+`--gi-method=pixel-gather --gi-denoiser=temporal --gi-pixel-resolution-divisor=2` override the
 setup. Use `voxel_gi_enabled=false` or `--gi-enabled=false` for PBR.
 
 Local detail volumes preserve smaller openings around lamps. Cold scene activation shows

@@ -562,7 +562,7 @@ a complete two-dimensional Sobol net within a held block. Current-tile indexing 
 during reprojection. The retained variant follows the anchor's birth tile. The mean spectral power in the
 first two spatial frequency rings was 0.0048× the higher-frequency mean. Temporal bins 1–8 were 0.0314× bins
 9–32. These are properties of the scalar mask. Per-probe ray proposals and projection still determine image error.
-[Mask generator](../../tools/gi_probe_stbn.py) · [Wolfe et al., EGSR 2022](https://research.nvidia.com/publication/2022-07_spatiotemporal-blue-noise-masks)
+Mask generator `tools/gi_probe_stbn.py` (removed with the tile modes on 2026-12-03) · [Wolfe et al., EGSR 2022](https://research.nvidia.com/publication/2022-07_spatiotemporal-blue-noise-masks)
 
 | STBN experiment | Age 0–7 RMS / anchor, frames 520 / 524 | Age 8–31 RMS / anchor | Mean held temporal deviation, levels |
 |---|---:|---:|---:|

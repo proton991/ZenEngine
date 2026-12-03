@@ -86,7 +86,7 @@ validation:
 - with and without ReSTIR.
 
 All passed with no descriptor or validation errors. That shows the variants run; it is not quality
-evidence for them. See [the cache ledger review](RadianceCache.md#review-2026-11-14).
+evidence for them. See [the Phase 2 record](../GIRefinementPlan.md#phase-2-record-2026-11-14).
 
 ### Phase 1 qualification (2026-11-14)
 
@@ -461,7 +461,7 @@ The accepted-baseline manifest comparison is in
 `build/checks/gi-refinement-phase0/accepted-module-comparison-final.json`: non-count, non-capture production
 modules were byte-identical after variant isolation. This is shader evidence, not an assertion of
 an unrun 4K image comparison against the old executable. The previous executable was not copied.
-See the [cache ledger](RadianceCache.md) for Phase 2 and its remaining gates.
+See the [Phase 2 record](../GIRefinementPlan.md#phase-2-record-2026-11-14) for the removed Phase 2 cache.
 
 Implementation and acceptance follow [the hardening plan](../RenderPipelineHardeningPlan.md).
 The renderer has not yet switched denoisers. Phase 0 records the existing SVGF chain before

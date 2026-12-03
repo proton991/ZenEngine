@@ -1,3 +1,4 @@
+#include "Utils/Errors.h"
 #include "Graphics/RenderCore/V2/VoxelGISettings.h"
 #include "Graphics/RenderCore/V2/RenderConfig.h"
 #include <spdlog/fmt/fmt.h>
@@ -19,7 +20,9 @@ const char* const kTracingNames[]     = {"auto", "compute", "ray-queries", "rt-p
 const char* const kDenoiserNames[]    = {"spatiotemporal", "temporal", "spatial", "off"};
 const char* const kShadowNames[]      = {"maps", "ray-traced", "ray-traced-reuse"};
 const char* const kProbeCacheNames[]  = {"off", "guide", "farField"};
-const char* const kPresetNames[]      = {"custom", "low", "medium", "high", "ultra", "native", "balanced", "optimal"};
+const char* const kPresetNames[]      = {"custom", "optimal"};
+// Presets removed on 2026-12-03. A config that still names one loads as custom.
+const char* const kRemovedPresetNames[] = {"low", "medium", "high", "ultra", "native", "balanced"};
 
 // These controls can retain different values on the hardware gather and its per-pixel fallback.
 #define ZEN_PIXEL_OPTION(name, values)          \
@@ -29,9 +32,11 @@ const char* const kPresetNames[]      = {"custom", "low", "medium", "high", "ult
     }
 constexpr GIConfigOption kOptions[] = {
     {"voxel_gi_enabled", "true|false", false},
-    {"voxel_gi_preset", "optimal|custom|balanced|native|low|medium|high|ultra", false},
-    {"voxel_gi_method", "per-pixel|per-pixel-restir|per-pixel-cache|per-pixel-restir-cache|screen-probes|pixel-gather", true},
-    {"voxel_gi_tracing", "auto|compute|ray-queries|rt-pipeline", true},
+    {"voxel_gi_preset", "optimal|custom", false},
+    // Help lists only the offered methods and tiers (IsGIMethodOffered, IsGITracingOffered); configs and arguments still
+    // accept the others, so a saved fallback configuration loads.
+    {"voxel_gi_method", "screen-probes|pixel-gather", true},
+    {"voxel_gi_tracing", "auto|compute|rt-pipeline", true},
     {"voxel_gi_fallback_ray_provider", "auto|voxel|hardware", true},
     {"voxel_gi_fallback_ray_tracing_pipeline", "true|false", true},
     {"voxel_gi_fallback_rt_shadows", "true|false", true},
@@ -88,19 +93,20 @@ constexpr GIConfigOption kOptions[] = {
 
 #undef ZEN_PIXEL_OPTION
 
-// Lower-level and older keys that also choose the configuration. Present in a config, they turn the
-// optimal configuration off like the table's configuration options. UpdateGIConfigText replaces them.
-const char* const kLegacyConfigurationKeys[] = {
-    "voxel_gi_mode",   "voxel_gi_backend",       "voxel_gi_ray_provider",         "voxel_gi_ray_tracing_pipeline",
-    "voxel_gi_restir", "voxel_gi_screen_probes", "voxel_gi_world_radiance_cache", "voxel_gi_temporal",
-    "voxel_gi_filter", "voxel_gi_rt_shadows",    "voxel_gi_native_shadow_reuse",  "voxel_gi_shadow_reuse",
-    "voxel_gi_samples"};
-
-// Options that no longer change anything. Configs and ZenApp arguments that still set one load: LoadVoxelGISettings
-// validates the value and ignores it, and UpdateGIConfigText drops the line. Help and saved configs omit them.
-constexpr GIConfigOption kRemovedOptions[] = {
-    {"voxel_gi_history_response", "local|global", false},
-};
+// Lower-level keys that the table's options set together (the fallback controls are read through them). Present in a
+// config, they turn the optimal configuration off like the table's configuration options. UpdateGIConfigText replaces
+// them.
+const char* const kLowerLevelConfigurationKeys[] = {"voxel_gi_ray_provider",
+                                                    "voxel_gi_ray_tracing_pipeline",
+                                                    "voxel_gi_restir",
+                                                    "voxel_gi_screen_probes",
+                                                    "voxel_gi_world_radiance_cache",
+                                                    "voxel_gi_temporal",
+                                                    "voxel_gi_filter",
+                                                    "voxel_gi_rt_shadows",
+                                                    "voxel_gi_native_shadow_reuse",
+                                                    "voxel_gi_shadow_reuse",
+                                                    "voxel_gi_samples"};
 
 bool HasOptionKey(std::span<const GIConfigOption> options, std::string_view key)
 {
@@ -151,33 +157,12 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
     optimal.cone.samplingPhase = settings.cone.samplingPhase;
     // Setup-only probe experiments survive the optimal configuration. The world-cache seed is a configuration key:
     // enabling it makes the settings custom, so a saved engine.cfg keeps it.
-    optimal.cone.probeCacheRefine      = settings.cone.probeCacheRefine;
-    optimal.cone.probeCachePrefetch    = settings.cone.probeCachePrefetch;
-    optimal.cone.probeCacheMatureMix   = settings.cone.probeCacheMatureMix;
-    optimal.cone.probeRadianceCache    = settings.cone.probeRadianceCache;
-    optimal.cone.probeSamplingPattern  = settings.cone.probeSamplingPattern;
-    optimal.cone.probePlacement        = settings.cone.probePlacement;
-    optimal.cone.probeJitterIndex      = settings.cone.probeJitterIndex;
-    optimal.cone.probeNearField        = settings.cone.probeNearField;
-    optimal.cone.nearFieldSpacing      = settings.cone.nearFieldSpacing;
-    optimal.cone.probeSpatialFilter    = settings.cone.probeSpatialFilter;
-    optimal.cone.probeGatherDiagnostic = settings.cone.probeGatherDiagnostic;
-    optimal.cone.probeAnchorOwnership  = settings.cone.probeAnchorOwnership;
-    optimal.cone.probeFilterAnchors    = settings.cone.probeFilterAnchors;
-    optimal.cone.probeStillRecenter    = settings.cone.probeStillRecenter;
-    optimal.cone.probeGatherSlope      = settings.cone.probeGatherSlope;
-    optimal.cone.probeAnchorPersist    = settings.cone.probeAnchorPersist;
-    optimal.cone.probeGatherDedupe     = settings.cone.probeGatherDedupe;
-    optimal.cone.probeAdaptive         = settings.cone.probeAdaptive;
-    optimal.cone.probeStableAnchors    = settings.cone.probeStableAnchors;
-    optimal.cone.probeFilterDirect     = settings.cone.probeFilterDirect;
-    optimal.cone.probeFilterFast       = settings.cone.probeFilterFast;
-    optimal.cone.probeStableGather     = settings.cone.probeStableGather;
-    optimal.cone.probeAnchorRamp       = settings.cone.probeAnchorRamp;
-    optimal.cone.glossySurfaceHistory  = settings.cone.glossySurfaceHistory;
-    optimal.cone.roughFootprintHistory = settings.cone.roughFootprintHistory;
-    optimal.optimal                    = true;
-    optimal.resolution                 = 128;
+    optimal.cone.probeCacheRefine    = settings.cone.probeCacheRefine;
+    optimal.cone.probeCachePrefetch  = settings.cone.probeCachePrefetch;
+    optimal.cone.probeCacheMatureMix = settings.cone.probeCacheMatureMix;
+    optimal.cone.probeRadianceCache  = settings.cone.probeRadianceCache;
+    optimal.optimal                  = true;
+    optimal.resolution               = 128;
     SetGITracing(optimal.cone, GITracing::Automatic);
     SetGIMethod(optimal.cone, kOptimalMethod);
     optimal.cone.pixelResolutionDivisor = 1;
@@ -462,16 +447,16 @@ bool WritesGIOption(const GIConfigOption& option, const VoxelGIRuntimeSettings& 
 
 bool IsGIConfigKey(std::string_view key)
 {
-    const bool found = std::find(std::begin(kLegacyConfigurationKeys), std::end(kLegacyConfigurationKeys), key)
-                        != std::end(kLegacyConfigurationKeys)
-                    || HasOptionKey(kOptions, key) || HasOptionKey(kRemovedOptions, key);
+    const bool found = std::find(std::begin(kLowerLevelConfigurationKeys), std::end(kLowerLevelConfigurationKeys), key)
+                        != std::end(kLowerLevelConfigurationKeys)
+                    || HasOptionKey(kOptions, key);
     return found;
 }
 
 bool HasConfigurationKey(const platform::ConfigLoader& config)
 {
     bool found = false;
-    for (const char* key : kLegacyConfigurationKeys)
+    for (const char* key : kLowerLevelConfigurationKeys)
     {
         found = found || config.HasKey(key);
     }
@@ -573,6 +558,11 @@ void SetGIMethod(VoxelGISettings& settings, GIMethod method)
         settings.screenProbeGI || gather || method == GIMethod::PixelCache || method == GIMethod::PixelReSTIRCache;
 }
 
+bool IsGIMethodOffered(GIMethod method)
+{
+    return method == GIMethod::ScreenProbes || method == GIMethod::PixelGather;
+}
+
 const char* GetGIMethodName(GIMethod method)
 {
     return kMethodNames[std::min(static_cast<uint32_t>(method), static_cast<uint32_t>(GIMethod::Count) - 1)];
@@ -605,6 +595,11 @@ void SetGITracing(VoxelGISettings& settings, GITracing tracing)
         settings.pixelGatherFallback.rayProvider        = settings.rayProvider;
         settings.pixelGatherFallback.rayTracingPipeline = settings.rayTracingPipeline;
     }
+}
+
+bool IsGITracingOffered(GITracing tracing)
+{
+    return tracing != GITracing::RayQueries && tracing < GITracing::Count;
 }
 
 const char* GetGITracingName(GITracing tracing)
@@ -720,102 +715,17 @@ const char* GetVoxelGIPresetName(VoxelGIPreset preset)
 
 bool ApplyVoxelGIPreset(VoxelGIPreset preset, VoxelGIRuntimeSettings& settings)
 {
-    const bool valid = preset >= VoxelGIPreset::Low && preset <= VoxelGIPreset::Optimal;
-    if (preset == VoxelGIPreset::Optimal)
+    const bool valid = preset == VoxelGIPreset::Optimal;
+    if (valid)
     {
         ApplyOptimalDefaults(settings);
-    }
-    else if (preset == VoxelGIPreset::Balanced)
-    {
-        settings            = {};
-        settings.resolution = 128;
-        SetGITracing(settings.cone, GITracing::Automatic);
-        SetGIMethod(settings.cone, GIMethod::PixelReSTIR);
-        settings.cone.pixelResolutionDivisor = 4;
-        settings.cone.restirSpatialSamples   = 2;
-    }
-    else if (valid)
-    {
-        if (settings.cone.pixelGather)
-        {
-            SetGIMethod(settings.cone, GIMethod::Pixel);
-        }
-        settings.optimal                     = false;
-        settings.resolution                  = preset >= VoxelGIPreset::Ultra ? 256 : preset == VoxelGIPreset::High ? 128 : 64;
-        settings.cone.screenProbeGI          = preset == VoxelGIPreset::Native;
-        settings.cone.restirGI               = false;
-        settings.cone.rayTracingPipeline     = settings.cone.screenProbeGI;
-        settings.cone.worldRadianceCache     = settings.cone.screenProbeGI;
-        settings.cone.worldCacheFeedback     = true;
-        settings.cone.nativeShadowReuse      = true;
-        settings.cone.shadowReuse            = false;
-        settings.cone.nativeProbeBenchmark   = false;
-        settings.cone.radianceCache          = false;
-        settings.cone.pixelResolutionDivisor = settings.cone.screenProbeGI ? 1u : 2u;
-        settings.cone.shadows                = true;
-        settings.cone.rtShadows              = true;
-        settings.cone.rayProvider            = preset == VoxelGIPreset::Low    ? VoxelGISettings::RayProvider::Voxel
-                                             : preset == VoxelGIPreset::Medium ? VoxelGISettings::RayProvider::Auto
-                                                                               : VoxelGISettings::RayProvider::Hardware;
-        // GI without HW RT traces the distance field, including the sky cache; direct shadows use maps.
-        settings.cone.fieldResolution     = 64;
-        settings.cone.samples             = 4;
-        settings.cone.referenceSamples    = 0;
-        settings.cone.referenceTileStride = 1;
-        settings.cone.historyFrames       = 32;
-        settings.cone.temporal            = true;
-        settings.cone.filter              = true;
-        // A pass the GI tracing panel switched off comes back on.
-        settings.cone.indirectDiffuse   = true;
-        settings.cone.specularOcclusion = true;
-        settings.cone.reflections =
-            preset == VoxelGIPreset::Low ? VoxelGISettings::Reflections::Off : VoxelGISettings::Reflections::On;
-        settings.shadowMapResolution = 1024;
     }
     return valid;
 }
 
 VoxelGIPreset GetVoxelGIPreset(const VoxelGIRuntimeSettings& settings)
 {
-    const VoxelGISettings& cone   = settings.cone;
-    VoxelGIPreset          preset = VoxelGIPreset::Custom;
-    VoxelGIRuntimeSettings balanced;
-    ApplyVoxelGIPreset(VoxelGIPreset::Balanced, balanced);
-    balanced.cone.rayProvider = cone.rayProvider;
-    if (IsOptimalVoxelGIConfiguration(settings))
-    {
-        preset = VoxelGIPreset::Optimal;
-    }
-    else if (settings == balanced)
-    {
-        preset = VoxelGIPreset::Balanced;
-    }
-    else if ((cone.screenProbeGI || (cone.pixelResolutionDivisor == 2 && !cone.restirGI)) && cone.samples == 4
-             && cone.referenceSamples == 0 && cone.historyFrames == 32 && cone.temporal && cone.filter && cone.indirectDiffuse
-             && cone.specularOcclusion && cone.shadows && cone.rtShadows && settings.shadowMapResolution == 1024
-             && cone.fieldResolution == 64 && !cone.shadowReuse)
-    {
-        if (cone.screenProbeGI)
-        {
-            if (settings.resolution == 256 && cone.rayTracingPipeline && cone.worldCacheFeedback && cone.worldRadianceCache
-                && cone.reflections == VoxelGISettings::Reflections::On)
-            {
-                preset = VoxelGIPreset::Native;
-            }
-        }
-        else if (settings.resolution == 64 && cone.reflections == VoxelGISettings::Reflections::Off)
-        {
-            preset = VoxelGIPreset::Low;
-        }
-        else if (cone.reflections == VoxelGISettings::Reflections::On)
-        {
-            preset = settings.resolution == 64  ? VoxelGIPreset::Medium
-                   : settings.resolution == 128 ? VoxelGIPreset::High
-                   : settings.resolution == 256 ? VoxelGIPreset::Ultra
-                                                : VoxelGIPreset::Custom;
-        }
-    }
-    return preset;
+    return IsOptimalVoxelGIConfiguration(settings) ? VoxelGIPreset::Optimal : VoxelGIPreset::Custom;
 }
 
 const char* ResolveVoxelGIAutomaticProvider(VoxelGIRuntimeSettings& settings, const RHIGPUInfo& gpu)
@@ -934,32 +844,23 @@ bool LoadVoxelGIRuntimeSettings(const platform::ConfigLoader& config,
 {
     VoxelGIRuntimeSettings settings = inherited != nullptr ? *inherited : VoxelGIRuntimeSettings{};
 
-    // "custom" applies no preset: keys absent from the configuration keep the built-in or inherited values.
-    // Any other name must be a preset, so a typo is rejected rather than read as custom.
-    const std::string presetName  = config.GetString("voxel_gi_preset", inherited != nullptr ? "custom" : "optimal");
-    bool              presetValid = presetName == GetVoxelGIPresetName(VoxelGIPreset::Custom);
+    // "custom" applies no preset: keys absent from the configuration keep the built-in or inherited values. A removed
+    // preset's name loads as custom. Any other name must be "optimal", so a typo is rejected rather than read as custom.
+    const std::string presetName = config.GetString("voxel_gi_preset", inherited != nullptr ? "custom" : "optimal");
+    const bool        removedPreset =
+        std::find(std::begin(kRemovedPresetNames), std::end(kRemovedPresetNames), presetName) != std::end(kRemovedPresetNames);
+    bool presetValid = presetName == GetVoxelGIPresetName(VoxelGIPreset::Custom) || removedPreset;
+    if (removedPreset)
+    {
+        LOGW("voxel_gi_preset={} was removed; the configuration loads as custom", presetName);
+    }
     if (presetValid && config.HasKey("voxel_gi_preset"))
     {
         settings.optimal = false;
     }
-    for (uint32_t index = 1; index <= static_cast<uint32_t>(VoxelGIPreset::Optimal); ++index)
+    if (presetName == GetVoxelGIPresetName(VoxelGIPreset::Optimal))
     {
-        if (presetName == GetVoxelGIPresetName(static_cast<VoxelGIPreset>(index)))
-        {
-            presetValid = ApplyVoxelGIPreset(static_cast<VoxelGIPreset>(index), settings);
-        }
-    }
-
-    if (config.HasKey("voxel_gi_mode"))
-    {
-        // Older name of voxel_gi_method, whose screen probes also selected the RT pipeline.
-        const std::string mode             = config.GetString("voxel_gi_mode", "");
-        const bool        legacyPixelMode  = mode == "pixel" || mode == "restir";
-        presetValid                       &= mode == "per-pixel" || mode == "screen-probes" || legacyPixelMode;
-        SetGIMethod(settings.cone, mode == "screen-probes" ? GIMethod::ScreenProbes
-                                   : mode == "restir"      ? GIMethod::PixelReSTIR
-                                                           : GIMethod::Pixel);
-        settings.cone.rayTracingPipeline = true;
+        presetValid = ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings);
     }
 
     GIMethod method = GetGIMethod(settings.cone);
@@ -1059,15 +960,9 @@ const GIConfigOption* FindOptionArgument(std::span<const GIConfigOption> options
 }
 } // namespace
 
-// A removed option's argument is still accepted; its value reaches LoadVoxelGISettings, which ignores it.
 const GIConfigOption* FindGIConfigArgument(std::string_view name)
 {
-    const GIConfigOption* found = FindOptionArgument(kOptions, name);
-    if (found == nullptr)
-    {
-        found = FindOptionArgument(kRemovedOptions, name);
-    }
-    return found;
+    return FindOptionArgument(kOptions, name);
 }
 
 std::string FormatGIConfig(const VoxelGIRuntimeSettings& settings, bool enabled)

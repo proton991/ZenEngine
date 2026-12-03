@@ -1,6 +1,7 @@
 #include "ImGui/LightingBackendControls.h"
 #include "imgui.h"
 #include <algorithm>
+#include <iterator>
 #include <string>
 
 namespace zen::ui
@@ -21,8 +22,9 @@ const char* const kMethodLabels[]   = {"Per-pixel",
 const char* const kTracingLabels[]  = {"Automatic", "Compute (distance field)", "Hardware ray queries", "Hardware RT pipeline"};
 const char* const kDenoiserLabels[] = {"Spatiotemporal", "Temporal only", "Spatial only", "Off"};
 const char* const kShadowLabels[]   = {"Shadow maps", "Ray traced", "Ray traced with reuse"};
-const char* const kTierHeaders[]    = {"Compute", "Ray queries", "RT pipeline"};
-const GITracing   kTiers[]          = {GITracing::Compute, GITracing::RayQueries, GITracing::RayTracingPipeline};
+// The tiers offered for a method; ray queries remain only as a fallback (rc::IsGITracingOffered).
+const char* const kTierHeaders[] = {"Compute", "RT pipeline"};
+const GITracing   kTiers[]       = {GITracing::Compute, GITracing::RayTracingPipeline};
 
 struct GIChanges
 {
@@ -54,22 +56,13 @@ GITracing GetActiveTier(const rc::VoxelGIRuntimeSettings& effective)
     return tracing == GITracing::Automatic ? GITracing::Compute : tracing;
 }
 
-// Keep the active tier when it supports the method, then try the available hardware tiers.
+// Keep the active tier when it supports the method, then use the RT pipeline when available, else Compute.
 GITracing GetTierForMethod(GIMethod method, GITracing active, const GIControlsContext& context)
 {
     GITracing tier = active;
     if (rc::GetGIMethodUnavailableReason(method, active) != nullptr)
     {
-        tier = GITracing::Compute;
-        if (SupportsTier(GITracing::RayTracingPipeline, context))
-        {
-            tier = GITracing::RayTracingPipeline;
-        }
-        else if (SupportsTier(GITracing::RayQueries, context)
-                 && rc::GetGIMethodUnavailableReason(method, GITracing::RayQueries) == nullptr)
-        {
-            tier = GITracing::RayQueries;
-        }
+        tier = SupportsTier(GITracing::RayTracingPipeline, context) ? GITracing::RayTracingPipeline : GITracing::Compute;
     }
     return tier;
 }
@@ -131,10 +124,14 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
     {
         for (uint32_t index = 0; index < static_cast<uint32_t>(GIMethod::Count); ++index)
         {
-            const GIMethod    candidate = static_cast<GIMethod>(index);
-            const char*       reason    = rc::GetGIMethodUnavailableReason(candidate, active);
-            const std::string label     = reason == nullptr ? std::string(GetGIMethodLabel(candidate))
-                                                            : std::string(GetGIMethodLabel(candidate)) + " (switches tracing)";
+            const GIMethod candidate = static_cast<GIMethod>(index);
+            if (!rc::IsGIMethodOffered(candidate))
+            {
+                continue;
+            }
+            const char*       reason = rc::GetGIMethodUnavailableReason(candidate, active);
+            const std::string label  = reason == nullptr ? std::string(GetGIMethodLabel(candidate))
+                                                         : std::string(GetGIMethodLabel(candidate)) + " (switches tracing)";
             if (ImGui::Selectable(label.c_str(), candidate == method))
             {
                 rc::SetGIMethod(cone, candidate);
@@ -158,7 +155,11 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
         for (uint32_t index = 0; index < static_cast<uint32_t>(GITracing::Count); ++index)
         {
             const GITracing candidate = static_cast<GITracing>(index);
-            const bool      supported = SupportsTier(candidate, context);
+            if (!rc::IsGITracingOffered(candidate))
+            {
+                continue;
+            }
+            const bool supported = SupportsTier(candidate, context);
             if (ImGui::Selectable(GetGITracingLabel(candidate), candidate == tracing,
                                   supported ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled))
             {
@@ -237,7 +238,7 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
     }
 }
 
-// Every method against every tracing tier, with what this GPU runs and the optimal choice.
+// Every offered method against every offered tracing tier, with what this GPU runs and the optimal choice.
 void DrawCombinations(rc::VoxelGISettings& cone, GITracing active, const GIControlsContext& context, GIChanges& changes)
 {
     if (ImGui::TreeNodeEx("All combinations", ImGuiTreeNodeFlags_DefaultOpen))
@@ -245,7 +246,8 @@ void DrawCombinations(rc::VoxelGISettings& cone, GITracing active, const GIContr
         const GITracing optimalTier   = rc::GetOptimalGITracing(context.rayQueries, context.rayTracingPipeline);
         const GIMethod  optimalMethod = rc::GetOptimalGIMethod(optimalTier);
         const GIMethod  method        = rc::GetGIMethod(cone);
-        if (ImGui::BeginTable("GI combinations", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp))
+        if (ImGui::BeginTable("GI combinations", 1 + static_cast<int>(std::size(kTiers)),
+                              ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp))
         {
             ImGui::TableSetupColumn("Method", ImGuiTableColumnFlags_WidthStretch, 2.8f);
             for (const char* header : kTierHeaders)
@@ -256,6 +258,10 @@ void DrawCombinations(rc::VoxelGISettings& cone, GITracing active, const GIContr
             for (uint32_t row = 0; row < static_cast<uint32_t>(GIMethod::Count); ++row)
             {
                 const GIMethod candidate = static_cast<GIMethod>(row);
+                if (!rc::IsGIMethodOffered(candidate))
+                {
+                    continue;
+                }
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(GetGIMethodLabel(candidate));

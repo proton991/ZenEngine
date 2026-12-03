@@ -119,8 +119,8 @@ def main():
     # runs at half resolution. Screen-probe filtering does not enter this comparison.
     divisor = 2 if args.mode == 'cache' else args.pixel_divisor or 1
     setup['rendering']['gi']['cone'].update(screenProbeGI=args.mode == 'probes', worldRadianceCache=args.world_cache == 1,
-                                            worldCacheFeedback=args.depth == 16, nativeProbeBenchmark=False,
-                                            referenceSamples=0, referenceTileStride=1, pixelResolutionDivisor=divisor)
+                                            worldCacheFeedback=args.depth == 16, referenceSamples=0,
+                                            referenceTileStride=1, pixelResolutionDivisor=divisor)
     dataset = args.output / 'dataset'
     path = dataset / 'frames/view/scene.zenrender'
     path.parent.mkdir(parents=True)

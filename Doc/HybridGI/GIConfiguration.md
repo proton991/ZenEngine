@@ -10,9 +10,9 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 | engine.cfg key | ZenApp argument | Panel control | Values |
 |---|---|---|---|
 | `voxel_gi_enabled` | `--gi-enabled` | Enable GI | `true`, `false` |
-| `voxel_gi_preset` | `--gi-preset` | Optimal / Custom | `optimal`, `custom`, older presets |
-| `voxel_gi_method` | `--gi-method` | Method, All combinations | `per-pixel`, `per-pixel-restir`, `per-pixel-cache`, `per-pixel-restir-cache`, `screen-probes`, `pixel-gather` |
-| `voxel_gi_tracing` | `--gi-tracing` | Tracing, All combinations | `auto`, `compute`, `ray-queries`, `rt-pipeline` |
+| `voxel_gi_preset` | `--gi-preset` | Optimal / Custom | `optimal`, `custom` |
+| `voxel_gi_method` | `--gi-method` | Method, All combinations | `screen-probes`, `pixel-gather` ([fallback methods](#fallback-methods-and-the-ray-query-tier) also load) |
+| `voxel_gi_tracing` | `--gi-tracing` | Tracing, All combinations | `auto`, `compute`, `rt-pipeline` (`ray-queries` also loads) |
 | `voxel_gi_pixel_resolution_divisor` | `--gi-pixel-resolution-divisor` | GI resolution | `auto`, `1`, `2`, `4` |
 | `voxel_gi_restir_spatial`, `voxel_gi_restir_spatial_samples` | `--gi-restir-spatial(-samples)` | Spatial reuse, Reuse neighbors | `true`/`false`, `1`–`4` |
 | `voxel_gi_field_resolution`, `voxel_resolution` | `--gi-field-resolution`, `--gi-voxel-resolution` | Compute: distance field cells, material voxels | `32`/`64`, `64`/`128`/`256` |
@@ -27,9 +27,16 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
   and keeps every other line and comment.
 - A test round-trips method × tracing × denoiser × shadow combinations through engine.cfg
   text and through ZenApp arguments (`EveryCombinationRoundTripsThroughEngineConfigAndZenAppArguments`).
-- The older `voxel_gi_mode`, `voxel_gi_restir`, `voxel_gi_temporal`, `voxel_gi_filter`,
-  `voxel_gi_rt_shadows`, `voxel_gi_backend` and similar keys still load in engine.cfg. ZenApp accepts
-  only the table's names.
+- The lower-level keys that the table's options set together (`voxel_gi_ray_provider`, `voxel_gi_restir`,
+  `voxel_gi_temporal`, `voxel_gi_filter`, `voxel_gi_rt_shadows` and six more, `kLowerLevelConfigurationKeys`) still
+  load in engine.cfg, because the pixel-gather fallback controls are read through them. ZenApp accepts only the
+  table's names.
+- **Removed on 2026-12-03:** the presets `low`, `medium`, `high`, `ultra`, `native` and `balanced` (a config or
+  setup naming one loads as custom and logs a warning), and the alias keys `voxel_gi_mode`, `voxel_gi_backend`,
+  `voxel_gi_history_response`, `voxel_gi_compute_traversal`, `voxel_gi_brick_resolution` and
+  `voxel_gi_relax_denoiser` (ignored in engine.cfg; `--gi-history-response` is rejected). `.zenrender` setups that
+  carry the removed GI fields (the hit cache, the probe benchmark and the probe experiments) still load; the fields
+  are ignored (`kRemovedGIFields` in `RuntimeLaunchSettings.cpp`).
 
 ## Optimal configuration
 
@@ -55,7 +62,7 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 | Usable RT pipeline | Screen probes and world cache, RT pipeline, native-resolution gather, spatiotemporal filtering, ray-traced shadows with reuse |
 | Ray queries only or no hardware RT | Screen probes and world cache, compute distance field, native-resolution gather, spatiotemporal filtering, shadow maps |
 
-Forcing `--backend=hardware` on a ray-query-only device selects per-pixel ReSTIR with automatic
+Forcing `--backend=hardware` on a ray-query-only device selects the per-pixel ReSTIR fallback with automatic
 resolution. The world cache supports RT pipelines and compute field traversal. Per-pixel automatic
 resolution keeps at least 540 GI lines when the view is that large (`ResolvePixelResolutionDivisor`).
 
@@ -65,22 +72,34 @@ resolution_divisor=1 denoiser=spatiotemporal shadows=ray-traced-reuse`.
 
 ## Methods and tracing tiers
 
-| Method | Compute | Ray queries | RT pipeline |
-|---|---|---|---|
-| Per-pixel | yes | yes | yes |
-| Per-pixel ReSTIR | no: reuse needs HW RT | yes | yes |
-| Per-pixel + world cache | yes | no: the cache needs the RT pipeline or Compute | yes |
-| Per-pixel ReSTIR + world cache | no | no | yes |
-| Pixel gather | per-pixel cache fallback | per-pixel ReSTIR fallback | per-pixel ReSTIR, world-cache hit shading and gather denoiser |
-| Screen probes + world cache | **optimal without RT pipeline** | no | **optimal** |
+The panel and `ZenApp --help` offer two methods on two tiers (`IsGIMethodOffered`, `IsGITracingOffered`):
 
-When the world cache has zero capacity (including when Vulkan memory-budget reporting is unavailable),
-screen probes fall back to per-pixel GI on the selected tracing tier with automatic pixel resolution.
-The requested method stays selected so probes can resume when the cache is available.
+| Method | Compute | RT pipeline |
+|---|---|---|
+| Screen probes + world cache | **optimal without RT pipeline** | **optimal** |
+| Pixel gather | per-pixel cache fallback | per-pixel ReSTIR, world-cache hit shading and gather denoiser |
 
 An unavailable combination still renders: ReSTIR is skipped and cache methods trace exact hits. The
 panel names the requirement, and its **All combinations** matrix marks what the GPU runs and the
 optimal cell. Selecting a cell sets both the method and the tier.
+
+### Fallback methods and the ray-query tier
+
+The other per-pixel methods and the ray-query tier are not offered, but they remain because the two fallbacks
+run them, and configs and setups that name them still load (the panel shows such a method as the current one):
+
+| Method | Compute | Ray queries | RT pipeline |
+|---|---|---|---|
+| Per-pixel (`per-pixel`) | yes | yes | yes |
+| Per-pixel ReSTIR (`per-pixel-restir`) | no: reuse needs HW RT | yes | yes |
+| Per-pixel + world cache (`per-pixel-cache`) | yes | no: the cache needs the RT pipeline or Compute | yes |
+| Per-pixel ReSTIR + world cache (`per-pixel-restir-cache`) | no | no | yes |
+
+- **Zero-capacity world cache** (including when Vulkan memory-budget reporting is unavailable): screen probes fall
+  back to per-pixel GI on the selected tracing tier with automatic pixel resolution. The requested method stays
+  selected so probes can resume when the cache is available.
+- **Ray-query-only device with forced hardware:** per-pixel ReSTIR on ray queries. Pixel gather there falls back to
+  per-pixel ReSTIR.
 
 **Shadow reuse for per-pixel methods.** The coarse 4x4 visibility grid with exact refinement was
 reachable only from screen probes. The new `shadowReuse` setting applies it to per-pixel methods.
@@ -108,6 +127,70 @@ visibility and shadow reuse. The method uses the selected pixel resolution divis
 | `--gi-traced-specular-sky` | true | Denoise the environment light that reflection rays reach along with their hit radiance. The output keeps the signed difference from the material's unoccluded environment term, as screen probes do, so occluded glossy surfaces stop reflecting the sun. Needs ReSTIR reflections and sky light. |
 
 The [eye-check instructions](ProbeFreeGatherPlan.md#e-the-users-eye-check) include scripted motion for New Sponza.
+
+## Screen-probe junction drift (investigated 2026-12-02)
+
+**The artifact.** Soft dark shading drifts along concave junctions (wall–floor lines, the foot of a bench) while the
+camera turns from a fixed eye. It disappears with Diffuse GI off and starts in the screen probes' gathered diffuse
+light, before the pixel history. It is not solved for screen probes; the [pixel gather](#pixel-gather) traces from
+the receiver instead ([ProbeFreeGatherPlan.md](ProbeFreeGatherPlan.md)).
+
+**What it is.** Every turn frame, the gather redraws the junction band:
+- The change that repeats across sampling phases is 3.5–4.9% RMS per frame at the wall–floor junction and 3.0–5.5%
+  at the bench foot. A still camera gives 0.13–0.18%. Consecutive one-frame changes correlate about −0.5, so each
+  frame draws a new pattern, and the 10-frame pixel history smooths that into the wandering shading.
+- It sits in pixels that gather only from old probe chains: 92% of the band's pixels used only probe histories at
+  least 400 frames old, and those carried 78% of the change. On a noise-free known field the gather changes by only
+  0.4–0.7% per frame there.
+- It follows the gather's total tap weight, which changes by 0.28 RMS per frame on every surface during a turn.
+  Duplicated anchors, mostly an adaptive probe keeping an anchor a base probe holds, come and go. That is harmless on
+  smooth surfaces and redraws the junction band's steep, noisy values.
+
+**Ruled out** (scored against a same-age held view at frame 330): gather interpolation, the probe filter's age
+rules, the history discount when probes are re-placed, the sampling sequence and proposal, world-cache bounce
+feedback and contents, anchor re-placement, adaptive probes, near-field light, the 64-frame sampling-block restart,
+and the filter's tile-index geometry and shared anchors. Never isolated: the screen-space search for each probe's
+junction distance (`ProbeNearSurfaceSample` in `screen_probe_integrate.glsl`).
+
+**Kept in the default path:**
+- **Eight-frame re-centring.** On a still camera, each displaced coplanar anchor returns to its tile centre on one of
+  eight sampling frames chosen by a hash of its slot (`screen_probe_place.comp`), not all on the first stopped frame.
+  The first stopped-frame step of the final image fell from 1.75% / 2.39% to 0.45% / 0.82% (wall–floor / bench
+  foot; still-camera control 0.16% / 0.21%). Four frames left a larger step; 32 settled too slowly. Mid-turn drift is
+  unchanged, and 64 frames into the hold the difference from a held view is slightly larger (3.08% / 3.69% against
+  2.70% / 3.35%).
+- **Youth-scaled junction angle test.** Both probe filters apply Lumen's hit-angle test only while a probe is young
+  (`ProbeHitAngleStrength` in `screen_probe.glsl`). A settled probe's own history outweighs its neighbours; limiting
+  them too removed the light they average at a junction, and the probe's noise wandered there as slow shadows on a
+  still camera.
+
+**Tried and removed on 2026-12-03** (the code is in the local checkpoint commit `e4898fe7`):
+- **Jittered stateless probes** (Lumen-style, re-placed every frame with no probe history; a second, reprojected mode
+  kept probe-space history). They remove the placement dependence: two launches differ by 0.97%, where anchored grid
+  offsets 0 and 4 differ by 1.60% (A/A 0.75%). The still junction band improved (7.8% of pixels drift over 5% in 64
+  frames, against 11–12% anchored), and with a translation cap on the pixel history the walk band matched anchored
+  probes. The wall pan failed (blotch 0.89% against 0.49%), and so did the turn landing: about 20× more bright
+  specks and about +4.7 ms at 4K. A stateless probe's one-frame estimate is about 50% noise in the dark band; wherever
+  the pixel history resets (1.5–4% of pixels during a pan, in both designs) anchored probes show converged history
+  and stateless probes show that estimate. Lumen's full-strength angle test starved one-frame probes (band drift 32%
+  against 11% without it). The reprojected mode lost most of the rough reflections' history and drifted more (54%).
+- **Near-field split** (per-pixel short rays near the receiver, probes carrying only the far field). The drift lies
+  within about 10 cm of the junctions but is carried by far light, so far-only probes still drift; the per-pixel pass
+  was never built.
+- **Stable tap sets** (one holder per anchor, deduplicated taps, ramped new anchors, a filter over projected anchors).
+  The repeatable one-frame change fell from 4.56% to 1.09% (wall–floor) and from 3.18% to 0.30% (bench foot), but the
+  30-frame drift after the pixel history moved only from 3.10% to 2.96%, and the user saw no improvement.
+- The diagnostics used for this work: churn counters, gather diagnostics and the filter switches.
+
+**Measuring it:**
+- Score the per-frame redraw (one-frame change repeated across sampling phases), not frame 330 against a settled
+  view. That score mostly saw probe sampling noise and the age gap between 458- and 700-frame-old probe chains;
+  against a same-age hold it found only about +1.2% in the wall–floor band.
+- Launches with the same `samplingPhase` share sample sequences, so their floors are too low. Use different phases.
+- A warped 20-frame span also measures warp, interpolation error and young history; compare the exact-yaw frame
+  with a settled render instead. A ±45° swing brings junctions in from the screen edge with young history; use ±10°.
+- Debug views are Reinhard-mapped, so bright flicker shows only in the linear final image, and the `.age.f32`
+  capture is the gather's probe age, not the pixel-history age.
 
 ## Historical per-pixel measurements (2026-11-18)
 

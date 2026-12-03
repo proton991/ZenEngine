@@ -1,5 +1,10 @@
 # Hybrid GI P0–P3 implementation record
 
+Current configuration (2026-12-03): the panel and ZenApp offer screen probes and pixel gather, on Compute or the
+RT pipeline. The other per-pixel methods and the ray-query tier remain as fallbacks
+([GI configuration](GIConfiguration.md#methods-and-tracing-tiers)). Some keys named in the dated records below,
+such as `voxel_gi_backend`, have since been removed ([one option list](GIConfiguration.md#one-option-list)).
+
 Current work (2026-11-14) follows the [render pipeline hardening plan](../RenderPipelineHardeningPlan.md).
 [Denoiser measurements and qualification status](Denoiser.md#qualification-status) track the feature removals,
 the ReLAX-style denoiser and Vulkan RT pipelines. Since 2026-11-14 the ReLAX-style `GIDenoise` passes are

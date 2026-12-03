@@ -15,19 +15,6 @@ class WorldRadianceCache;
 struct HybridGIUniformData;
 
 // Per-view probe history. Persistent resources are committed only after successful submission.
-// One frame's anchor churn (ScreenProbeChurnCounts in screen_probe.glsl). base and adaptive: probes whose anchor was
-// kept in the same slot, kept from another slot of the last frame, revived from an older frame, or is new. dropped: last
-// frame's anchors that no probe holds now, base, of those still visible, adaptive, still visible. totals: valid base and
-// adaptive probes, distinct base and adaptive anchors of the last frame.
-struct ProbeChurnCounts
-{
-    glm::uvec4 base{0};
-    glm::uvec4 adaptive{0};
-    glm::uvec4 dropped{0};
-    glm::uvec4 totals{0};
-};
-static_assert(sizeof(ProbeChurnCounts) == 16u * sizeof(uint32_t));
-
 class ScreenProbeGI
 {
 public:
@@ -93,26 +80,16 @@ public:
                     + (m_useSpecular ? (ZEN_SCREEN_PROBE_SPECULAR_TEXELS + 1u) * 8u : 0u)
                     + m_uniforms.layoutInfo.z * sizeof(uint32_t))
                  * ZEN_SCREEN_PROBE_HISTORY_FRAMES
-             + (m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * (48u + kPixelGuideBytes) : 0u)
+             + (m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * (16u + kPixelGuideBytes) : 0u)
              + m_glossy.GetHistoryBytes();
     }
-    // The next recorded frame counts its anchor churn for ReadChurnCounts after it is submitted.
-    void RequestChurnCounts()
-    {
-        m_requestChurn = true;
-    }
-    // Zero unless the last submitted frame counted its churn.
-    ProbeChurnCounts ReadChurnCounts() const;
 
 private:
     static constexpr uint32_t kPixelGuideBytes = 3u * sizeof(uint32_t);
     static_assert(ZEN_SCREEN_PROBE_HISTORY_FRAMES % 2u == 0u);
     struct PixelHistorySide
     {
-        // Sky, bounce and rough reflections (the last blends only for stateless probes), then the second, ten-frame
-        // stage over them that the renderer reads (screen_probe_history.glsl).
-        RHITexture* signals[3]{};
-        RHITexture* smoothed[3]{};
+        RHITexture* diffuse[2]{};
         RHIBuffer*  guide{nullptr};
     };
     bool               AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
@@ -165,10 +142,8 @@ private:
     glm::uvec2       m_extent{0};
     uint32_t         m_current{0};
     uint32_t         m_validHistory{0};
-    // Frames submitted since creation; selects the placement jitter of each frame.
-    uint32_t m_placementFrame{0};
-    bool     m_needsClear{true};
-    bool     m_recorded{false};
+    bool             m_needsClear{true};
+    bool             m_recorded{false};
     // This frame's per-pixel environment sources (RecordSources), when the gather lights them.
     RDGTexture m_sourceVisibility;
     RDGBuffer  m_sourceLights;
@@ -178,10 +153,6 @@ private:
     // and as recorded this frame.
     bool m_pixelHistoryResidual{false};
     bool m_recordedResidual{false};
-    // Anchor churn counters (ScreenProbeChurnCounts), cleared by placement and filled by the temporal pass.
-    RHIBuffer* m_churn{nullptr};
-    RHIBuffer* m_churnReadback{nullptr};
-    bool       m_requestChurn{false}, m_copiedChurn{false}, m_readyChurn{false};
     struct Uniforms
     {
         Mat4       projectionView{1};
@@ -189,23 +160,13 @@ private:
         glm::uvec4 grid{0};
         Vec4       control{0};
         alignas(16) uint32_t spacing{0};
-        uint32_t adaptiveTiles{0};
-        uint32_t residualEnvironment{0};
-        // Probe placement: jitter offset x in bits 0-7, y in bits 8-15; bit 16 re-places probes every frame, bit 17
-        // keeps no probe lighting history; diagnostics: bit 18 skips the diffuse spatial filter, bits 20-23 select a
-        // gather diagnostic; candidates: bit 19 filters by projected anchors, bits 24-25 select anchor ownership, bit 26
-        // keeps anchors on a still camera.
-        uint32_t   placement{0};
-        glm::uvec4 layoutInfo{}; // lighting stride, proposal flags, proposal stride, probe sampling pattern
+        uint32_t   adaptiveTiles{0};
+        uint32_t   residualEnvironment{0};
+        uint32_t   padding{0};
+        glm::uvec4 layoutInfo{}; // lighting stride, proposal flags, proposal stride, unused
         Vec4       environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
         Vec4       orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
-        // Near-field split (ProbeNearFieldRadius in screen_probe.glsl): fixed scene length, on-surface probe spacings,
-        // pixel footprint per unit clip depth, mode (VoxelGISettings::ProbeNearField).
-        Vec4 nearField{0};
-        // Diagnostics of the tap set the gather sees from frame to frame (ProbeGatherDedupe, ProbeAdaptiveMode and
-        // ProbeStableAnchors in screen_probe.glsl); x only.
-        glm::uvec4 diagnostics{0};
     } m_uniforms;
-    static_assert(sizeof(Uniforms) == 352 + 32 * ZEN_SCREEN_PROBE_HISTORY_FRAMES);
+    static_assert(sizeof(Uniforms) == 320 + 32 * ZEN_SCREEN_PROBE_HISTORY_FRAMES);
 };
 } // namespace zen::rc

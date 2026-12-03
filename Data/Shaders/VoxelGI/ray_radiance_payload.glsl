@@ -11,18 +11,12 @@ struct HybridRadiancePayload
     uint material;
     uint seed;
     uint skipNormalMap;
-#ifdef HYBRID_RADIANCE_CACHE
-    float cacheCone;
-#endif
 #ifdef HYBRID_COUNT_RAYS
     uvec4 breakdown;
     uvec4 rays;
     uvec4 candidates;
     uint  primaryFeature;
     uint  lightingFeature;
-#    ifdef HYBRID_RADIANCE_CACHE
-    uvec2 cacheCounts;
-#    endif
 #endif
 };
 #endif

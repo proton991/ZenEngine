@@ -127,25 +127,11 @@ public:
     {
         return m_extent;
     }
-    uint32_t GetRadianceCacheCapacity() const
-    {
-        return m_cacheCapacity;
-    }
-    uint32_t GetNativeProbeRaySlots() const
-    {
-        return m_nativeProbeRaySlots;
-    }
     // The next frame copies the new-probe seed counts, which ReadProbeSeedCounts returns once it is submitted.
     void RequestProbeSeedCounts()
     {
         m_worldCache.RequestSeedCounts();
         m_screenProbes.RequestCacheCounts();
-        m_screenProbes.RequestChurnCounts();
-    }
-    // The anchor churn of the last submitted frame that counted it (ScreenProbeGI::ReadChurnCounts).
-    ProbeChurnCounts ReadProbeChurnCounts() const
-    {
-        return m_screenProbes.ReadChurnCounts();
     }
     glm::uvec4 ReadProbeSeedCounts() const
     {
@@ -210,17 +196,7 @@ private:
     WorldRadianceCache m_worldCache;
     ScreenProbeGI      m_screenProbes;
     bool               m_probePath{false};
-    void               RecordNativeProbeBenchmark(VoxelGIRenderer& voxelGI);
-    uint32_t           m_nativeProbeRaySlots{0};
-    void               RecordRadianceCache(VoxelGIRenderer& voxelGI, bool enabled, bool noGuide);
-    void               BindRadianceCache(RDGPassDescBase& pass) const;
-    void               DestroyRadianceCache();
     void               DestroyPixelHistory();
-    GICacheUniformData m_cacheUniforms;
-    RHIBuffer*         m_cacheBuffers[3]{};
-    uint32_t           m_cacheCapacity{0};
-    bool               m_cacheNeedsClear{true};
-    bool               m_cacheRequested{false};
     bool               PrepareHistory(uint32_t width,
                                       uint32_t height,
                                       bool     reflections,

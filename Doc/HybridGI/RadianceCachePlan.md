@@ -92,8 +92,9 @@ our world cache, so this plan does not adopt it.
   at a point.
 - **Cost at HEAD** (Nsight, 27.3 ms frame): `ScreenProbeSampleHits` 1.41 ms, `TraceHits` 1.21 ms, `ShadeHits`
   2.57 ms and `Proposal` 1.28 ms. About 5.2M probe rays a frame, roughly 1 ns per ray end to end.
-- **Name clash.** `radianceCache` is the rejected 2026-11-14 hit cache ([RadianceCache.md](RadianceCache.md)). The
-  new option is `probeRadianceCache`, with values off / guide / farField.
+- **Name clash.** `radianceCache` was the rejected 2026-11-14 hit cache, removed on 2026-12-03
+  ([Phase 2 record](../GIRefinementPlan.md#phase-2-record-2026-11-14)). The new option is `probeRadianceCache`, with
+  values off / guide / farField.
 
 ## Design
 

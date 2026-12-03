@@ -126,10 +126,6 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                                           "ForwardBackground, SceneLighting, ForwardOpaqueDisplay, ForwardHiZ, ForwardCull, "
                                           "ForwardPrefix, ForwardCullScan, ForwardEmit, ForwardTranslucent, ForwardToneMap";
 
-        std::string cachePasses         = hardwarePasses;
-        cachePasses.insert(cachePasses.find("HybridGuidePrepare"), "GICacheUpdate, GICacheResolve, ");
-        std::string probePasses = cachePasses;
-        probePasses.insert(probePasses.find("HybridGuidePrepare"), "NativeProbeBenchmark, ");
         const std::string nativeGIPasses =
             "WorldCacheResolve, ScreenProbePlacement, ScreenProbeAdaptive, ScreenProbeProposal, "
             "ScreenProbeTrace, ScreenProbeTemporal, ScreenProbeSpatialHorizontal, ScreenProbeSpatial, ScreenProbeSpread, "
@@ -158,40 +154,35 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
         const std::string nativeComputePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, " + fillField + nativeGIPasses
                                               + computePasses.substr(computePasses.find("ForwardBackground"));
         const bool        budgetAvailable     = device->GetGPUMemoryStats().budgetAvailable;
-        for (uint32_t tier = 0; tier < 15; ++tier)
+        for (uint32_t tier = 0; tier < 13; ++tier)
         {
             // A movable light is an ordinary light for GI; the seed record adds the new-probe prior pass.
-            const bool gather          = tier == 14;
-            const bool seeded          = tier == 12;
-            const bool probeCacheGuide = tier == 13;
+            const bool gather          = tier == 12;
+            const bool seeded          = tier == 10;
+            const bool probeCacheGuide = tier == 11;
             if (seeded)
             {
                 light.movable = true;
                 ASSERT_TRUE(fixture.scene->GetLights().Update(lightId, light));
             }
-            const bool noSky           = tier == 10;
-            const bool temporal        = tier != 11;
-            const bool hardware        = tier < 5 || tier >= 9;
-            const bool cache           = tier == 1;
-            const bool probes          = tier == 2;
-            const bool native          = tier == 3 || tier == 4 || tier == 6 || tier == 7 || (tier >= 10 && !gather);
-            const bool pixelWorldCache = tier == 8 || tier == 9 || gather;
-            const bool diffuseOnly     = tier == 3 || tier == 7;
+            const bool noSky           = tier == 8;
+            const bool temporal        = tier != 9;
+            const bool hardware        = tier < 3 || tier >= 7;
+            const bool native          = tier == 1 || tier == 2 || tier == 4 || tier == 5 || (tier >= 8 && !gather);
+            const bool pixelWorldCache = tier == 6 || tier == 7 || gather;
+            const bool diffuseOnly     = tier == 1 || tier == 5;
             SCOPED_TRACE(tier);
             SCOPED_TRACE(hardware ? "HW RT tier" : "Compute tier");
             VoxelGIRuntimeSettings settings = server.GetVoxelGISettings();
             settings.resolution             = 64;
             settings.cone.rayProvider = hardware ? VoxelGISettings::RayProvider::Hardware : VoxelGISettings::RayProvider::Voxel;
-            settings.cone.rayTracingPipeline   = hardware;
-            settings.cone.radianceCache        = cache;
-            settings.cone.nativeProbeBenchmark = probes;
-            settings.cone.worldRadianceCache   = native || pixelWorldCache;
-            settings.cone.screenProbeGI        = native;
-            settings.cone.temporal             = temporal;
-            settings.cone.worldCacheSeed       = seeded;
+            settings.cone.rayTracingPipeline = hardware;
+            settings.cone.worldRadianceCache = native || pixelWorldCache;
+            settings.cone.screenProbeGI      = native;
+            settings.cone.temporal           = temporal;
+            settings.cone.worldCacheSeed     = seeded;
             settings.cone.probeRadianceCache =
                 probeCacheGuide ? VoxelGISettings::ProbeRadianceCache::Guide : VoxelGISettings::ProbeRadianceCache::Off;
-            settings.cone.glossySurfaceHistory   = seeded;
             settings.cone.specularOcclusion      = !diffuseOnly;
             settings.cone.environmentLighting    = !noSky;
             settings.cone.restirGI               = hardware;
@@ -259,12 +250,11 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             {
                 if (temporal)
                 {
-                    // History consumes sky, bounce and specular. Scene lighting reads each history output
-                    // directly unless source composition replaces the sky or GlossyUncovered updates specular.
+                    // Both diffuse signals must go through history before scene lighting samples them. With
+                    // per-pixel sources, the sky reaches scene lighting after the pass that adds them back.
                     const uint32_t composed = hardware && !noSky ? 1u : 0u;
-                    const uint32_t glossy   = diffuseOnly ? 0u : 1u;
-                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeGather", "ScreenProbeHistory"), 3u);
-                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeHistory", "SceneLighting"), 3u - composed - glossy);
+                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeGather", "ScreenProbeHistory"), 2u);
+                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeHistory", "SceneLighting"), 2u - composed);
                     EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeHistory", "ScreenProbeSkySources"), composed);
                     EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeSkySources", "SceneLighting"), composed);
                 }
@@ -288,12 +278,10 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 EXPECT_EQ(second.find("ScreenProbeHistory"), std::string::npos);
                 continue;
             }
-            std::string expected = noSky                     ? nativeWithoutSky
-                                 : native                    ? (hardware ? nativePasses : nativeComputePasses)
-                                 : probes && budgetAvailable ? probePasses
-                                 : cache && budgetAvailable  ? cachePasses
-                                 : hardware                  ? hardwarePasses
-                                                             : computePasses;
+            std::string expected = noSky    ? nativeWithoutSky
+                                 : native   ? (hardware ? nativePasses : nativeComputePasses)
+                                 : hardware ? hardwarePasses
+                                            : computePasses;
             if (pixelWorldCache)
             {
                 if (budgetAvailable)

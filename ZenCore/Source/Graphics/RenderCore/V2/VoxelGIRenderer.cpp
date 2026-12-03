@@ -62,6 +62,16 @@ VoxelGIRenderer::VoxelGIRenderer(RenderDevice* device, VoxelizerBase* voxelizer,
 
 namespace
 {
+// Keys of removed GI options. Older configs still load; each key present is logged and ignored.
+const char* const kRemovedConfigurationKeys[] = {"voxel_gi_mode",
+                                                 "voxel_gi_backend",
+                                                 "voxel_gi_history_response",
+                                                 "voxel_gi_compute_traversal",
+                                                 "voxel_gi_brick_resolution",
+                                                 "voxel_gi_relax_denoiser",
+                                                 "voxel_gi_radiance_cache",
+                                                 "voxel_gi_native_probe_benchmark"};
+
 bool ValidPixelGatherControls(const PixelGatherControls& settings)
 {
     return settings.rayIntensityScale >= 0 && settings.rayIntensityScale <= 65504 && settings.rayIntensityFallback >= 0
@@ -87,17 +97,8 @@ bool ValidateVoxelGISettings(const VoxelGISettings& settings)
         && (settings.referenceSamples == 0 || settings.referenceSamples == 64 || settings.referenceSamples == 256
             || settings.referenceSamples == 1024 || settings.referenceSamples == 4096)
         && (settings.referenceTileStride == 1 || (settings.referenceTileStride == 8 && settings.referenceSamples != 0))
-        && settings.probeRadianceCache <= VoxelGISettings::ProbeRadianceCache::FarField && settings.probeSamplingPattern <= 2u
-        && settings.probePlacement <= VoxelGISettings::ProbePlacement::Reprojected
-        && settings.probeJitterIndex <= VoxelGISettings::kProbeJitterPerFrame && settings.samplingPhase <= 63u
-        && settings.probeNearField <= VoxelGISettings::ProbeNearField::FarNormalized
-        && (settings.nearFieldSpacing == 1 || settings.nearFieldSpacing == 2 || settings.nearFieldSpacing == 4)
-        && settings.probeGatherDiagnostic <= VoxelGISettings::kProbeGatherDiagnostics
-        && settings.probeAnchorOwnership <= VoxelGISettings::ProbeAnchorOwnership::StrictBase
-        && settings.probeGatherSlope <= VoxelGISettings::ProbeGatherSlope::Off
-        && settings.probeAdaptive <= VoxelGISettings::ProbeAdaptive::Stable
-        && settings.probeAnchorRamp <= VoxelGISettings::kProbeAnchorRampFrames && settings.restirSpatialSamples >= 1
-        && settings.restirSpatialSamples <= 4
+        && settings.probeRadianceCache <= VoxelGISettings::ProbeRadianceCache::FarField && settings.samplingPhase <= 63u
+        && settings.restirSpatialSamples >= 1 && settings.restirSpatialSamples <= 4
         && static_cast<uint32_t>(settings.reflections) <= static_cast<uint32_t>(VoxelGISettings::Reflections::On)
         && (settings.fieldResolution == 32 || settings.fieldResolution == 64)
         && (settings.pixelResolutionDivisor == 0 || settings.pixelResolutionDivisor == 1 || settings.pixelResolutionDivisor == 2
@@ -243,47 +244,26 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadBool("voxel_gi_filter", settings.filter);
     valid &= config.ReadBool("voxel_gi_data_driven_anti_lag", settings.dataDrivenAntiLag);
     valid &= config.ReadBool("voxel_gi_young_receiver_samples", settings.youngReceiverSamples);
-    valid &= config.ReadBool("voxel_gi_radiance_cache", settings.radianceCache);
-    valid &= config.ReadBool("voxel_gi_native_probe_benchmark", settings.nativeProbeBenchmark);
     valid &= config.ReadBool("voxel_gi_world_radiance_cache", settings.worldRadianceCache);
     valid &= config.ReadBool("voxel_gi_world_cache_secondary_specular", settings.worldCacheSecondarySpecular);
     valid &= config.ReadBool("voxel_gi_world_cache_feedback", settings.worldCacheFeedback);
-    // Removed: every history keeps a constant window. Older configs still load.
-    const std::string response  = config.GetString("voxel_gi_history_response", "local");
-    valid                      &= response == "local" || response == "global";
-    valid                      &= config.ReadBool("voxel_gi_world_cache_seed", settings.worldCacheSeed);
-    valid                      &= config.ReadNumber("voxel_gi_world_cache_tile_size", settings.worldCacheTileSize);
-    valid                      &= config.ReadNumber("voxel_gi_world_cache_history", settings.worldCacheHistory);
-    valid                      &= config.ReadNumber("voxel_gi_world_cache_unused_frames", settings.worldCacheUnusedFrames);
-    valid                      &= config.ReadBool("voxel_gi_screen_probes", settings.screenProbeGI);
-    valid                      &= config.ReadBool("voxel_gi_native_shadow_reuse", settings.nativeShadowReuse);
-    valid                      &= config.ReadBool("voxel_gi_shadow_reuse", settings.shadowReuse);
-    valid                      &= config.ReadBool("voxel_gi_bicubic_history", settings.bicubicHistory);
-    valid                      &= config.ReadBool("voxel_gi_anti_firefly", settings.antiFirefly);
-    valid                      &= config.ReadBool("voxel_gi_footprint_receivers", settings.footprintReceivers);
-    valid                      &= config.ReadBool("voxel_gi_denoiser_validation", settings.denoiserValidation);
-    if (!config.GetString("voxel_gi_relax_denoiser", "").empty())
-    {
-        LOGI("voxel_gi_relax_denoiser ignored; the GI denoiser no longer has an alternative");
-    }
-    valid                          &= config.ReadBool("voxel_gi_ray_tracing_pipeline", settings.rayTracingPipeline);
-    valid                          &= config.ReadBool("voxel_gi_indirect_diffuse", settings.indirectDiffuse);
-    valid                          &= config.ReadBool("voxel_gi_specular_occlusion", settings.specularOcclusion);
-    const char* defaultReflections  = settings.reflections == VoxelGISettings::Reflections::Off  ? "false"
-                                    : settings.reflections == VoxelGISettings::Reflections::Auto ? "auto"
-                                                                                                 : "true";
-    // Compute GI always traces the distance field. Older configs named the software BVH or occupancy
-    // bricks; both load as the field, and an occupancy resolution does not translate into a field one.
-    const std::string traversal  = config.GetString("voxel_gi_compute_traversal", "field");
-    valid                       &= traversal == "triangles" || traversal == "bricks" || traversal == "field";
-    if (traversal != "field")
-    {
-        LOGI("voxel_gi_compute_traversal={} migrated to the distance field", traversal);
-    }
-    if (!config.GetString("voxel_gi_brick_resolution", "").empty())
-    {
-        LOGI("voxel_gi_brick_resolution ignored; voxel_gi_field_resolution sets the distance field");
-    }
+    valid &= config.ReadBool("voxel_gi_world_cache_seed", settings.worldCacheSeed);
+    valid &= config.ReadNumber("voxel_gi_world_cache_tile_size", settings.worldCacheTileSize);
+    valid &= config.ReadNumber("voxel_gi_world_cache_history", settings.worldCacheHistory);
+    valid &= config.ReadNumber("voxel_gi_world_cache_unused_frames", settings.worldCacheUnusedFrames);
+    valid &= config.ReadBool("voxel_gi_screen_probes", settings.screenProbeGI);
+    valid &= config.ReadBool("voxel_gi_native_shadow_reuse", settings.nativeShadowReuse);
+    valid &= config.ReadBool("voxel_gi_shadow_reuse", settings.shadowReuse);
+    valid &= config.ReadBool("voxel_gi_bicubic_history", settings.bicubicHistory);
+    valid &= config.ReadBool("voxel_gi_anti_firefly", settings.antiFirefly);
+    valid &= config.ReadBool("voxel_gi_footprint_receivers", settings.footprintReceivers);
+    valid &= config.ReadBool("voxel_gi_denoiser_validation", settings.denoiserValidation);
+    valid &= config.ReadBool("voxel_gi_ray_tracing_pipeline", settings.rayTracingPipeline);
+    valid &= config.ReadBool("voxel_gi_indirect_diffuse", settings.indirectDiffuse);
+    valid &= config.ReadBool("voxel_gi_specular_occlusion", settings.specularOcclusion);
+    const char* defaultReflections     = settings.reflections == VoxelGISettings::Reflections::Off  ? "false"
+                                       : settings.reflections == VoxelGISettings::Reflections::Auto ? "auto"
+                                                                                                    : "true";
     valid                             &= config.ReadNumber("voxel_gi_field_resolution", settings.fieldResolution);
     const std::string reflections      = config.GetString("voxel_gi_reflections", defaultReflections);
     valid                             &= reflections == "auto" || reflections == "true" || reflections == "false";
@@ -298,13 +278,12 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     settings.rayProvider               = provider == "hardware" ? VoxelGISettings::RayProvider::Hardware
                                        : provider == "voxel"    ? VoxelGISettings::RayProvider::Voxel
                                                                 : VoxelGISettings::RayProvider::Auto;
-    const std::string backend          = config.GetString("voxel_gi_backend", "");
-    valid                             &= backend.empty() || backend == "auto" || backend == "compute" || backend == "hardware";
-    if (!backend.empty())
+    for (const char* key : kRemovedConfigurationKeys)
     {
-        settings.rayProvider = backend == "auto"    ? VoxelGISettings::RayProvider::Auto
-                             : backend == "compute" ? VoxelGISettings::RayProvider::Voxel
-                                                    : VoxelGISettings::RayProvider::Hardware;
+        if (config.HasKey(key))
+        {
+            LOGI("{} was removed and is ignored", key);
+        }
     }
     valid = valid && ValidateVoxelGISettings(settings);
 

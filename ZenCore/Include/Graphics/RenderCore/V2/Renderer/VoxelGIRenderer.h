@@ -97,111 +97,9 @@ struct VoxelGISettings : PixelGatherControls
     // Pixel GI history/trace resolution divisor; final lighting remains at the view resolution.
     // 1, 2 or 4, or 0 for automatic (ResolvePixelResolutionDivisor). Reference and ray-count diagnostics use 1.
     uint32_t pixelResolutionDivisor{1};
-    bool     restirGI{false};             // HW per-pixel reservoir reuse; opt-in until acceptance measurements pass.
-    uint32_t restirSpatialSamples{4};     // Spatial neighbors per signal, 1..4.
-    bool     radianceCache{false};        // Experimental HW secondary-hit cache; exact shading at zero capacity.
-    bool     nativeProbeBenchmark{false}; // Diagnostic: 64 cache-only rays per 16x16 tile, plus 25% extra probes.
-    bool     worldRadianceCache{false};   // Directional multi-bounce cache; retained pixel GI stays available for comparison.
-    uint32_t probeSamplingPattern{0};     // World anchor, current screen tile, or retained birth tile.
-    // Screen probes keep world anchors and their lighting histories (Anchored), or the grid is re-placed with a
-    // jitter every frame (Doc/HybridGI/ProbeJitterPlan.md): Jittered probes carry no lighting history, as in Lumen,
-    // and the pixel history keeps it; Reprojected probes inherit it from the previous frame's probes around them.
-    enum class ProbePlacement : uint32_t
-    {
-        Anchored,
-        Jittered,
-        Reprojected
-    };
-    ProbePlacement probePlacement{ProbePlacement::Anchored};
-    // A fixed placement offset of the eight-entry jitter sequence (0-7), as Lumen's FixedJitterIndex, for
-    // measurements. kProbeJitterPerFrame cycles through the sequence; anchored probes then keep the tile centre.
-    static constexpr uint32_t kProbeJitterPerFrame = 8u;
-    uint32_t                  probeJitterIndex{kProbeJitterPerFrame};
-    // Diagnostics that split hardware screen probes' diffuse hits at a near-field radius, max(a fixed scene length,
-    // nearFieldSpacing on-surface probe spacings) (Doc/HybridGI/JunctionDriftInvestigation.md, near-field split).
-    // FarOnly and NearOnly drop the other part. FarNormalized keeps the far part divided by the share of the probe's
-    // hemisphere its rays reach past the radius: the probe signal of a per-pixel visibility split, which nothing
-    // scales back per pixel here.
-    enum class ProbeNearField : uint32_t
-    {
-        Off,
-        FarOnly,
-        NearOnly,
-        FarNormalized
-    };
-    ProbeNearField probeNearField{ProbeNearField::Off};
-    uint32_t       nearFieldSpacing{2}; // 1, 2 or 4 on-surface probe spacings.
-    // Diagnostics of the junction drift: probeSpatialFilter off skips the diffuse probes' spatial filter (reflections
-    // keep theirs); probeGatherDiagnostic replaces the probe age the gather records (the capture's .age.f32) with one
-    // gather quantity (ProbeGatherDiagnostic in screen_probe_gather.glsl).
-    bool                      probeSpatialFilter{true};
-    static constexpr uint32_t kProbeGatherDiagnostics = 12u;
-    uint32_t                  probeGatherDiagnostic{0};
-    // Junction-drift candidates (Doc/HybridGI/JunctionDriftInvestigation.md, carrier checks), opt-in until measured.
-    // probeAnchorOwnership: a base probe keeps a predecessor's anchor only if it owns it, so two tiles cannot keep one
-    // anchor. Strict: the anchor projects into the tile. Surface: the tile's centre is the nearest among the tiles
-    // around the anchor whose receivers lie on the anchor's surface, so an anchor beside a junction keeps an owner.
-    // Adaptive probes then never keep an anchor a base probe holds; StrictBase leaves adaptive probes as they are.
-    enum class ProbeAnchorOwnership : uint32_t
-    {
-        Off,
-        Strict,
-        Surface,
-        StrictBase
-    };
-    ProbeAnchorOwnership probeAnchorOwnership{ProbeAnchorOwnership::Off};
-    // The diffuse filter's kernel and slope fit measure neighbours by their projected anchors, not by tile index.
-    bool probeFilterAnchors{false};
-    // Anchors on a still camera return to their tile centres (off: they stay where the last motion left them).
-    bool probeStillRecenter{true};
-    // Diagnostics of the junction band's per-frame redraw (Doc/HybridGI/JunctionDriftInvestigation.md).
-    // probeGatherSlope: the gather's slope correction at its measured confidence (Measured), at full strength (Full) or
-    // none (Off). probeAnchorPersist: a probe that would be re-placed or start fresh keeps instead the nearest anchor of
-    // another surface or orientation that is still visible, within keeping reach and in its tile (adaptive probes: one
-    // no base probe holds), so an anchor beside a junction keeps a probe when its tile's centre crosses the junction.
-    // With probeAnchorOwnership Strict as well, every anchor is kept by at most one base probe.
-    enum class ProbeGatherSlope : uint32_t
-    {
-        Measured,
-        Full,
-        Off
-    };
-    ProbeGatherSlope probeGatherSlope{ProbeGatherSlope::Measured};
-    bool             probeAnchorPersist{false};
-    // Diagnostics of the tap set the gather sees from frame to frame. probeGatherDedupe: the gather and the diffuse
-    // filter count an anchor that several probes hold once, through the probe with the lowest index. probeAdaptive:
-    // adaptive probes placed by support deficit (Deficit), none (Off), or Stable: an adaptive probe keeps last frame's
-    // anchor while it is visible, in its tiles and held by no base probe; otherwise it never keeps one a base probe
-    // holds, and it is placed only where half its receiver's support is missing. probeStableAnchors: every anchor stays
-    // with one probe while the camera rotates. A base probe keeps the highest-ranked anchor (oldest chain, then a hash)
-    // that projects into its tile, on any surface; an adaptive probe the highest-ranked one in its tiles that no base
-    // probe holds; a group without one takes the overflow of the group below or above. Anchors are neither re-centred
-    // nor revived from older frames, a tile without an anchor stays empty while one lies within 1.5 spacings of its
-    // receiver, and new adaptive probes go only into holes among the last frame's anchors. All of this applies while the
-    // view moves; a still view keeps the rules without the switch, so it settles to the same probes.
-    bool probeGatherDedupe{false};
-    enum class ProbeAdaptive : uint32_t
-    {
-        Deficit,
-        Off,
-        Stable
-    };
-    ProbeAdaptive probeAdaptive{ProbeAdaptive::Deficit};
-    bool          probeStableAnchors{false};
-    // probeFilterDirect: the diffuse filter becomes one two-dimensional pass over the anchors within three spacings of a
-    // probe's anchor, weighted by projected distance, so with probeGatherDedupe it does not depend on which slots hold
-    // the anchors (the reference form). probeFilterFast: the same only for probes whose radius is within three
-    // spacings, over a window sized to the radius; younger probes keep the separable passes (probeFilterDirect wins
-    // when both are on). probeAnchorRamp: a new anchor's weight in the gather and the filter rises over this many
-    // frames (0: off; at most kProbeAnchorRampFrames). probeStableGather turns on the whole candidate:
-    // probeStableAnchors, probeGatherDedupe, probeFilterFast unless probeFilterDirect is on, and probeAnchorRamp
-    // kProbeStableGatherRamp unless set.
-    bool                      probeFilterDirect{false};
-    bool                      probeFilterFast{false};
-    bool                      probeStableGather{false};
-    static constexpr uint32_t kProbeStableGatherRamp = 8u;
-    static constexpr uint32_t kProbeAnchorRampFrames = 32u;
-    uint32_t                  probeAnchorRamp{0};
+    bool     restirGI{false};           // HW per-pixel reservoir reuse; opt-in until acceptance measurements pass.
+    uint32_t restirSpatialSamples{4};   // Spatial neighbors per signal, 1..4.
+    bool     worldRadianceCache{false}; // Directional multi-bounce cache; retained pixel GI stays available for comparison.
     enum class ProbeRadianceCache : uint32_t
     {
         Off,
@@ -212,8 +110,6 @@ struct VoxelGISettings : PixelGatherControls
     bool               probeCachePrefetch{false};  // Warm spare probe slots at occupied off-screen world-cache vertices.
     bool               probeCacheMatureMix{false}; // Include the cache in the proposal of a fully supported probe.
     ProbeRadianceCache probeRadianceCache{ProbeRadianceCache::Off};
-    bool               glossySurfaceHistory{false};
-    bool               roughFootprintHistory{false};
     uint32_t           worldCacheTileSize{8};
     // Resolves a cell's indirect running mean keeps. Lumen keeps 16 (MaxFramesAccumulated); 8 drains light that
     // circulates between cells twice as fast after a large edit, with no measured image flicker cost

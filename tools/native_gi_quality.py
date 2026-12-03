@@ -158,7 +158,7 @@ def main():
         # the explicit setup policy, including when comparing a frozen baseline.
         setup['rendering']['gi']['asyncCompute'] = source['rendering']['gi']['asyncCompute']
         setup['rendering']['gi']['cone'].update(screenProbeGI=name == 'native', worldRadianceCache=name != 'retained',
-                                               worldCacheFeedback=True, nativeProbeBenchmark=False, radianceCache=False)
+                                               worldCacheFeedback=True)
         if args.reflections_only:
             setup['rendering']['gi']['cone'].update(indirectDiffuse=False, specularOcclusion=True, reflections=2,
                 worldCacheFeedback=False, nativeShadowReuse=False, environmentLighting=False)

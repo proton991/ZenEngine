@@ -6,11 +6,9 @@
 #include "Graphics/RenderCore/V2/RenderScene.h"
 #include "Graphics/RenderCore/V2/VoxelResourcePlanning.h"
 #include "Graphics/Shared/EnvironmentSampling.h"
-#include <cstring>
 
 namespace zen::rc
 {
-#include "ScreenProbeBlueNoise.inl"
 static uint64_t ProbeTraceBytesPerProbe(bool useSpecular)
 {
     return ZEN_SCREEN_PROBE_RAYS * 8u * sizeof(float)
@@ -20,74 +18,6 @@ static uint64_t ProbeTraceBytesPerProbe(bool useSpecular)
 static uint32_t HitBatchesPerProbe(bool useSpecular)
 {
     return useSpecular ? ZEN_SCREEN_PROBE_MAX_BATCHES : ZEN_SCREEN_PROBE_DIFFUSE_BATCHES;
-}
-
-// Lumen's placement jitter (GetScreenTileJitter): the eight-point Hammersley set scaled to the tile, so that the
-// eight offsets cover every row and column of an eight-pixel tile once.
-static glm::uvec2 ProbeJitterOffset(uint32_t index, uint32_t spacing)
-{
-    const uint32_t reversed = ((index & 1u) << 2u) | (index & 2u) | ((index & 4u) >> 2u);
-    return glm::uvec2(index * spacing / 8u, reversed * spacing / 8u);
-}
-
-// The placement word of uScreenProbeData: this frame's offset within each tile, whether probes are re-placed every
-// frame, and whether they carry no lighting history. Anchored probes keep the tile centre unless a fixed jitter index
-// places the whole grid for a measurement. Bit 18 skips the diffuse spatial filter and bits 20-23 select a gather
-// diagnostic (VoxelGISettings::probeSpatialFilter, probeGatherDiagnostic). The junction-drift candidates: bit 19
-// filters by projected anchors, bits 24-25 select anchor ownership and bit 26 keeps anchors on a still camera
-// (probeFilterAnchors, probeAnchorOwnership, probeStillRecenter). Redraw diagnostics: bits 27-28 select the gather's
-// slope correction and bit 29 keeps anchors of another orientation (probeGatherSlope, probeAnchorPersist).
-static uint32_t ProbePlacementWord(const VoxelGISettings& settings, uint32_t frame, uint32_t spacing)
-{
-    const bool       stateless = settings.probePlacement == VoxelGISettings::ProbePlacement::Jittered;
-    const bool       jittered  = stateless || settings.probePlacement == VoxelGISettings::ProbePlacement::Reprojected;
-    const bool       fixed     = settings.probeJitterIndex < VoxelGISettings::kProbeJitterPerFrame;
-    const glm::uvec2 offset    = fixed    ? ProbeJitterOffset(settings.probeJitterIndex, spacing)
-                               : jittered ? ProbeJitterOffset(frame % 8u, spacing)
-                                          : glm::uvec2(spacing / 2u);
-    return offset.x | (offset.y << 8u) | (jittered ? 0x10000u : 0u) | (stateless ? 0x20000u : 0u)
-         | (settings.probeSpatialFilter ? 0u : 0x40000u) | (settings.probeFilterAnchors ? 0x80000u : 0u)
-         | (settings.probeGatherDiagnostic << 20u) | (static_cast<uint32_t>(settings.probeAnchorOwnership) << 24u)
-         | (settings.probeStillRecenter ? 0u : 0x4000000u) | (static_cast<uint32_t>(settings.probeGatherSlope) << 27u)
-         | (settings.probeAnchorPersist ? 0x20000000u : 0u);
-}
-
-// uScreenProbeData.diagnostics.x: diagnostics of the tap set the gather sees from frame to frame. Bit 0 counts an
-// anchor that several probes hold once, bits 1-2 select the adaptive probes, bit 3 keeps a rotation-stable anchor set
-// and bits 4-5 filter over anchors in two dimensions, 1 the reference and 2 the fast form (probeGatherDedupe,
-// probeAdaptive, probeStableAnchors, probeFilterDirect, probeFilterFast). probeStableGather turns on all of the
-// candidate.
-static uint32_t ProbeRedrawDiagnostics(const VoxelGISettings& settings)
-{
-    const bool     bundle = settings.probeStableGather;
-    const uint32_t filter = settings.probeFilterDirect ? 1u : settings.probeFilterFast || bundle ? 2u : 0u;
-    return (settings.probeGatherDedupe || bundle ? 1u : 0u) | (static_cast<uint32_t>(settings.probeAdaptive) << 1u)
-         | (settings.probeStableAnchors || bundle ? 8u : 0u) | (filter << 4u);
-}
-
-// uScreenProbeData.diagnostics.z: the frames a new anchor's weight ramps over (probeAnchorRamp, or the bundle's).
-static uint32_t ProbeAnchorRampFrames(const VoxelGISettings& settings)
-{
-    return settings.probeAnchorRamp != 0u || !settings.probeStableGather ? settings.probeAnchorRamp
-                                                                         : VoxelGISettings::kProbeStableGatherRamp;
-}
-
-// The near-field radius's fixed part as a share of the scene extent: 10 cm in New Sponza's 36 m.
-static constexpr float kNearFieldSceneFraction = 1.0f / 360.0f;
-
-// uScreenProbeData.nearField (ProbeNearFieldRadius): the fixed scene length, the on-surface probe spacings, the pixel
-// footprint per unit clip depth and the mode. Only recorded hardware hits carry the split.
-static Vec4 ProbeNearFieldData(const VoxelGISettings& settings,
-                               const Mat4&            projectionView,
-                               float                  sceneExtent,
-                               uint32_t               height,
-                               bool                   recordedHits)
-{
-    // The projection's second row is the view's up axis scaled by 1 / tan(fov / 2).
-    const float    focal     = glm::length(Vec3(projectionView[0][1], projectionView[1][1], projectionView[2][1]));
-    const float    footprint = focal > 0.0f && height != 0u ? 2.0f / (focal * float(height)) : 0.0f;
-    const uint32_t mode      = recordedHits ? static_cast<uint32_t>(settings.probeNearField) : 0u;
-    return Vec4(sceneExtent * kNearFieldSceneFraction, float(settings.nearFieldSpacing), footprint, float(mode));
 }
 
 ScreenProbeGI::ScreenProbeGI(RenderDevice* device) : m_device(device), m_glossy(device), m_radiance(device) {}
@@ -100,12 +30,7 @@ void ScreenProbeGI::DestroyPixelHistory()
 {
     for (PixelHistorySide& side : m_pixelHistory)
     {
-        for (RHITexture*& signal : side.signals)
-        {
-            m_device->DestroyTexture(signal);
-            signal = nullptr;
-        }
-        for (RHITexture*& signal : side.smoothed)
+        for (RHITexture*& signal : side.diffuse)
         {
             m_device->DestroyTexture(signal);
             signal = nullptr;
@@ -132,12 +57,6 @@ void ScreenProbeGI::Destroy()
         m_specular[side] = nullptr;
         m_cdf[side]      = nullptr;
     }
-    m_device->DestroyBuffer(m_churn);
-    m_device->DestroyBuffer(m_churnReadback);
-    m_churn         = nullptr;
-    m_churnReadback = nullptr;
-    m_copiedChurn   = false;
-    m_readyChurn    = false;
     m_useSpecular   = false;
     m_extent        = glm::uvec2(0);
     m_uniforms.grid = glm::uvec4(0);
@@ -165,18 +84,10 @@ bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes)
     {
         if (ready)
         {
-            side.signals[0]  = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistorySky");
-            side.signals[1]  = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistoryBounce");
-            side.signals[2]  = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistorySpecular");
-            side.smoothed[0] = m_device->CreateTextureStorage(format, {}, "ScreenProbeSmoothedSky");
-            side.smoothed[1] = m_device->CreateTextureStorage(format, {}, "ScreenProbeSmoothedBounce");
-            side.smoothed[2] = m_device->CreateTextureStorage(format, {}, "ScreenProbeSmoothedSpecular");
-            side.guide       = m_device->CreateBuffer(guide);
-            ready            = side.guide != nullptr;
-            for (uint32_t signal = 0; signal < 3u; ++signal)
-            {
-                ready = ready && side.signals[signal] != nullptr && side.smoothed[signal] != nullptr;
-            }
+            side.diffuse[0] = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistorySky");
+            side.diffuse[1] = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistoryBounce");
+            side.guide      = m_device->CreateBuffer(guide);
+            ready           = side.diffuse[0] != nullptr && side.diffuse[1] != nullptr && side.guide != nullptr;
         }
     }
     return ready;
@@ -222,17 +133,6 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
                 m_device->CreateStorageBuffer(uint32_t(count * proposalStride * sizeof(uint32_t)), nullptr, "ScreenProbeCDF");
             ready = m_probes[side] != nullptr && m_lighting[side] != nullptr && (!useSpecular || m_specular[side] != nullptr)
                  && m_cdf[side] != nullptr;
-        }
-        if (ready)
-        {
-            RHIBufferCreateInfo churn{};
-            churn.size         = sizeof(ProbeChurnCounts);
-            churn.tag          = "ScreenProbeChurnCounts";
-            churn.allocateType = RHIBufferAllocateType::eGPU;
-            churn.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-            churn.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferSrcBuffer);
-            m_churn = m_device->CreateBuffer(churn);
-            ready   = m_churn != nullptr;
         }
         if (ready && useSpecular)
         {
@@ -504,30 +404,17 @@ void ScreenProbeGI::RecordPixelHistory(VoxelGIRenderer&           voxelGI,
         pass.BindStorageBuffer("PreviousScreenProbeHistoryGuide", filtered);
     }
     pass.BindStorageBuffer("ScreenProbeHistoryGuide", current.guide, RDGContentGuarantee::eFullWrite);
-    // Rough reflections pass through the same history; the uncovered-receiver trace then writes into its output.
-    const char* const inputNames[]            = {"inputSky", "inputBounce", "inputSpecular"};
-    const char* const previousNames[]         = {"previousSky", "previousBounce", "previousSpecular"};
-    const char* const outputNames[]           = {"outputSky", "outputBounce", "outputSpecular"};
-    const char* const previousSmoothedNames[] = {"previousSmoothedSky", "previousSmoothedBounce", "previousSmoothedSpecular"};
-    const char* const outputSmoothedNames[]   = {"outputSmoothedSky", "outputSmoothedBounce", "outputSmoothedSpecular"};
-    const RDGTexture  gathered[]              = {m_gatheredDiffuse[0], m_gatheredDiffuse[1], m_output[2]};
-    const RDGTexture  older[] = {resources.ImportTexture(previous.signals[0]), resources.ImportTexture(previous.signals[1]),
-                                 resources.ImportTexture(previous.signals[2])};
-    const RDGTexture  olderSmoothed[] = {resources.ImportTexture(previous.smoothed[0]),
-                                         resources.ImportTexture(previous.smoothed[1]),
-                                         resources.ImportTexture(previous.smoothed[2])};
+    const char* const inputNames[]    = {"inputSky", "inputBounce"};
+    const char* const previousNames[] = {"previousSky", "previousBounce"};
+    const char* const outputNames[]   = {"outputSky", "outputBounce"};
+    const RDGTexture  older[] = {resources.ImportTexture(previous.diffuse[0]), resources.ImportTexture(previous.diffuse[1])};
     for (uint32_t signal = 0; signal < std::size(inputNames); ++signal)
     {
-        const RDGTexture raw = gathered[signal];
+        const RDGTexture raw = m_gatheredDiffuse[signal];
         pass.BindSampledTexture(inputNames[signal], sampler, raw);
         pass.BindSampledTexture(previousNames[signal], sampler, uniforms.sampling.w != 0u ? older[signal] : raw);
-        pass.BindStorageImage(outputNames[signal], resources.ImportTexture(current.signals[signal]),
-                              RDGContentGuarantee::eFullWrite);
-        // The renderer reads the second stage.
-        pass.BindSampledTexture(previousSmoothedNames[signal], sampler,
-                                uniforms.sampling.w != 0u ? olderSmoothed[signal] : raw);
-        m_output[signal] = resources.ImportTexture(current.smoothed[signal]);
-        pass.BindStorageImage(outputSmoothedNames[signal], m_output[signal], RDGContentGuarantee::eFullWrite);
+        m_output[signal] = resources.ImportTexture(current.diffuse[signal]);
+        pass.BindStorageImage(outputNames[signal], m_output[signal], RDGContentGuarantee::eFullWrite);
     }
     if (m_recordedResidual)
     {
@@ -631,11 +518,6 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         m_uniforms.environment[age] = m_environmentHistory[side];
         m_uniforms.orientation[age] = m_orientationHistory[side];
     }
-    m_uniforms.layoutInfo.w = recordedHits ? settings.probeSamplingPattern : 0u;
-    m_uniforms.placement    = ProbePlacementWord(settings, m_placementFrame, m_uniforms.spacing);
-    m_uniforms.nearField    = ProbeNearFieldData(settings, projectionView, m_uniforms.control.x, m_extent.y, recordedHits);
-    m_uniforms.diagnostics  = glm::uvec4(ProbeRedrawDiagnostics(settings), m_requestChurn && m_churn != nullptr ? 1u : 0u,
-                                         ProbeAnchorRampFrames(settings), 0u);
     if (m_needsClear)
     {
         RecordClear(graph);
@@ -662,8 +544,6 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     place.SetShaderProgramName("ScreenProbePlaceSP");
     place.SetPassTag("ScreenProbePlacement");
     Bind(place, receiver, sampler);
-    // The base placement clears the churn counters every frame.
-    place.BindStorageBuffer("ScreenProbeChurnCounts", m_churn, RDGContentGuarantee::eFullWrite);
     Dispatch(graph, std::move(place), (m_uniforms.grid.z + 63u) / 64u);
     // Adaptive support must observe the actual world-anchored base probes.
     // A separate pass makes those writes visible before selecting extra receivers.
@@ -671,7 +551,6 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     adaptive.SetShaderProgramName("ScreenProbeAdaptiveSP");
     adaptive.SetPassTag("ScreenProbeAdaptive");
     Bind(adaptive, receiver, sampler);
-    adaptive.BindStorageBuffer("ScreenProbeChurnCounts", m_churn);
     Dispatch(graph, std::move(adaptive), count - m_uniforms.grid.z);
     const bool cacheRequested = recordedHits && m_useSpecular && settings.temporal && voxelGI.UsesReflections()
                              && settings.probeRadianceCache != VoxelGISettings::ProbeRadianceCache::Off;
@@ -715,14 +594,9 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         buffer.size                = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
         hits                       = resources.CreateBuffer(buffer);
         RDGComputePassDesc sampleHits;
-        const char*        sampleProgram = m_uniforms.layoutInfo.w == 0u ? "SampleHits" : "SampleTileHits";
-        sampleHits.SetShaderProgramName(NameID(fmt::format("ScreenProbe{}{}SP", sampleProgram, bits)));
+        sampleHits.SetShaderProgramName(NameID(fmt::format("ScreenProbeSampleHits{}SP", bits)));
         sampleHits.SetPassTag("ScreenProbeSampleHits");
         BindTrace(sampleHits, voxelGI, scene, cache, receiver, sampler);
-        if (m_uniforms.layoutInfo.w != 0u)
-        {
-            sampleHits.BindValue("uProbeBlueNoise", kProbeBlueNoise);
-        }
         sampleHits.BindStorageBuffer("ScreenProbeHits", hits, RDGContentGuarantee::eFullWrite);
         Dispatch(graph, std::move(sampleHits), (count * ZEN_SCREEN_PROBE_RAYS + 63u) / 64u);
         RDGRayTracingPassDesc findHits;
@@ -757,30 +631,10 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     integrate.SetShaderProgramName(recordedHits ? "ScreenProbeIntegrateHitsSP" : "ScreenProbeIntegrateSP");
     integrate.SetPassTag("ScreenProbeTemporal");
     Bind(integrate, receiver, sampler);
-    integrate.BindStorageBuffer("ScreenProbeChurnCounts", m_churn);
     integrate.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
     integrate.BindStorageBuffer(recordedHits ? "ScreenProbeHits" : "ScreenProbeRays", recordedHits ? hits : rays);
     Dispatch(graph, std::move(integrate), count);
-    if (m_uniforms.diagnostics.y != 0u)
-    {
-        if (m_churnReadback == nullptr)
-        {
-            RHIBufferCreateInfo info{};
-            info.size         = sizeof(ProbeChurnCounts);
-            info.tag          = "ScreenProbeChurnReadback";
-            info.allocateType = RHIBufferAllocateType::eCPURead;
-            info.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
-            m_churnReadback = m_device->CreateBuffer(info);
-        }
-        if (m_churnReadback != nullptr)
-        {
-            graph.AddTransferPass("ReadProbeChurnCounts")
-                .CopyBuffer(m_churn, m_churnReadback, {0, 0, sizeof(ProbeChurnCounts)});
-            m_copiedChurn = true;
-        }
-    }
-    // Every jittered probe is new each frame; seeding them all would blend the cache into every probe.
-    if (recordedHits && settings.worldCacheSeed && settings.probePlacement != VoxelGISettings::ProbePlacement::Jittered)
+    if (recordedHits && settings.worldCacheSeed)
     {
         RDGComputePassDesc prior;
         prior.SetShaderProgramName(NameID(fmt::format("ScreenProbePrior{}SP", bits)));
@@ -834,10 +688,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     if (m_useSpecular)
     {
         RDGComputePassDesc specular;
-        const bool         footprint = recordedHits && settings.roughFootprintHistory;
-        specular.SetShaderProgramName(footprint      ? "ScreenProbeSpecularFootprintSP"
-                                      : recordedHits ? "ScreenProbeSpecularHitsSP"
-                                                     : "ScreenProbeSpecularSP");
+        specular.SetShaderProgramName(recordedHits ? "ScreenProbeSpecularHitsSP" : "ScreenProbeSpecularSP");
         specular.SetPassTag("ScreenProbePrefilter");
         Bind(specular, receiver, sampler);
         specular.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
@@ -892,27 +743,8 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     m_recorded = true;
 }
 
-ProbeChurnCounts ScreenProbeGI::ReadChurnCounts() const
-{
-    ProbeChurnCounts counts{};
-    if (m_readyChurn && m_churnReadback != nullptr)
-    {
-        m_device->WaitForIdle();
-        const uint8_t* data = m_churnReadback->Map();
-        if (data != nullptr)
-        {
-            std::memcpy(&counts, data, sizeof(counts));
-            m_churnReadback->Unmap();
-        }
-    }
-    return counts;
-}
-
 void ScreenProbeGI::OnRenderGraphExecuted(RenderFrameResult result)
 {
-    m_readyChurn   = m_copiedChurn && result == RenderFrameResult::eSubmitted;
-    m_requestChurn = false;
-    m_copiedChurn  = false;
     m_radiance.OnRenderGraphExecuted(result);
     if (m_useSpecular)
     {
@@ -924,7 +756,6 @@ void ScreenProbeGI::OnRenderGraphExecuted(RenderFrameResult result)
         m_pixelHistoryResidual = m_recordedResidual;
         m_needsClear           = false;
         m_current              = (m_current + 1u) % ZEN_SCREEN_PROBE_HISTORY_FRAMES;
-        m_placementFrame       = m_placementFrame + 1u;
     }
     else if (result != RenderFrameResult::eDeclined && result != RenderFrameResult::eSubmitted)
     {

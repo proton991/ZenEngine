@@ -32,18 +32,11 @@ void main()
 #    ifdef HYBRID_COUNT_RAYS
     issuedRayFeature = hitPayload.lightingFeature;
 #    endif
-#    ifdef HYBRID_RADIANCE_CACHE
-    hitCacheSegment = gl_HitTEXT;
-    hitCacheCone    = hitPayload.cacheCone;
-#    endif
     hitPayload.radiance = HardwareHitRadiance(hit, hitPayload.seed);
 #    ifdef HYBRID_COUNT_RAYS
     hitPayload.rays        = issuedHardwareRays;
     hitPayload.breakdown   = traceBreakdown;
     hitPayload.candidates += hardwareCandidates;
-#        ifdef HYBRID_RADIANCE_CACHE
-    hitPayload.cacheCounts = cacheTraceCounts;
-#        endif
 #    endif
 }
 #endif

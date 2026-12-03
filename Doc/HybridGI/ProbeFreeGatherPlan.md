@@ -31,7 +31,7 @@ a shading normal when the gather allocates its fourteenth record. Screen probes 
 | E · User eye check | Failed G3; squares pass; glint fix awaiting check | The user saw bright blocks appear during camera rotation and fade afterward. Half-resolution GI and quick turns in a maximized ZenEditor are the reproduction conditions. On 2026-12-03 the user confirmed the squares on flat brick are gone in the current tree; flashes still appear in many places. The traced specular sky that addresses those flashes needs the next eye check. |
 | M · Diagnose and correct | Squares and sun glints corrected; trim flashes and hang open | The world-cache seed bound, first checked at full resolution, also removes the flat-brick squares at half resolution (2026-12-03 replay). Most remaining flashes were sun glints from the material's unoccluded environment term; `tracedSpecularSky` cut the replay's frame-to-frame pops from 1,411 to 348 (screen probes 293). Half-resolution captures traced the remaining trim flashes to fresh and temporally reused near-lantern samples. Neither sampling experiment was adopted. The 4K fallback hang prevents a 4K result. See [known issues](#known-issues-in-the-pixel-gather-implementation). |
 | D · RT default switch | Pending | The optimal RT preset still selects screen probes. Switching it requires a passing eye check and a passing capture gate for the reported defect. |
-| Optional cleanup | Deferred | The separate two-method cleanup remains outside the implementation accepted for this plan. |
+| Optional cleanup | Done in the working tree (2026-12-03), uncommitted | The user paused the flash work for it. See [cleanup status](#cleanup-status-2026-12-03). |
 
 **Verification on the RTX 5080.** Release and debug builds passed. `spirv-val` accepted all 202 new or changed
 SPIR-V modules. Separate log-only ZenApp launches with required Vulkan validation confirmed a 1920 × 1080
@@ -79,7 +79,7 @@ check, if problem exists, then capture."
 
 **Goal, in priority order:**
 1. Remove the soft shading that drifts along concave junctions while the camera turns
-   ([JunctionDriftInvestigation.md](JunctionDriftInvestigation.md)).
+   ([GIConfiguration.md](GIConfiguration.md#screen-probe-junction-drift-investigated-2026-12-02)).
 2. Do it without screen probes on devices with a usable ray-tracing pipeline: rays from pixels, reuse across pixels
    and frames, and a denoiser.
 3. Keep artifacts near zero everywhere: flicker, drift, blotches, specks, pops, bias and leaks. Noise is acceptable,
@@ -91,7 +91,7 @@ check, if problem exists, then capture."
   measured, and neither is the per-pixel fallback used when the world cache has zero capacity.
 - GI resolution stays the user's choice (`pixelResolutionDivisor`), as for the other GI methods.
 - The upscaler belongs to other sessions.
-- The cleanup to two GI methods is deferred ([appendix](#deferred-cleanup-to-two-gi-methods-not-part-of-this-plan)).
+- The cleanup to two GI methods is separate from this plan ([appendix](#cleanup-to-two-gi-methods-not-part-of-this-plan)).
 
 **Why try per-pixel sampling.** A camera turn changes which screen probes contribute to a junction pixel.
 Tracing from the receiver removes that source of variation. At a fixed eye, the same diffuse surface point
@@ -115,7 +115,7 @@ At a wall–floor junction or bench foot, the probes on the receiver's plane lie
 edge. Moving the camera changes which probe anchors project into the gather and how heavily each counts.
 Where lighting changes sharply across that footprint, reweighting even long-lived probes moves the shading
 along the edge. In the wall–floor capture, 92% of band pixels used only probe histories at least 400 frames
-old. Those pixels carried 78% of the repeatable frame-to-frame change. [Age and motion measurements](JunctionDriftInvestigation.md#the-junction-band-is-redrawn-every-turn-frame-redraw-measure)
+old. Those pixels carried 78% of the repeatable frame-to-frame change. [Age and motion measurements](GIConfiguration.md#screen-probe-junction-drift-investigated-2026-12-02)
 · [Gather weights](../../Data/Shaders/VoxelGI/screen_probe_gather.glsl)
 
 Stabilizing anchor placement and filtering, removing duplicate taps and ramping in new anchors cut the
@@ -125,9 +125,7 @@ the bench foot. Yet over a **30-frame turn**, wall–floor drift after pixel his
 edge weights and the gather's slope estimate on that one-sided footprint. Persistent sampling error in
 individual probes can add visible drift as their weights change. A distinguishing check would hold each
 anchor's irradiance fixed and compare the same surface points over 30 frames with each weighting rule
-enabled separately. [One-frame comparison](JunctionDriftInvestigation.md#round-4-scores-stable-placement-plus-the-anchor-space-filter-work-on-the-turn)
-· [30-frame comparison and eye check](JunctionDriftInvestigation.md#closing-2026-12-02-tap-set-candidate-set-aside)
-· [Remaining hypotheses](JunctionDriftInvestigation.md#what-still-depends-on-layout-once-near-occlusion-is-divided-out)
+enabled separately. [Measurements and removed candidates](GIConfiguration.md#screen-probe-junction-drift-investigated-2026-12-02)
 
 ### Pixel gather — warm blocks that appear during a turn and fade
 
@@ -376,8 +374,8 @@ build/x64-windows-msvc-release/bin/ZenApp.exe --setup=build/checks/pass-fusion-2
 - histories that accept jittered sub-pixel reprojection (U3);
 - the noisy-signal-plus-guides interface in [Denoiser](#denoiser), for Ray Reconstruction (U7).
 
-**Cleanup to two GI methods:** deferred, outside this plan's scope
-([appendix](#deferred-cleanup-to-two-gi-methods-not-part-of-this-plan)).
+**Cleanup to two GI methods:** outside this plan's scope; done in the working tree on 2026-12-03
+([appendix](#cleanup-to-two-gi-methods-not-part-of-this-plan)).
 
 ## Acceptance: the yardstick for a capture round
 
@@ -864,7 +862,7 @@ The user can overrule each of these.
    - camera, scene and light path key files written for the eye check are inputs, not captures;
    - tests run with their dump switches unset.
 7. **Eye-check setup:** the junction reproduction setup (`build/checks/pass-fusion-20261129/A1/setup.zenrender`,
-   [JunctionDriftInvestigation.md](JunctionDriftInvestigation.md)) at 1080p, and 4K fullscreen for the fast turn.
+   [GIConfiguration.md](GIConfiguration.md#screen-probe-junction-drift-investigated-2026-12-02)) at 1080p, and 4K fullscreen for the fast turn.
 8. **Code scope:** K1–K7 come from evidence on record, without measurement. Their bundle values are first choices,
    judged by the eye check and corrected through M rounds.
 9. **Thresholds:** the [proposed thresholds](#proposed-thresholds) are the yardstick for capture rounds, compared with
@@ -876,12 +874,59 @@ The user can overrule each of these.
 12. **Light response** is gated as no slower than the probes; it is neither noise nor one of the listed artifacts.
 13. **The cleanup is deferred.**
 
-## Deferred: cleanup to two GI methods (not part of this plan)
+## Cleanup to two GI methods (not part of this plan)
 
-**Status: deferred by the user.** It is kept here so the inventory is not lost. If it is taken up later, the engine
-keeps exactly two GI methods, today's screen probes and the probe-free gather. Every other method and everything left
-unused is removed: passes, shaders, C++, settings, tests, tools and documents. Removal happens one feature per step,
-and commits happen only when the user asks.
+The engine offers two GI methods, today's screen probes and the probe-free gather. Removal happens one feature per
+step, and commits happen only when the user asks. The inventory and questions below are the 2026-12-02 state.
+
+### Cleanup status (2026-12-03)
+
+Taken up on 2026-12-03 while the pixel-gather flashes stay open. The work is uncommitted on the local branch
+`gi-cleanup`; its checkpoint commit `e4898fe7` holds the tree before the cleanup.
+
+**Decisions** (the questions below):
+1. Compute backend: kept.
+2. Other per-pixel methods and the ray-query tier: hidden from the panel and help, kept as fallbacks.
+3. In-engine reference and ground truth: kept.
+4. Probe radiance cache: kept.
+5. Jittered placement and near-field split: removed.
+6. The 2026-12-02 default-path changes: kept.
+7. Configs and setups that name an old preset: load as custom and log a warning.
+8. Documents of removed features: conclusions folded into the kept documents, then deleted.
+
+| Step | Outcome |
+|---|---|
+| C1 | Junction diagnostics and churn counters removed; conclusions in [GIConfiguration.md](GIConfiguration.md#screen-probe-junction-drift-investigated-2026-12-02). |
+| C2, C3 | Near-field split and jittered placements removed, with their documents. |
+| C4 | Setup-only probe experiments removed. |
+| C5, C6 | Native probe benchmark and the rejected hit cache removed. The world cache keeps the shared hash (`gi_radiance_cache.glsl`). Their record is in [GIRefinementPlan.md](../GIRefinementPlan.md#phase-2-record-2026-11-14). |
+| C7 | Kept (decision 4). |
+| C8 | Presets are `optimal` and `custom`; the alias keys and `--gi-history-response` are gone. The lower-level keys stay because the pixel-gather fallback controls are read through them. |
+| C9, C10 | Hidden, not removed: `IsGIMethodOffered` and `IsGITracingOffered` limit the Method and Tracing lists, the All combinations matrix (Compute and RT pipeline columns) and the help text. Configs that name a hidden method or tier still load. |
+| C11 | Nothing removed. Every denoiser program is reachable from a kept setting: the Denoiser details toggles, validation, and the world-cache seed (young-frame variants for pixel gather, the older variant when the seed is enabled with zero young frames). |
+| C12, C13 | Kept (decisions 1 and 3). |
+| C14 | [GIConfiguration.md](GIConfiguration.md), the Hybrid GI and editor READMEs updated. Setups that carry removed GI fields load with those fields ignored. |
+
+**Builds and tests (2026-12-03).** Release and debug builds pass. RenderCore (661), Common (20), RuntimeLaunch (24),
+ConfigLoader (20), VulkanRHI (15), EditorRendering (77), UIDrawPacket (18) and UIRendering (6) pass. RayQueryIntegration
+passes 136 of 140; the four failures are the known forward-blend case
+(`TransparentLayersKeepTheirShadowsAndOpaqueReceiverGuides`, pixel 4084 in every mode). It failed the same way before the
+cleanup. EditorPreview's panel tests pass (16). Its render-graph window test cannot create a Win32 surface
+(`VK_KHR_win32_surface` is not enabled on its instance); the cleanup does not touch instance creation. Launches of both
+kept methods with `--validation=required` report no validation messages, at a 1920 × 1080 framebuffer and GI extents
+of 1920 × 1080 (screen probes) and 960 × 540 (pixel gather).
+
+**Unchanged-output check** (1080p fixed-step pan, frames 150 and 200 held, 230, 260 and 289 mid-pan; relative RMS of
+the 8-bit frames; `build/checks/gi-cleanup/compare.py`):
+- **SPIR-V.** Steps C5–C14 left every kept module byte-identical. C1–C4 changed the screen-probe modules as expected
+  (the near-field stride and the removed switches), and `spirv-val` accepts all 733 modules.
+- **Pixel gather:** within the launch-to-launch spread on every frame (largest excess 0.0001).
+- **Screen probes:** held frames are within the spread and the mean level is unchanged (within 0.05%). On the
+  three mid-pan frames, all eight before/after pairs exceed all seven same-build pairs of four launches: about 0.3%
+  RMS beyond the spread (0.0077–0.0093 against 0.0068–0.0086). The difference is zero-mean and lies in probe-scale
+  patches at junctions. A review of every default-path shader change found each one exact under the default
+  settings (removed branches were off, removed factors were 1.0). So it is attributed to code-generation
+  differences that the history-dependent placement amplifies during motion. The user's eye check decides.
 
 ### Inventory (from the code, 2026-12-02)
 

@@ -1,9 +1,8 @@
 // One six-word record per recorded sample: flags (with the geometry index in bits 8-31), then
 // instance, primitive and packed barycentrics of a recorded hit, or the radiance of a resolved
 // sample; then the sample direction and its probability density (or cache hit distance). Zero flags mark a sample still
-// to be traced. Slots without a sample this frame are never read. kHitNear marks a screen-probe hit within the
-// near-field radius (ProbeNearFieldRadius).
-const uint kHitRecorded = 1u, kHitResolved = 2u, kHitSurface = 4u, kHitValid = 8u, kHitNear = 16u;
+// to be traced. Slots without a sample this frame are never read.
+const uint kHitRecorded = 1u, kHitResolved = 2u, kHitSurface = 4u, kHitValid = 8u;
 #if defined(SCREEN_PROBE_SAMPLE_HITS)
 #    define SCREEN_PROBE_HITS_ACCESS writeonly
 #elif defined(SCREEN_PROBE_HITS_READ) || defined(SCREEN_PROBE_PREFILTER_HITS)

@@ -8,55 +8,6 @@
 layout(local_size_x = 64) in;
 shared float weights[64];
 shared float retainedFrames[2];
-shared uint  guideIndices[4];
-shared float guideWeights[4];
-// Jittered probes guide their rays by the previous frame's probes around their reprojected position, as Lumen's
-// importance sampling reads its probe radiance history (LumenScreenProbeImportanceSampling.usf): the 2 x 2 base
-// probes, kept by a binary plane test. Returns how many support the guide.
-uint ProbeJitteredGuide(ScreenProbe probe, uint lane)
-{
-    if (lane < 4u)
-    {
-        uint  source = 0u;
-        float weight = 0.0;
-        if (screenProbe.control.y > 0.0)
-        {
-            mat4  previous = screenProbe.previousProjectionViews[0];
-            float depth    = (previous * vec4(probe.position.xyz, 1.0)).w;
-            vec2  pixel    = ProbeProject(probe.position.xyz, previous);
-            ivec2 tile     = ivec2(floor(pixel / float(screenProbe.spacing) - .5)) + ivec2(lane & 1u, lane >> 1u);
-            if (depth > 0.0 && all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, ivec2(screenProbe.grid.xy))))
-            {
-                source            = uint(tile.x) + uint(tile.y) * screenProbe.grid.x;
-                ScreenProbe old   = PreviousProbe(source);
-                float       plane = dot(old.position.xyz - probe.position.xyz, probe.normal.xyz) / depth;
-                weight            = float(old.position.w != 0.0 && exp2(-10000.0 * plane * plane) > .1);
-            }
-        }
-        guideIndices[lane] = source;
-        guideWeights[lane] = weight;
-    }
-    barrier();
-    uint support = 0u;
-    for (uint tap = 0u; tap < 4u; ++tap)
-    {
-        support += uint(guideWeights[tap] > 0.0);
-    }
-    return support;
-}
-// Add a previous probe's incident radiance in this direction from its SH, and its mean, over both signals.
-void ProbeAddSHGuide(uint source, vec3 direction, inout vec3 radiance, inout vec3 mean)
-{
-    for (uint signal = 0u; signal < 2u; ++signal)
-    {
-        for (uint channel = 0u; channel < 3u; ++channel)
-        {
-            vec4 coefficients  = PreviousProbeLighting(source, signal * 4u + channel);
-            radiance[channel] += max(dot(coefficients, ProbeSH(direction)), 0.0);
-            mean[channel]     += max(coefficients.x * .2820947918, 0.0);
-        }
-    }
-}
 #ifdef PROBE_ATLAS_GUIDE
 #    include "screen_probe_atlas_history.glsl"
 #    include "probe_cache_lookup.glsl"
@@ -165,10 +116,7 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge, out
     }
     // A mature probe keeps the mature budget for as long as it lives: its mean averages at most kProbeHistoryFrames
     // frames (screen_probe.glsl), so a further cut to one batch raised a held view's noise floor.
-    // Stateless probes are one frame old every frame and take the young budget (Doc/HybridGI/ProbeJitterPlan.md, budget B;
-    // the held probes' budget A raised the still junction band's drift from 11% to 14%).
-    uint batches =
-        hybrid.rejection.y != 0.0 && (young || ProbeStateless()) ? ZEN_SCREEN_PROBE_MAX_BATCHES : ProbeMatureBatches();
+    uint batches = hybrid.rejection.y != 0.0 && young ? ZEN_SCREEN_PROBE_MAX_BATCHES : ProbeMatureBatches();
     return batches;
 }
 void ProbeRankLight(inout uint selected[8], inout float strongest[8], float importance, uint candidate)
@@ -200,7 +148,7 @@ void ProbeWriteLights(uint index, uint batches, float coldAge, uint selected[8],
     }
 }
 
-void ProbeRefreshLights(uint index, uint batches, float coldAge, ScreenProbe probe, uint cdfSource)
+void ProbeRefreshLights(uint index, uint batches, float coldAge, ScreenProbe probe)
 {
     float strongest[8];
     uint  selected[8];
@@ -224,7 +172,7 @@ void ProbeRefreshLights(uint index, uint batches, float coldAge, ScreenProbe pro
     }
     uint guideFlag = 0u;
 #ifdef PROBE_ATLAS_GUIDE
-    guideFlag = PreviousProbeCDF(cdfSource, 33u) & kProbeAtlasGuide;
+    guideFlag = PreviousProbeCDF(probe.source.x, 33u) & kProbeAtlasGuide;
 #endif
     ProbeWriteLights(index, batches, coldAge, selected, guideFlag);
 }
@@ -251,41 +199,22 @@ void main()
         {
             reuse = all(equal(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
         }
-        // A stateless probe keeps its slot's proposal through the scrambled 64-frame block while it stays on the slot's
-        // plane, as a held anchored probe does: the block's samples then stay stratified in direction space.
-        uint cdfSource = probe.source.x;
-        if (ProbeStateless())
-        {
-            ScreenProbe previous = PreviousProbe(index);
-            cdfSource            = index;
-            reuse = screenProbe.control.y > 0.0 && (hybrid.sampling.x & 63u) != 0u && previous.source.w == probe.source.w
-                 && ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, previous) > .5;
-            // The block keeps the layout its proposal was built with.
-            coldAge = reuse ? float(PreviousProbeCDF(cdfSource, 32u) >> 24u) : coldAge;
-        }
 
         if (reuse)
         {
             // Rank the guiding lights from this frame's lights, so a light edit reaches the guides at once.
             if (lane == 0u)
             {
-                ProbeRefreshLights(index, batches, coldAge, probe, cdfSource);
+                ProbeRefreshLights(index, batches, coldAge, probe);
             }
             if (lane < screenProbe.layoutInfo.z && (lane < 32u || lane > 33u))
             {
-                uint word                                         = PreviousProbeCDF(cdfSource, lane);
+                uint word                                         = PreviousProbeCDF(probe.source.x, lane);
                 probeCDF[index * screenProbe.layoutInfo.z + lane] = word;
             }
         }
         else
         {
-            uint guideSupport = ProbeStateless() ? ProbeJitteredGuide(probe, lane) : 0u;
-            // The previous probe whose learned direction distributions this probe starts from.
-            uint guideSource = probe.source.x;
-            for (uint tap = 0u; tap < 4u && guideSupport > 0u && guideSource == 0xffffffffu; ++tap)
-            {
-                guideSource = guideWeights[tap] > 0.0 ? guideIndices[tap] : guideSource;
-            }
             vec3  direction = DecodeGBufferNormal((vec2(lane & 7u, lane >> 3u) + .5) / 8.0);
             float value     = 0.0;
             uint  guideFlag = 0u;
@@ -307,28 +236,22 @@ void main()
             }
             else
 #endif
-                if (guideSource != 0xffffffffu)
+                if (probe.source.x != 0xffffffffu)
             {
-                vec3  radiance = vec3(0), mean = vec3(0);
-                float count = 1.0;
-                if (guideSupport == 0u)
+                vec3 radiance = vec3(0), mean = vec3(0);
+                for (uint signal = 0u; signal < 2u; ++signal)
                 {
-                    ProbeAddSHGuide(probe.source.x, direction, radiance, mean);
-                }
-                else
-                {
-                    for (uint tap = 0u; tap < 4u; ++tap)
+                    for (uint channel = 0u; channel < 3u; ++channel)
                     {
-                        if (guideWeights[tap] > 0.0)
-                        {
-                            ProbeAddSHGuide(guideIndices[tap], direction, radiance, mean);
-                        }
+                        vec4  coefficients  = PreviousProbeLighting(probe.source.x, signal * 4u + channel);
+                        float incoming      = max(dot(coefficients, ProbeSH(direction)), 0.0);
+                        radiance[channel]  += incoming;
+                        mean[channel]      += max(coefficients.x * .2820947918, 0.0);
                     }
-                    count = float(guideSupport);
                 }
                 // Guide the broad component with the probe's incident-radiance SH.
                 // The continuous local-light proposal below resolves narrower peaks.
-                value = max(1e-6, .02 * HybridLuminance(mean / count)) + HybridLuminance(radiance / count);
+                value = max(1e-6, .02 * HybridLuminance(mean)) + HybridLuminance(radiance);
             }
             // Nearby illuminated surfaces subtend a cone around each local light.
             // Use their inverse-square envelope to guide new probes before directional
@@ -420,12 +343,12 @@ void main()
                 // Freeze the fitted distributions on the same independently scrambled
                 // block as the CDF. Thus training never sees the sample it guides.
                 uvec2 words = uvec2(0);
-                if (guideSource != 0xffffffffu)
+                if (probe.source.x != 0xffffffffu)
                 {
-                    words.x                       = floatBitsToUint(PreviousProbeLighting(guideSource, 10u)[lane + 1u]);
-                    words.y                       = floatBitsToUint(PreviousProbeLighting(guideSource, 11u)[lane + 1u]);
+                    words.x                       = floatBitsToUint(PreviousProbeLighting(probe.source.x, 10u)[lane + 1u]);
+                    words.y                       = floatBitsToUint(PreviousProbeLighting(probe.source.x, 11u)[lane + 1u]);
                     ProbeLobe lobe                = ProbeReadLobe(words.x, words.y);
-                    vec4      statistics          = PreviousProbeLighting(guideSource, 9u);
+                    vec4      statistics          = PreviousProbeLighting(probe.source.x, 9u);
                     float     meanSquare          = statistics.x * statistics.x;
                     float     observationVariance = max(statistics.w, statistics.y - meanSquare);
                     float     independent         = statistics.z * meanSquare / max(observationVariance + meanSquare, 1e-30);
@@ -458,10 +381,7 @@ void main()
             }
             if (lane == 0u)
             {
-                // A jittered probe is cold, with the stratified layout of a newly exposed surface, only when no
-                // previous probe guides it.
-                float layoutAge = ProbeStateless() ? (guideSupport > 0u ? 255.0 : 1.0) : coldAge;
-                ProbeWriteLights(index, batches, layoutAge, selected, guideFlag);
+                ProbeWriteLights(index, batches, coldAge, selected, guideFlag);
             }
         }
     }

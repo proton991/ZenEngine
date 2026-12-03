@@ -19,12 +19,8 @@ enum class GIResourceStatus
 // Validate the payload and room for RenderDevice's allocation alignment before narrowing.
 GIResourceStatus ValidateGIStorageBuffer(uint64_t elements, uint32_t stride, const RHIGPUInfo& gpu, uint64_t& bytes);
 
-// Cache uses 40 bytes per entry, at most a quarter of available headroom after a 10% reserve.
-// Existing cache bytes are reusable; unavailable budget information means exact shading.
-uint32_t PlanGIRadianceCache(const RHIGPUMemoryStats& memory,
-                             const RHIGPUInfo&        gpu,
-                             const Vec3&              sceneExtent,
-                             uint64_t                 existingBytes);
+// A cache takes at most a quarter of available headroom after a 10% reserve, with `strides` bytes per entry in each of
+// its buffers. Existing cache bytes are reusable; unavailable budget information plans no cache.
 uint32_t PlanGIRadianceCache(const RHIGPUMemoryStats&  memory,
                              const RHIGPUInfo&         gpu,
                              const Vec3&               sceneExtent,

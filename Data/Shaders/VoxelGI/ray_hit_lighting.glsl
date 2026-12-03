@@ -6,32 +6,6 @@
     && (!defined(HYBRID_RAY_PIPELINE) || defined(HYBRID_CLOSEST_HIT) || defined(HYBRID_RECORDED_HIT_SHADING))
 #    include "environment_sampling.glsl"
 #    include "ray_hit_material.glsl"
-#    ifdef HYBRID_RADIANCE_CACHE
-#        include "gi_radiance_cache.glsl"
-float hitCacheSegment = 0.0;
-float hitCacheCone    = 0.0;
-bool  CachedHitRadiance(HybridRayResult hit, vec3 normal, out vec3 radiance)
-{
-    int   level    = CacheLevel(hit.position, giCache.camera.xyz);
-    float size     = CacheCellSize(level);
-    bool  eligible = hitCacheSegment > sqrt(3.0) * size && (hitCacheCone < 0.0 || hitCacheSegment * hitCacheCone > size);
-    for (int index = 0; eligible && index <= int(sceneUbo.lightInfo.x) && gi.lighting.x != 0.0; ++index)
-    {
-        SceneLight light = index == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[index];
-        if (light.directionType.w != 0.0 && light.colorIntensity.w > 0.0
-            && length(light.positionRange.xyz - hit.position) < max(4.0 * size, 0.25 * giCache.grid.y))
-        {
-            eligible = false;
-        }
-    }
-    radiance   = vec3(0);
-    bool found = eligible && CacheLookup(hit.position, normal, level, radiance);
-#        ifdef HYBRID_COUNT_RAYS
-    cacheTraceCounts += uvec2(1u, uint(found));
-#        endif
-    return found;
-}
-#    endif
 #    ifdef NATIVE_WORLD_CACHE_PIXEL
 #        include "gather_ray_intensity.glsl"
 #    endif
@@ -247,24 +221,11 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     {
 #            endif
 #        endif
-#        if defined(NATIVE_GI_CACHE_ONLY)
-        // A miss stays dark. Probe traces never fall back to nested shadow or sky rays.
-        CacheLookup(hit.position, normal, CacheLevel(hit.position, giCache.camera.xyz), diffuse);
-#        elif !defined(NATIVE_WORLD_CACHE) || defined(NATIVE_GLOSSY_CACHE)
-#            if defined(HYBRID_RADIANCE_CACHE) && !defined(GI_CACHE_WRITE)
-    bool cacheHit = CachedHitRadiance(hit, normal, diffuse);
-    if (!cacheHit)
-    {
-#            endif
+#        if !defined(NATIVE_WORLD_CACHE) || defined(NATIVE_GLOSSY_CACHE)
 #            ifdef NATIVE_GLOSSY_CACHE
         diffuse = SampledHitDiffuse(hit, normal, seed, true, true);
 #            else
     diffuse = SampledHitDiffuse(hit, normal, seed, true, false);
-#            endif
-#            if defined(HYBRID_RADIANCE_CACHE) && !defined(GI_CACHE_WRITE)
-    }
-#            elif defined(GI_CACHE_WRITE)
-    CacheAccumulate(hit.position, normal, diffuse);
 #            endif
 #        endif
 #        if defined(NATIVE_GLOSSY_CACHE)

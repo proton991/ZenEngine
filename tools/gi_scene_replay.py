@@ -59,8 +59,7 @@ def main():
 def comparison_settings(setup):
     settings = deepcopy(setup)
     cone = settings['rendering']['gi']['cone']
-    for variant in ('worldCacheSeed', 'probeSamplingPattern', 'glossySurfaceHistory', 'roughFootprintHistory'):
-        cone.pop(variant, None)
+    cone.pop('worldCacheSeed', None)
     return settings
 
 
@@ -185,16 +184,11 @@ def replay(args, baseline_only=False):
         runs.append(capture(args, name, setup, camera, frames, path))
         args.cache_cells = runs[0]['cache_cells']
         cone = setup['rendering']['gi']['cone']
-        requested = {key: cone.get(key, default) for key, default in
-                     [('probeSamplingPattern', 0), ('glossySurfaceHistory', False), ('roughFootprintHistory', False)]}
         for f in frames:
             metadata = read_json(str(gates.frame_path(args.output / name, f)) + '.json')
             if not args.rescore or 'worldCacheSeed' in metadata:
                 if metadata.get('worldCacheSeed') != cone.get('worldCacheSeed', False):
                     raise ValueError(f'{name}: active worldCacheSeed differs from setup at frame {f}')
-            for key, value in requested.items():
-                if metadata.get(key, False) != value:
-                    raise ValueError(f'{name}: active {key} differs from setup at frame {f}')
     if baseline_only:
         capture_identity(args, setup_file, identity, runs)
         return

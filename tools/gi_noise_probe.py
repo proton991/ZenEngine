@@ -86,7 +86,7 @@ def denoiser_error_blocks(data, actual, expected, block_size=32, threshold=4, tr
             if traces is not None:
                 values = traces[y:y + block_size, x:x + block_size][mask]
                 block['trace_means'] = {name: float(values[:, index].mean()) for index, name in enumerate(
-                    ('gi', 'hit_light', 'hit_sky', 'reflection', 'cache_queries', 'cache_hits'))}
+                    ('gi', 'hit_light', 'hit_sky', 'reflection'))}
             blocks.append(block)
     return dict(threshold=threshold, block_size=block_size, blocks=blocks)
 

@@ -668,8 +668,6 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterSP", "VoxelGI/glossy_reflection_filter.comp.spv"));
     StoreProgram(ZEN_NEW()
                      ComputeFileSP(pRenderDevice, "ScreenProbeSpecularHitsSP", "VoxelGI/screen_probe_specular_hits.comp.spv"));
-    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularFootprintSP",
-                                         "VoxelGI/screen_probe_specular_footprint.comp.spv"));
     StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularFilterSP", "VoxelGI/screen_probe_specular_filter.comp.spv"));
     StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "WorldCacheDisplaySP", "SceneRenderer/deferred.vert.spv",
@@ -771,8 +769,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                                                      fmt::format("VoxelGI/probe_cache_prefetch{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheShade{}SP", bits)),
                                                      fmt::format("VoxelGI/probe_cache_shade{}.comp.spv", bits).c_str()));
-                const char* splitStages[] = {"SampleHits", "SampleTileHits", "ShadeHits"};
-                const char* splitFiles[]  = {"sample_hits", "sample_tile_hits", "shade_hits"};
+                const char* splitStages[] = {"SampleHits", "ShadeHits"};
+                const char* splitFiles[]  = {"sample_hits", "shade_hits"};
                 for (uint32_t stage = 0; stage < std::size(splitStages); ++stage)
                 {
                     StoreProgram(ZEN_NEW() ComputeFileSP(
@@ -786,62 +784,22 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path = "VoxelGI/glossy_reflection_uncovered.rgen.spv";
                 StoreProgram(
                     ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncovered{}SP", bits)), screenModules));
-                const HeapVector<ShaderProgram::StageFile> probeModules = {
-                    {RHIShaderStage::eRayGeneration, "VoxelGI/native_probe_benchmark.rgen.spv"},
-                    {RHIShaderStage::eMiss, "VoxelGI/ray_radiance_cache.rmiss.spv"},
-                    {RHIShaderStage::eClosestHit, fmt::format("VoxelGI/native_probe_hit{}.rchit.spv", bits)},
-                    {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_radiance_cache.rahit.spv"}};
-                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("NativeProbeBenchmark{}SP", bits)),
-                                                        probeModules));
-                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GICacheResolve{}SP", bits)),
-                                                     fmt::format("VoxelGI/gi_cache_resolve{}.comp.spv", bits).c_str()));
-                StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, NameID(fmt::format("GICacheDebug{}SP", bits)),
-                                                        "SceneRenderer/deferred.vert.spv",
-                                                        fmt::format("SceneRenderer/debug_gi_cache{}.frag.spv", bits).c_str()));
-                const HeapVector<ShaderProgram::StageFile> cacheCountModules = {
-                    {RHIShaderStage::eRayGeneration, "VoxelGI/hybrid_trace_counts_cache.rgen.spv"},
-                    {RHIShaderStage::eMiss, "VoxelGI/ray_radiance_counts_cache.rmiss.spv"},
-                    {RHIShaderStage::eMiss, "VoxelGI/ray_shadow.rmiss.spv"},
-                    {RHIShaderStage::eClosestHit, fmt::format("VoxelGI/gi_cache_query{}_counts.rchit.spv", bits)},
-                    {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_radiance_counts_cache.rahit.spv"},
-                    {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_shadow_counts.rahit.spv"}};
-                StoreRayGuidePrograms(*this, pRenderDevice, fmt::format("GICacheTraceCounts{}SP", bits), cacheCountModules,
-                                      true);
                 for (bool noGuide : {false, true})
                 {
-                    const char*                          suffix  = noGuide ? "_noguide" : "";
-                    HeapVector<ShaderProgram::StageFile> modules = {
-                        {RHIShaderStage::eRayGeneration, "VoxelGI/gi_cache_update.rgen.spv"},
-                        {RHIShaderStage::eMiss, "VoxelGI/ray_radiance_cache.rmiss.spv"},
-                        {RHIShaderStage::eMiss, "VoxelGI/ray_shadow.rmiss.spv"},
-                        {RHIShaderStage::eClosestHit, fmt::format("VoxelGI/gi_cache_update{}{}.rchit.spv", bits, suffix)},
-                        {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_radiance_cache.rahit.spv"},
-                        {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha.rahit.spv"}};
-                    StoreProgram(ZEN_NEW() RayTracingFileSP(
-                        pRenderDevice, NameID(fmt::format("GICacheUpdate{}{}SP", bits, noGuide ? "NoGuide" : "")), modules));
-                    modules[3] = {RHIShaderStage::eClosestHit,
-                                  fmt::format("VoxelGI/gi_cache_query{}{}.rchit.spv", bits, suffix)};
                     for (bool restir : {false, true})
                     {
                         for (bool young : {false, true})
                         {
-                            modules[0] = {RHIShaderStage::eRayGeneration,
-                                          fmt::format("VoxelGI/hybrid_trace{}{}{}_cache.rgen.spv", restir ? "_restir" : "",
-                                                      suffix, young ? "_young" : "")};
                             HeapVector<ShaderProgram::StageFile> worldTraceModules = worldModules;
                             worldTraceModules[0] = {RHIShaderStage::eRayGeneration,
                                                     fmt::format("VoxelGI/hybrid_trace{}{}{}.rgen.spv", restir ? "_restir" : "",
-                                                                suffix, young ? "_young" : "")};
+                                                                noGuide ? "_noguide" : "", young ? "_young" : "")};
                             worldTraceModules[3] = {RHIShaderStage::eClosestHit,
                                                     fmt::format("VoxelGI/world_cache_pixel_hit{}.rchit.spv", bits)};
                             StoreRayGuidePrograms(*this, pRenderDevice,
                                                   fmt::format("WorldCacheTrace{}{}{}{}SP", restir ? "ReSTIR" : "",
                                                               noGuide ? "NoGuide" : "", young ? "Young" : "", bits),
                                                   worldTraceModules, !noGuide);
-                            StoreRayGuidePrograms(*this, pRenderDevice,
-                                                  fmt::format("GICacheTrace{}{}{}{}SP", restir ? "ReSTIR" : "",
-                                                              noGuide ? "NoGuide" : "", young ? "Young" : "", bits),
-                                                  modules, !noGuide);
                         }
                     }
                 }

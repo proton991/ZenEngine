@@ -360,161 +360,6 @@ void HybridGIRenderer::BindTraceInputs(RDGDispatchPassDesc&         pass,
     pass.BindStorageBuffer("HybridGuidePrevious", m_guide[1 - m_current]);
 }
 
-void HybridGIRenderer::DestroyRadianceCache()
-{
-    for (RHIBuffer*& buffer : m_cacheBuffers)
-    {
-        m_device->DestroyBuffer(buffer);
-        buffer = nullptr;
-    }
-    m_cacheCapacity   = 0;
-    m_cacheNeedsClear = true;
-}
-
-void HybridGIRenderer::BindRadianceCache(RDGPassDescBase& pass) const
-{
-    pass.BindValue("uGICacheData", m_cacheUniforms);
-    const char* names[] = {"GICacheKeys", "GICacheAccumulation", "GICacheResolved"};
-    for (uint32_t index = 0; index < 3; ++index)
-    {
-        pass.BindStorageBuffer(names[index], m_cacheBuffers[index],
-                               m_cacheUniforms.grid.w != 0.0f ? RDGContentGuarantee::eFullWrite : RDGContentGuarantee::eNone);
-    }
-}
-
-void HybridGIRenderer::RecordRadianceCache(VoxelGIRenderer& voxelGI, bool enabled, bool noGuide)
-{
-    const bool     requested        = voxelGI.GetSettings().radianceCache || voxelGI.GetSettings().nativeProbeBenchmark;
-    const bool     reconsider       = requested != m_cacheRequested || !m_valid || m_frame % 32u == 0u;
-    const uint32_t previousCapacity = m_cacheCapacity;
-    if (!enabled)
-    {
-        DestroyRadianceCache();
-    }
-    else if (reconsider)
-    {
-        const RHIGPUMemoryStats memory  = m_device->GetGPUMemoryStats();
-        const uint32_t          planned = PlanGIRadianceCache(
-            memory, m_device->GetGPUInfo(), m_scene->GetVoxelSceneBounds().GetExtent3D(), uint64_t(m_cacheCapacity) * 40);
-        // A live cache shrinks only under pressure or low headroom (ChooseGIRadianceCacheCapacity). Re-growing waits for
-        // the next history reset.
-        uint32_t desired = ChooseGIRadianceCacheCapacity(m_cacheCapacity, planned, !m_valid, memory.IsUnderPressure());
-        if (desired != m_cacheCapacity)
-        {
-            DestroyRadianceCache();
-            const uint32_t strides[] = {8, 16, 16};
-            const char*    names[]   = {"gi_cache_keys", "gi_cache_accumulation", "gi_cache_resolved"};
-            bool           allocated = false;
-            while (desired != 0 && !allocated)
-            {
-                allocated = true;
-                for (uint32_t index = 0; index < 3 && allocated; ++index)
-                {
-                    m_cacheBuffers[index] = m_device->CreateStorageBuffer(desired * strides[index], nullptr, names[index]);
-                    allocated             = m_cacheBuffers[index] != nullptr;
-                }
-                if (!allocated)
-                {
-                    DestroyRadianceCache();
-                    desired /= 2;
-                }
-            }
-            m_cacheCapacity = desired;
-        }
-    }
-    // Log the chosen size, zero included, when it is first requested or changes; not on every re-plan.
-    if (requested && (requested != m_cacheRequested || m_cacheCapacity != previousCapacity))
-    {
-        LOGI("GI radiance cache: {} entries, {} bytes, {}-bit keys, enabled={}", m_cacheCapacity,
-             uint64_t(m_cacheCapacity) * 40, m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32, enabled);
-    }
-    m_cacheRequested = requested;
-    if (m_cacheCapacity != 0)
-    {
-        RenderGraph*   graph            = m_device->GetCurrentFrameRDG();
-        const uint32_t groups           = (m_cacheCapacity + 255u) / 256u;
-        const uint32_t bits             = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32;
-        m_cacheNeedsClear              |= !m_valid;
-        m_cacheUniforms.camera          = m_recordedViewPosition;
-        const float sceneScale          = m_scene->GetVoxelSceneBounds().GetMaxExtent();
-        m_cacheUniforms.grid.x          = std::max(sceneScale * 0.0002f, 1e-7f);
-        m_cacheUniforms.grid.y          = std::max(sceneScale * 0.02f, 1e-5f);
-        m_cacheUniforms.previousCamera  = m_uniforms.previousViewPosition;
-        m_cacheUniforms.limits          = glm::uvec4(m_cacheCapacity, std::min(voxelGI.GetSettings().historyFrames, 255u), 120u,
-                                                     m_uniforms.bounce.z != 0u ? 1u : 0u);
-        m_cacheUniforms.grid.z          = m_recordedViewPosition != m_uniforms.previousViewPosition ? 1.0f : 0.0f;
-        if (m_cacheNeedsClear)
-        {
-            m_cacheUniforms.grid.w = 1.0f;
-            RDGComputePassDesc clear;
-            clear.SetShaderProgramName(NameID(fmt::format("GICacheResolve{}SP", bits)));
-            clear.SetPassTag("InitializeGICache");
-            BindRadianceCache(clear);
-            graph->AddComputePass(std::move(clear)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
-                encoder.Dispatch(groups, 1, 1);
-            });
-            m_cacheUniforms.grid.w = 0.0f;
-        }
-        RDGRayTracingPassDesc update;
-        update.SetShaderProgramName(NameID(fmt::format("GICacheUpdate{}{}SP", bits, noGuide ? "NoGuide" : "")));
-        update.SetPassTag("GICacheUpdate");
-        BindGuides(update);
-        voxelGI.BindHardwareRayInputs(update, false);
-        voxelGI.BindLightingInputs(update, true);
-        voxelGI.BindEnvironmentSamplingInputs(update);
-        update.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
-        BindRadianceCache(update);
-        SetHybridRayTracingGroups(update, 2);
-        const glm::uvec2 extent = (m_extent + glm::uvec2(3)) / 4u;
-        graph->AddRayTracingPass(std::move(update)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
-            encoder.TraceRays(extent.x, extent.y, 1);
-        });
-        RDGComputePassDesc resolve;
-        resolve.SetShaderProgramName(NameID(fmt::format("GICacheResolve{}SP", bits)));
-        resolve.SetPassTag("GICacheResolve");
-        BindRadianceCache(resolve);
-        graph->AddComputePass(std::move(resolve)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
-            encoder.Dispatch(groups, 1, 1);
-        });
-    }
-}
-
-void HybridGIRenderer::RecordNativeProbeBenchmark(VoxelGIRenderer& voxelGI)
-{
-    m_nativeProbeRaySlots = 0;
-    if (voxelGI.GetSettings().nativeProbeBenchmark && m_cacheCapacity != 0 && voxelGI.UsesRayTracingPipeline())
-    {
-        RenderGraph*     graph      = m_device->GetCurrentFrameRDG();
-        const glm::uvec2 tiles      = (m_outputExtent + glm::uvec2(15)) / 16u;
-        const uint32_t   baseProbes = tiles.x * tiles.y;
-        const uint32_t   probes     = baseProbes + (baseProbes + 3u) / 4u;
-        RDGBufferDesc    buffer;
-        buffer.name = "native_probe_benchmark_rays";
-        buffer.size = uint64_t(probes) * 64u * sizeof(Vec4);
-        buffer.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-        const RDGBuffer       rays = graph->GetResourceManager()->CreateBuffer(buffer);
-        RDGRayTracingPassDesc trace;
-        trace.SetShaderProgramName(
-            NameID(fmt::format("NativeProbeBenchmark{}SP", m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32)));
-        trace.SetPassTag("NativeProbeBenchmark");
-        BindHybridReceiverGuides(trace, m_sampler, m_uniforms);
-        voxelGI.BindHardwareRayInputs(trace, false);
-        voxelGI.BindLightingInputs(trace, true);
-        voxelGI.BindEnvironmentSamplingInputs(trace);
-        trace.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
-        BindRadianceCache(trace);
-        trace.BindStorageBuffer("NativeProbeRays", rays, RDGContentGuarantee::eFullWrite);
-        HeapVector<RHIRayTracingShaderGroup> groups = {{RHIRayTracingShaderGroupType::eRayGeneration, 0},
-                                                       {RHIRayTracingShaderGroupType::eMiss, 1},
-                                                       {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, 2, 3}};
-        trace.SetShaderGroups(std::move(groups), 1);
-        graph->AddRayTracingPass(std::move(trace)).RecordPassCommands([probes](RDGPassCmdEncoder& encoder) {
-            encoder.TraceRays(64, probes, 1);
-        });
-        m_nativeProbeRaySlots = probes * 64u;
-    }
-}
-
 void HybridGIRenderer::Dispatch(RDGComputePassDesc&& pass, bool fullResolution)
 {
     const glm::uvec2 groups = ((fullResolution ? m_outputExtent : m_extent) + glm::uvec2(7)) / 8u;
@@ -1156,8 +1001,6 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                  || settings.worldCacheSecondarySpecular != m_previousSettings.worldCacheSecondarySpecular
                  || settings.diffuseTemporalM != m_previousSettings.diffuseTemporalM
                  || settings.reflectionTemporalM != m_previousSettings.reflectionTemporalM
-                 || settings.radianceCache != m_previousSettings.radianceCache
-                 || settings.nativeProbeBenchmark != m_previousSettings.nativeProbeBenchmark
                  || settings.worldRadianceCache != m_previousSettings.worldRadianceCache
                  || settings.worldCacheFeedback != m_previousSettings.worldCacheFeedback
                  || settings.rayTracingPipeline != m_previousSettings.rayTracingPipeline
@@ -1168,27 +1011,6 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                  || settings.probeCachePrefetch != m_previousSettings.probeCachePrefetch
                  || settings.probeCacheMatureMix != m_previousSettings.probeCacheMatureMix
                  || settings.probeRadianceCache != m_previousSettings.probeRadianceCache
-                 || settings.probeSamplingPattern != m_previousSettings.probeSamplingPattern
-                 || settings.probePlacement != m_previousSettings.probePlacement
-                 || settings.probeJitterIndex != m_previousSettings.probeJitterIndex
-                 || settings.probeNearField != m_previousSettings.probeNearField
-                 || settings.nearFieldSpacing != m_previousSettings.nearFieldSpacing
-                 || settings.probeSpatialFilter != m_previousSettings.probeSpatialFilter
-                 || settings.probeGatherDiagnostic != m_previousSettings.probeGatherDiagnostic
-                 || settings.probeAnchorOwnership != m_previousSettings.probeAnchorOwnership
-                 || settings.probeFilterAnchors != m_previousSettings.probeFilterAnchors
-                 || settings.probeStillRecenter != m_previousSettings.probeStillRecenter
-                 || settings.probeGatherSlope != m_previousSettings.probeGatherSlope
-                 || settings.probeAnchorPersist != m_previousSettings.probeAnchorPersist
-                 || settings.probeGatherDedupe != m_previousSettings.probeGatherDedupe
-                 || settings.probeAdaptive != m_previousSettings.probeAdaptive
-                 || settings.probeStableAnchors != m_previousSettings.probeStableAnchors
-                 || settings.probeFilterDirect != m_previousSettings.probeFilterDirect
-                 || settings.probeFilterFast != m_previousSettings.probeFilterFast
-                 || settings.probeStableGather != m_previousSettings.probeStableGather
-                 || settings.probeAnchorRamp != m_previousSettings.probeAnchorRamp
-                 || settings.glossySurfaceHistory != m_previousSettings.glossySurfaceHistory
-                 || settings.roughFootprintHistory != m_previousSettings.roughFootprintHistory
                  || settings.samplingPhase != m_previousSettings.samplingPhase || settings.samples != m_previousSettings.samples
                  || settings.rayProvider != m_previousSettings.rayProvider
                  || settings.normalBiasVoxels != m_previousSettings.normalBiasVoxels
@@ -1305,11 +1127,6 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
         }
         else
         {
-            RecordRadianceCache(voxelGI,
-                                (settings.radianceCache || settings.nativeProbeBenchmark) && voxelGI.UsesRayTracingPipeline()
-                                    && !reference,
-                                noGuide);
-            RecordNativeProbeBenchmark(voxelGI);
             RenderGraph*        graph     = m_device->GetCurrentFrameRDG();
             RDGResourceManager* resources = graph->GetResourceManager();
             RDGTextureDesc      desc;
@@ -1459,20 +1276,6 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                 {
                     voxelGI.BindSecondaryBRDF(trace);
                 }
-            }
-            else if (m_cacheCapacity != 0 && settings.radianceCache)
-            {
-                trace.SetShaderProgramName(NameID(fmt::format("GICacheTrace{}{}{}{}{}SP",
-                                                              countRequested ? "Counts"
-                                                              : restir       ? "ReSTIR"
-                                                                             : "",
-                                                              countRequested ? ""
-                                                              : noGuide      ? "NoGuide"
-                                                                             : "",
-                                                              reuseData.youngReceiver.y != 0u ? "Young" : "",
-                                                              m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32,
-                                                              m_deterministicGuideCapture ? "Exact" : "")));
-                BindRadianceCache(trace);
             }
             BindTraceInputs(trace, voxelGI, reuseData, worldTrace && field);
             if (restir)
@@ -1700,37 +1503,8 @@ DebugOutputDescription HybridGIRenderer::BuildDebugView(const RenderView& view, 
     }
     else if (description.available && selection.output == DebugOutput::eGICache)
     {
-        description.available = m_cacheCapacity != 0 && selection.face < (m_rayCountsRecorded ? 4u : 2u);
-        description.reason    = "Enable the HW radiance cache; query-rate and trace faces also require ray counts.";
-        if (description.available)
-        {
-            description.reason.clear();
-            description.width     = m_extent.x;
-            description.height    = m_extent.y;
-            description.faceCount = m_rayCountsRecorded ? 4u : 2u;
-            description.format    = DataFormat::eR32G32B32A32SFloat;
-            description.interpretation =
-                "Faces: world hash cells, occupied slots (green; red is age), query hit rate, traces per texel.";
-            DebugVisualizationData data;
-            data.selection.x         = selection.face;
-            data.selection.z         = ((m_extent.x + 15u) / 16u) * ((m_extent.y + 15u) / 16u) * 4u;
-            data.range.y             = float(std::max(m_uniforms.sampling.y * 3u, 1u));
-            RDGGraphicsPassDesc pass = MakeDebugVisualizationPass(
-                view, m_device->GetGPUInfo().supportBufferInt64Atomics ? "GICacheDebug64SP" : "GICacheDebug32SP", data);
-            BindRadianceCache(pass);
-            if (m_extent == m_outputExtent)
-            {
-                pass.BindSampledTexture("cachePosition", m_sampler, "offscreen_position");
-                pass.BindSampledTexture("cacheNormal", m_sampler, "offscreen_normal");
-            }
-            else
-            {
-                pass.BindSampledTexture("cachePosition", m_sampler, m_receiverGuides[5]);
-                pass.BindSampledTexture("cacheNormal", m_sampler, m_receiverGuides[1]);
-            }
-            pass.BindStorageBuffer("CacheTraceCounts", m_rayCountsRecorded ? m_rayCountOutput : m_cacheBuffers[1]);
-            AddDebugVisualizationPass(*m_device->GetCurrentFrameRDG(), std::move(pass));
-        }
+        description.available = false;
+        description.reason    = "The world cache is not active in this view.";
     }
     else if (description.available && m_probePath)
     {
@@ -1851,7 +1625,6 @@ void HybridGIRenderer::OnRenderGraphExecuted(RenderFrameResult result)
 
     if (m_recorded && succeeded)
     {
-        m_cacheNeedsClear    = false;
         m_outputHistoryValid = m_stabilizeOutput;
         for (uint32_t side = 0; side < 2; ++side)
         {
@@ -1908,8 +1681,6 @@ void HybridGIRenderer::Destroy()
 
 void HybridGIRenderer::DestroyPixelHistory()
 {
-    m_nativeProbeRaySlots = 0;
-    DestroyRadianceCache();
     for (uint32_t side = 0; side < 2; ++side)
     {
         for (uint32_t texture = 0; texture < OutputCount; ++texture)

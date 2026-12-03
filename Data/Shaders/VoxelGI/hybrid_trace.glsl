@@ -547,18 +547,6 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
         HybridRayResult hit               = MakeHybridRayResult(false, position, vec3(0), ivec3(-1), true);
         uint hitSeed = HybridHash(HybridMorton(uvec2(p)) ^ HybridHash(sequence * diffuseSamples + i) ^ seed ^ 0xb01ce123u);
         PrepareRayHitLighting(hitSeed, true, specularSlot ? 3u : 2u);
-#ifdef HYBRID_RADIANCE_CACHE
-        float cacheRoughness = clamp(texelFetch(receiverRoughness, p, 0).g, 0.04, 1.0);
-        rayCacheCone         = specularSlot ? cacheRoughness * cacheRoughness : -1.0;
-#    ifdef HYBRID_RESTIR
-        // A diffuse ray may also estimate the rough reflection lobe. Both consumers
-        // must satisfy the footprint rule before its secondary shading can be cached.
-        if (reflectFromDiffuse)
-        {
-            rayCacheCone = diffuseReflectionRoughness * diffuseReflectionRoughness;
-        }
-#    endif
-#endif
         if (inDomain)
         {
             hit = TraceFeature(visibilityFeature, position, ng, w, radianceEnabled && sharedBounce);
@@ -777,9 +765,6 @@ void TraceSpecular(ivec2      p,
                 uint hitSeed =
                     HybridHash(HybridMorton(uvec2(p)) ^ HybridHash(hybrid.sampling.x * specularSamples + i) ^ 0x5eec1234u);
                 PrepareRayHitLighting(hitSeed, false, 3u);
-#    ifdef HYBRID_RADIANCE_CACHE
-                rayCacheCone = roughness * roughness;
-#    endif
                 bool            sharedReflection = FeatureHardware(SPECULAR_PROVIDER) == FeatureHardware(REFLECTION_PROVIDER);
                 HybridRayResult hit =
                     TraceFeature(SPECULAR_PROVIDER, position, ng, w, hybrid.reflection.x != 0u && sharedReflection);
@@ -1020,15 +1005,11 @@ void main()
 #if defined(HYBRID_COUNT_RAYS)
     if (HybridInView(p))
     {
-        uvec2 extent      = uvec2(textureSize(receiverDepth, 0));
-        uvec2 tiles       = (extent + 15u) / 16u;
-        uint  offset      = tiles.x * tiles.y * (ZEN_GI_TRACE_COUNT_WORDS / 4u) + uint(p.y * int(extent.x) + p.x) * 2u;
-        rayCounts[offset] = traceBreakdown;
-#    ifdef HYBRID_RADIANCE_CACHE
-        rayCounts[offset + 1u] = uvec4(cacheTraceCounts, 0u, 0u);
-#    else
-        rayCounts[offset + 1u] = uvec4(0); // cache queries, cache hits, reserved, reserved.
-#    endif
+        uvec2 extent           = uvec2(textureSize(receiverDepth, 0));
+        uvec2 tiles            = (extent + 15u) / 16u;
+        uint  offset           = tiles.x * tiles.y * (ZEN_GI_TRACE_COUNT_WORDS / 4u) + uint(p.y * int(extent.x) + p.x) * 2u;
+        rayCounts[offset]      = traceBreakdown;
+        rayCounts[offset + 1u] = uvec4(0); // Reserved.
     }
 #endif
 #if defined(HYBRID_COUNT_RAYS) && defined(HYBRID_RAY_PIPELINE)

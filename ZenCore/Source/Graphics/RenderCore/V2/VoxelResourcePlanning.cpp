@@ -7,15 +7,6 @@
 
 namespace zen::rc
 {
-uint32_t PlanGIRadianceCache(const RHIGPUMemoryStats& memory,
-                             const RHIGPUInfo&        gpu,
-                             const Vec3&              sceneExtent,
-                             uint64_t                 existingBytes)
-{
-    const uint32_t strides[] = {8, 16, 16};
-    return PlanGIRadianceCache(memory, gpu, sceneExtent, existingBytes, strides);
-}
-
 uint32_t PlanGIRadianceCache(const RHIGPUMemoryStats&  memory,
                              const RHIGPUInfo&         gpu,
                              const Vec3&               sceneExtent,

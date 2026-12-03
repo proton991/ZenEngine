@@ -26,10 +26,8 @@ TEST(VoxelGIRuntimeSettings, ReloadRejectsInvalidValuesWithoutPartiallyApplying)
                               "voxel_gi_ray_provider=legacy",
                               "voxel_gi_probe_radiance_cache=invalid",
                               "voxel_gi_rt_shadows=invalid",
-                              "voxel_gi_backend=invalid",
                               "voxel_gi_restir_spatial_samples=0",
                               "voxel_gi_restir_spatial_samples=5",
-                              "voxel_gi_compute_traversal=invalid",
                               "voxel_gi_field_resolution=0",
                               "voxel_gi_field_resolution=16",
                               "voxel_gi_field_resolution=96",
@@ -72,7 +70,7 @@ TEST(VoxelGIRuntimeSettings, ReloadRejectsInvalidValuesWithoutPartiallyApplying)
 
 TEST(VoxelGIRuntimeSettings, TierChoiceIgnoresRemovedOverridesAndKeepsLightingEnables)
 {
-    std::istringstream     stream("voxel_gi_backend=compute\nvoxel_gi_sky_backend=hardware\n"
+    std::istringstream     stream("voxel_gi_ray_provider=voxel\nvoxel_gi_sky_backend=hardware\n"
                                   "voxel_gi_reflections_backend=hardware\nvoxel_gi_shadows_backend=hardware\n"
                                   "voxel_gi_rt_shadows=false\nvoxel_gi_reflections=false\n");
     platform::ConfigLoader config(stream);
@@ -124,9 +122,7 @@ TEST(VoxelGIRuntimeSettings, LoadsHybridControlsTransactionally)
 {
     std::istringstream     stream("voxel_gi_samples=4\nvoxel_gi_history_frames=64\nvoxel_gi_ray_provider=hardware\n"
                                   "voxel_gi_temporal=false\nvoxel_gi_filter=false\nvoxel_gi_specular_occlusion=false\n"
-                                  "voxel_gi_reflections=false\nvoxel_gi_rt_shadows=false\n"
-                                  // Removed key: configs written before the constant history windows still load.
-                                  "voxel_gi_history_response=global\n");
+                                  "voxel_gi_reflections=false\nvoxel_gi_rt_shadows=false\n");
     platform::ConfigLoader config(stream);
     VoxelGIRuntimeSettings settings;
     ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings));
@@ -157,7 +153,7 @@ TEST(VoxelGIRuntimeSettings, ReferenceSamplesAcceptOnlyTheDiagnosticBudgets)
     }
 }
 
-TEST(VoxelGIRuntimeSettings, SparseReferenceRequiresAReferenceBudgetAndPresetsRestoreDenseSampling)
+TEST(VoxelGIRuntimeSettings, SparseReferenceRequiresAReferenceBudgetAndOptimalRestoresDenseSampling)
 {
     VoxelGIRuntimeSettings settings;
     settings.cone.referenceTileStride = 8;
@@ -170,29 +166,16 @@ TEST(VoxelGIRuntimeSettings, SparseReferenceRequiresAReferenceBudgetAndPresetsRe
         EXPECT_FALSE(ValidateVoxelGISettings(settings.cone)) << stride;
     }
     settings.cone.referenceTileStride = 8;
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings));
     EXPECT_EQ(settings.cone.referenceSamples, 0u);
     EXPECT_EQ(settings.cone.referenceTileStride, 1u);
     EXPECT_TRUE(ValidateVoxelGISettings(settings.cone));
 }
 
-// Compute GI traces the distance field. Older configs that chose the software BVH or occupancy
-// bricks load as the field; an occupancy resolution does not set the field resolution.
-TEST(VoxelGIRuntimeSettings, LegacyTraversalKeysMigrateToTheFieldAndFieldResolutionsLoad)
+TEST(VoxelGIRuntimeSettings, FieldResolutionsLoad)
 {
     const VoxelGISettings defaults;
     EXPECT_EQ(defaults.fieldResolution, 64u);
-    for (const char* traversal : {"triangles", "bricks", "field"})
-    {
-        std::istringstream stream(
-            std::string("voxel_gi_compute_traversal=") + traversal
-            + "\nvoxel_gi_brick_resolution=256\nvoxel_gi_backend=compute\nvoxel_gi_shadows_backend=hardware\n");
-        platform::ConfigLoader config(stream);
-        VoxelGIRuntimeSettings settings;
-        ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings)) << traversal;
-        EXPECT_EQ(settings.cone.fieldResolution, 64u);
-        EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 0u);
-    }
     for (uint32_t resolution : {32u, 64u})
     {
         std::istringstream     stream("voxel_gi_field_resolution=" + std::to_string(resolution) + "\n");
@@ -219,29 +202,37 @@ TEST(VoxelGIRuntimeSettings, TraversalValidationRejectsInvalidResolutions)
     EXPECT_TRUE(ValidateVoxelGISettings(invalid));
 }
 
-// Brick-traced direct shadows were removed; configs that still name them load with triangle shadows.
-TEST(VoxelGIRuntimeSettings, RemovedShadowTraversalKeyIsIgnored)
+// Keys of removed features and older key names load without effect: the configuration stays optimal.
+TEST(VoxelGIRuntimeSettings, RemovedKeysAreIgnored)
 {
-    std::istringstream     stream("voxel_gi_shadow_traversal=bricks\n");
+    std::istringstream     stream("voxel_gi_shadow_traversal=bricks\nvoxel_gi_mode=per-pixel\nvoxel_gi_backend=compute\n"
+                                  "voxel_gi_compute_traversal=bricks\nvoxel_gi_brick_resolution=256\n"
+                                  "voxel_gi_history_response=global\nvoxel_gi_relax_denoiser=false\n"
+                                  "voxel_gi_radiance_cache=true\nvoxel_gi_native_probe_benchmark=true\n");
     platform::ConfigLoader config(stream);
     VoxelGIRuntimeSettings settings;
     ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings));
     EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Optimal);
+    std::istringstream     empty;
+    platform::ConfigLoader emptyConfig(empty);
+    VoxelGIRuntimeSettings defaults;
+    ASSERT_TRUE(LoadVoxelGIRuntimeSettings(emptyConfig, defaults));
+    EXPECT_EQ(settings, defaults);
 }
 
-// The field resolution is live, needs no voxel GI rebuild, and presets restore it.
-TEST(VoxelGIRuntimeSettings, FieldResolutionIsLiveAndPresetsRestoreIt)
+// The field resolution is live, needs no voxel GI rebuild, and the optimal configuration restores it.
+TEST(VoxelGIRuntimeSettings, FieldResolutionIsLiveAndOptimalRestoresIt)
 {
     VoxelGIRuntimeSettings settings;
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings));
     EXPECT_EQ(settings.cone.fieldResolution, 64u);
     const VoxelGIRuntimeSettings previous = settings;
     settings.cone.fieldResolution         = 32;
     EXPECT_FALSE(RequiresVoxelGIRebuild(previous, settings));
     EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Custom);
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings));
     EXPECT_EQ(settings.cone.fieldResolution, 64u);
-    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Medium);
+    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Optimal);
 }
 
 // Without usable ray queries GI resolves to Compute, while default direct shadows use maps.
@@ -264,26 +255,26 @@ TEST(VoxelGIRuntimeSettings, DefaultPresetUsesHardwareOrComputeField)
     EXPECT_FALSE(compute.cone.UsesRayShadows(false));
 }
 
-TEST(VoxelGIRuntimeSettings, ModeOverridesPreserveUnspecifiedSetupValues)
+TEST(VoxelGIRuntimeSettings, MethodOverridesPreserveUnspecifiedSetupValues)
 {
     VoxelGIRuntimeSettings settings;
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Balanced, settings));
-    EXPECT_TRUE(settings.cone.restirGI);
-    EXPECT_EQ(settings.cone.pixelResolutionDivisor, 4u);
-    EXPECT_EQ(settings.cone.restirSpatialSamples, 2u);
-    settings.shadowMapResolution = 512;
-    settings.asyncCompute        = platform::AsyncComputeMode::eAuto;
-    std::istringstream     input("voxel_gi_mode=screen-probes\nvoxel_gi_backend=auto\n");
+    SetGIMethod(settings.cone, GIMethod::PixelReSTIR);
+    settings.cone.pixelResolutionDivisor = 4;
+    settings.cone.restirSpatialSamples   = 2;
+    settings.shadowMapResolution         = 512;
+    settings.asyncCompute                = platform::AsyncComputeMode::eAuto;
+    std::istringstream     input("voxel_gi_method=screen-probes\n");
     platform::ConfigLoader config(input);
     ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings, &settings));
     EXPECT_EQ(GetGIMethod(settings.cone), GIMethod::ScreenProbes);
-    EXPECT_TRUE(settings.cone.rayTracingPipeline);
     EXPECT_TRUE(settings.cone.worldRadianceCache);
     EXPECT_FALSE(settings.cone.restirGI);
+    EXPECT_EQ(settings.cone.pixelResolutionDivisor, 4u);
+    EXPECT_EQ(settings.cone.restirSpatialSamples, 2u);
     EXPECT_EQ(settings.shadowMapResolution, 512u);
     EXPECT_EQ(settings.asyncCompute, platform::AsyncComputeMode::eAuto);
     const VoxelGIRuntimeSettings saved = settings;
-    std::istringstream           invalid("voxel_gi_mode=typo\n");
+    std::istringstream           invalid("voxel_gi_method=typo\n");
     platform::ConfigLoader       bad(invalid);
     EXPECT_FALSE(LoadVoxelGIRuntimeSettings(bad, settings, &settings));
     EXPECT_EQ(settings, saved);
@@ -291,14 +282,14 @@ TEST(VoxelGIRuntimeSettings, ModeOverridesPreserveUnspecifiedSetupValues)
 
 TEST(VoxelGIRuntimeSettings, DefaultShadowFallbackKeepsRequestedProviders)
 {
-    for (VoxelGIPreset preset : {VoxelGIPreset::Low, VoxelGIPreset::Medium, VoxelGIPreset::High, VoxelGIPreset::Ultra})
+    for (VoxelGISettings::RayProvider provider : {VoxelGISettings::RayProvider::Auto, VoxelGISettings::RayProvider::Voxel})
     {
-        VoxelGIRuntimeSettings settings;
-        ASSERT_TRUE(ApplyVoxelGIPreset(preset, settings));
-        const VoxelGISettings requested = settings.cone;
-        EXPECT_FALSE(settings.cone.UsesRayShadows(false));
-        EXPECT_EQ(settings.cone.UsesRayShadows(true), preset != VoxelGIPreset::Low);
-        EXPECT_EQ(settings.cone, requested);
+        VoxelGISettings settings;
+        settings.rayProvider            = provider;
+        const VoxelGISettings requested = settings;
+        EXPECT_FALSE(settings.UsesRayShadows(false));
+        EXPECT_EQ(settings.UsesRayShadows(true), provider != VoxelGISettings::RayProvider::Voxel);
+        EXPECT_EQ(settings, requested);
     }
     VoxelGISettings settings;
     settings.rayProvider = VoxelGISettings::RayProvider::Hardware;
@@ -321,10 +312,9 @@ TEST(VoxelGIRuntimeSettings, DefaultShadowFallbackKeepsRequestedProviders)
 // Configs that selected software BVH shadow rays now use shadow maps; their providers are kept.
 TEST(VoxelGIRuntimeSettings, LegacySoftwareShadowConfigsUseShadowMaps)
 {
-    const char* const configs[]{
-        "voxel_gi_backend=compute\n",          "voxel_gi_shadows_backend=compute\n",
-        "voxel_gi_ray_provider=voxel\n",       "voxel_gi_ray_provider=voxel\nvoxel_gi_rt_shadows=false\n",
-        "voxel_gi_shadows_backend=hardware\n", "voxel_gi_rt_shadows=false\n"};
+    const char* const configs[]{"voxel_gi_shadows_backend=compute\n", "voxel_gi_ray_provider=voxel\n",
+                                "voxel_gi_ray_provider=voxel\nvoxel_gi_rt_shadows=false\n",
+                                "voxel_gi_shadows_backend=hardware\n", "voxel_gi_rt_shadows=false\n"};
     for (const char* text : configs)
     {
         SCOPED_TRACE(text);
@@ -340,21 +330,20 @@ TEST(VoxelGIRuntimeSettings, LegacySoftwareShadowConfigsUseShadowMaps)
     }
 }
 
-TEST(VoxelGIRuntimeSettings, IndirectDiffuseSwitchesLiveAndPresetsRestoreIt)
+// The GI tracing passes are lighting content: switching one is live and keeps the optimal configuration.
+TEST(VoxelGIRuntimeSettings, IndirectDiffuseSwitchesLiveAsContent)
 {
     VoxelGIRuntimeSettings settings;
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings));
     EXPECT_TRUE(settings.cone.indirectDiffuse);
     const VoxelGIRuntimeSettings previous = settings;
     settings.cone.indirectDiffuse         = false;
+    settings.cone.specularOcclusion       = false;
     EXPECT_FALSE(RequiresVoxelGIRebuild(previous, settings));
-    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Custom);
-    // Presets switch both GI tracing passes back on.
-    settings.cone.specularOcclusion = false;
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
-    EXPECT_TRUE(settings.cone.indirectDiffuse);
-    EXPECT_TRUE(settings.cone.specularOcclusion);
-    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Medium);
+    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Optimal);
+    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings));
+    EXPECT_FALSE(settings.cone.indirectDiffuse);
+    EXPECT_FALSE(settings.cone.specularOcclusion);
     std::istringstream     stream("voxel_gi_indirect_diffuse=false\n");
     platform::ConfigLoader config(stream);
     VoxelGIRuntimeSettings loaded;
@@ -365,19 +354,26 @@ TEST(VoxelGIRuntimeSettings, IndirectDiffuseSwitchesLiveAndPresetsRestoreIt)
 TEST(VoxelGIRuntimeSettings, PresetsAllowExplicitOverridesAndRejectInvalidNamesTransactionally)
 {
     VoxelGIRuntimeSettings settings;
-    for (uint32_t index = 1; index <= static_cast<uint32_t>(VoxelGIPreset::Optimal); ++index)
-    {
-        const VoxelGIPreset    preset = static_cast<VoxelGIPreset>(index);
-        std::istringstream     stream(std::string("voxel_gi_preset=") + GetVoxelGIPresetName(preset));
-        platform::ConfigLoader config(stream);
-        ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings));
-        EXPECT_EQ(GetVoxelGIPreset(settings), preset);
-    }
-    std::istringstream     overrides("voxel_gi_preset=ultra\nvoxel_resolution=64\nvoxel_gi_ray_provider=voxel\n");
+    std::istringstream     stream(std::string("voxel_gi_preset=") + GetVoxelGIPresetName(VoxelGIPreset::Optimal));
+    platform::ConfigLoader config(stream);
+    ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings));
+    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Optimal);
+    std::istringstream     overrides("voxel_gi_preset=optimal\nvoxel_resolution=64\nvoxel_gi_ray_provider=voxel\n");
     platform::ConfigLoader overrideConfig(overrides);
     ASSERT_TRUE(LoadVoxelGIRuntimeSettings(overrideConfig, settings));
-    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Medium);
+    EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Custom);
+    EXPECT_EQ(settings.resolution, 64u);
     EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 0u);
+    // A removed preset's name loads as custom: explicit keys apply over the built-in values.
+    for (const char* removed : {"low", "medium", "high", "ultra", "native", "balanced"})
+    {
+        std::istringstream     old(std::string("voxel_gi_preset=") + removed + "\nvoxel_gi_samples=2\n");
+        platform::ConfigLoader oldConfig(old);
+        VoxelGIRuntimeSettings loaded;
+        ASSERT_TRUE(LoadVoxelGIRuntimeSettings(oldConfig, loaded)) << removed;
+        EXPECT_EQ(GetVoxelGIPreset(loaded), VoxelGIPreset::Custom) << removed;
+        EXPECT_EQ(loaded.cone.samples, 2u) << removed;
+    }
     const VoxelGIRuntimeSettings previous = settings;
     std::istringstream           invalid("voxel_gi_preset=invalid\n");
     platform::ConfigLoader       invalidConfig(invalid);
@@ -405,7 +401,7 @@ TEST(VoxelGIRuntimeSettings, AutomaticProviderFollowsRayQueryCapability)
     VoxelGIRuntimeSettings settings;
     RHIGPUInfo             gpu;
     gpu.rayQuery = {true, true, true, true, true, 256};
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    settings     = {};
     EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "ray_query_available");
     EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 63u);
     // Device and driver identity never select the tier.
@@ -415,18 +411,18 @@ TEST(VoxelGIRuntimeSettings, AutomaticProviderFollowsRayQueryCapability)
         gpu.vendorID         = std::get<0>(identity);
         gpu.deviceID         = std::get<1>(identity);
         gpu.driverVersionRaw = std::get<2>(identity);
-        ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+        settings             = {};
         EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "ray_query_available");
         EXPECT_EQ(settings.cone.rayProvider, VoxelGISettings::RayProvider::Hardware);
     }
-    // Inherited Auto is resolved for any configuration, not only the Medium preset.
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    // Inherited Auto is resolved for any configuration.
+    settings            = {};
     settings.resolution = 128;
     EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "ray_query_available");
     EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 63u);
     // Native-address support is optional; Metal encodes native instance references.
     gpu.rayQuery.bufferDeviceAddress = false;
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    settings                         = {};
     EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "ray_query_available");
     EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 63u);
     // Each missing required capability selects the whole Compute tier.
@@ -436,17 +432,18 @@ TEST(VoxelGIRuntimeSettings, AutomaticProviderFollowsRayQueryCapability)
     {
         gpu.rayQuery          = {true, true, true, true, true, 256};
         gpu.rayQuery.*feature = false;
-        ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+        settings              = {};
         EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "ray_query_unavailable");
         EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 0u);
     }
     gpu.rayQuery = {true, true, true, true, true, 0};
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    settings     = {};
     EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "ray_query_unavailable");
     EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 0u);
     // Explicit backends are never re-resolved.
-    gpu.rayQuery = {true, true, true, true, true, 256};
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Low, settings));
+    gpu.rayQuery              = {true, true, true, true, true, 256};
+    settings                  = {};
+    settings.cone.rayProvider = VoxelGISettings::RayProvider::Voxel;
     EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "explicit_provider");
     EXPECT_EQ(settings.cone.GetHardwareFeatureMask(), 0u);
 }
@@ -468,13 +465,13 @@ TEST(VoxelGIRuntimeSettings, AutomaticTierRequiresTheConfiguredHardwarePipeline)
     EXPECT_STREQ(GetHardwareTierUnavailableReason(settings.cone, gpu), "ray_query_unavailable");
 
     // Auto resolves to Compute when the configured HW tier cannot run.
-    gpu.rayQuery   = {true, true, true, true, true, 256};
-    gpu.rayTracing = {};
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    gpu.rayQuery                     = {true, true, true, true, true, 256};
+    gpu.rayTracing                   = {};
+    settings                         = {};
     settings.cone.rayTracingPipeline = true;
     EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "rt_pipeline_unavailable");
     EXPECT_EQ(settings.cone.rayProvider, VoxelGISettings::RayProvider::Voxel);
-    ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Medium, settings));
+    settings                         = {};
     settings.cone.rayTracingPipeline = false;
     EXPECT_STREQ(ResolveVoxelGIAutomaticProvider(settings, gpu), "ray_query_available");
     EXPECT_EQ(settings.cone.rayProvider, VoxelGISettings::RayProvider::Hardware);
@@ -496,26 +493,11 @@ TEST(VoxelGIRuntimeSettings, AutomaticTierRequiresTheConfiguredHardwarePipeline)
 TEST(VoxelGIRuntimeSettings, OptimalConfigurationFollowsCapabilityAndKeepsContent)
 {
     VoxelGIRuntimeSettings requested;
-    requested.cone.samplingPhase         = 3;
-    requested.cone.probeNearField        = VoxelGISettings::ProbeNearField::FarNormalized;
-    requested.cone.nearFieldSpacing      = 4;
-    requested.cone.probeSpatialFilter    = false;
-    requested.cone.probeGatherDiagnostic = 3;
-    requested.cone.probeAnchorOwnership  = VoxelGISettings::ProbeAnchorOwnership::Surface;
-    requested.cone.probeFilterAnchors    = true;
-    requested.cone.probeStillRecenter    = false;
-    requested.cone.probeGatherSlope      = VoxelGISettings::ProbeGatherSlope::Off;
-    requested.cone.probeAnchorPersist    = true;
-    requested.cone.probeGatherDedupe     = true;
-    requested.cone.probeAdaptive         = VoxelGISettings::ProbeAdaptive::Stable;
-    requested.cone.probeStableAnchors    = true;
-    requested.cone.probeFilterDirect     = true;
-    requested.cone.probeAnchorRamp       = 4;
-    requested.cone.probeFilterFast       = true;
-    requested.cone.probeStableGather     = true;
-    requested.cone.indirectIntensity     = 2.0f;
-    requested.cone.reflections           = VoxelGISettings::Reflections::Off;
-    requested.cone.shadows               = false;
+    requested.cone.samplingPhase      = 3;
+    requested.cone.probeRadianceCache = VoxelGISettings::ProbeRadianceCache::Guide;
+    requested.cone.indirectIntensity  = 2.0f;
+    requested.cone.reflections        = VoxelGISettings::Reflections::Off;
+    requested.cone.shadows            = false;
     ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, requested));
     EXPECT_TRUE(requested.optimal);
     EXPECT_EQ(requested.cone.indirectIntensity, 2.0f);
@@ -549,23 +531,8 @@ TEST(VoxelGIRuntimeSettings, OptimalConfigurationFollowsCapabilityAndKeepsConten
         EXPECT_EQ(GetGIShadows(settings.cone), GIShadows::RayTracedReuse);
         EXPECT_EQ(settings.cone.indirectIntensity, 2.0f);
         EXPECT_EQ(settings.cone.samplingPhase, 3u);
-        // Setup-only probe diagnostics survive the preset; a silently reset one measured the default instead.
-        EXPECT_EQ(settings.cone.probeNearField, VoxelGISettings::ProbeNearField::FarNormalized);
-        EXPECT_EQ(settings.cone.nearFieldSpacing, 4u);
-        EXPECT_FALSE(settings.cone.probeSpatialFilter);
-        EXPECT_EQ(settings.cone.probeGatherDiagnostic, 3u);
-        EXPECT_EQ(settings.cone.probeAnchorOwnership, VoxelGISettings::ProbeAnchorOwnership::Surface);
-        EXPECT_TRUE(settings.cone.probeFilterAnchors);
-        EXPECT_FALSE(settings.cone.probeStillRecenter);
-        EXPECT_EQ(settings.cone.probeGatherSlope, VoxelGISettings::ProbeGatherSlope::Off);
-        EXPECT_TRUE(settings.cone.probeAnchorPersist);
-        EXPECT_TRUE(settings.cone.probeGatherDedupe);
-        EXPECT_EQ(settings.cone.probeAdaptive, VoxelGISettings::ProbeAdaptive::Stable);
-        EXPECT_TRUE(settings.cone.probeStableAnchors);
-        EXPECT_TRUE(settings.cone.probeFilterDirect);
-        EXPECT_EQ(settings.cone.probeAnchorRamp, 4u);
-        EXPECT_TRUE(settings.cone.probeFilterFast);
-        EXPECT_TRUE(settings.cone.probeStableGather);
+        // Setup-only probe experiments survive the preset; a silently reset one measured the default instead.
+        EXPECT_EQ(settings.cone.probeRadianceCache, VoxelGISettings::ProbeRadianceCache::Guide);
         EXPECT_EQ(settings.cone.reflections, VoxelGISettings::Reflections::Off);
         EXPECT_FALSE(settings.cone.shadows);
         EXPECT_TRUE(ValidateVoxelGIRuntimeSettings(settings));
@@ -600,7 +567,7 @@ TEST(VoxelGIRuntimeSettings, ConfigurationKeysTurnTheOptimalConfigurationOff)
     for (const char* configuration :
          {"voxel_gi_denoiser=temporal\n", "voxel_gi_method=screen-probes\n", "voxel_gi_tracing=compute\n",
           "voxel_gi_shadows=maps\n", "voxel_gi_restir=false\n", "voxel_gi_pixel_resolution_divisor=2\n",
-          "voxel_gi_mode=per-pixel\n", "voxel_gi_preset=balanced\n", "voxel_gi_preset=custom\n"})
+          "voxel_gi_preset=balanced\n", "voxel_gi_preset=custom\n"})
     {
         std::istringstream     stream(configuration);
         platform::ConfigLoader config(stream);
@@ -757,17 +724,16 @@ TEST(VoxelGIRuntimeSettings, OptionTableNamesAreUniqueAndFound)
     EXPECT_STREQ(FindGIConfigArgument("voxel-resolution")->key, "voxel_resolution");
     EXPECT_EQ(FindGIConfigArgument("mode"), nullptr);
     EXPECT_EQ(FindGIConfigArgument("rt-shadows"), nullptr);
-    // A removed option's argument still parses, so old command lines run.
-    EXPECT_STREQ(FindGIConfigArgument("history-response")->key, "voxel_gi_history_response");
+    EXPECT_EQ(FindGIConfigArgument("history-response"), nullptr);
 }
 
 TEST(VoxelGIRuntimeSettings, SavingReplacesOnlyTheGIOptionsOfAnEngineConfig)
 {
     VoxelGIRuntimeSettings settings;
     ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings));
-    const std::string before = "model_base_path=Models\n# GI below\nvoxel_gi_enabled=true\nvoxel_gi_preset=balanced\n"
+    const std::string before = "model_base_path=Models\n# GI below\nvoxel_gi_enabled=true\nvoxel_gi_preset=custom\n"
                                "# voxel_gi_backend=auto\nvoxel_gi_rt_shadows=false\nenvironment_intensity=1.0\n"
-                               "voxel_gi_mode=per-pixel\nvoxel_gi_history_response=global\n";
+                               "voxel_gi_method=per-pixel\nvoxel_gi_restir=true\n";
     const std::string after  = UpdateGIConfigText(before, settings, true);
     EXPECT_EQ(after, "model_base_path=Models\n# GI below\n" + FormatGIConfig(settings, true)
                          + "# voxel_gi_backend=auto\nenvironment_intensity=1.0\n");

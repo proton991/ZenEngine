@@ -18,7 +18,7 @@ def run(args, source, backend):
     folder.mkdir(parents=True, exist_ok=False)
     setup = copy.deepcopy(read_json(source))
     setup['rendering']['gi']['cone'].update(screenProbeGI=True, worldRadianceCache=True,
-                                            worldCacheFeedback=True, nativeProbeBenchmark=False)
+                                            worldCacheFeedback=True)
     setup['rendering']['gi']['asyncCompute'] = 0
     setup['run'].update(windowWidth=args.width, windowHeight=args.height,
                         renderWidth=args.width, renderHeight=args.height, fullscreen=False, followWindow=False)

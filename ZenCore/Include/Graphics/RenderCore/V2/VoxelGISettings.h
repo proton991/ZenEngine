@@ -26,15 +26,10 @@ struct VoxelGIRuntimeSettings
     bool operator==(const VoxelGIRuntimeSettings&) const = default;
 };
 
+// Custom keeps every configuration field as set; Optimal chooses them from device capability.
 enum class VoxelGIPreset : uint32_t
 {
     Custom,
-    Low,
-    Medium,
-    High,
-    Ultra,
-    Native,
-    Balanced,
     Optimal
 };
 
@@ -82,6 +77,12 @@ enum class GIShadows : uint32_t
     Count
 };
 
+// The methods and tiers the UI and help offer: screen probes and pixel gather, traced automatically, on Compute or
+// on the RT pipeline. The other per-pixel methods and the ray-query tier stay as fallbacks (zero world-cache
+// capacity, ray-query-only devices) and still load from configs and setups.
+bool IsGIMethodOffered(GIMethod method);
+bool IsGITracingOffered(GITracing tracing);
+
 GIMethod    GetGIMethod(const VoxelGISettings& settings);
 void        SetGIMethod(VoxelGISettings& settings, GIMethod method);
 const char* GetGIMethodName(GIMethod method); // Configuration value, e.g. "per-pixel-restir".
@@ -121,8 +122,8 @@ bool IsOptimalVoxelGIConfiguration(const VoxelGIRuntimeSettings& settings);
 
 const char*   GetVoxelGIPresetName(VoxelGIPreset preset);
 VoxelGIPreset GetVoxelGIPreset(const VoxelGIRuntimeSettings& settings);
-// Optimal sets the flag and the configuration chosen for hardware RT, with the provider left automatic;
-// the device-specific choice happens when the settings are applied. Content is kept for Optimal only.
+// Optimal sets the flag and the configuration chosen for hardware RT, with the provider left automatic, and keeps
+// the content; the device-specific choice happens when the settings are applied. Custom applies nothing (false).
 bool ApplyVoxelGIPreset(VoxelGIPreset preset, VoxelGIRuntimeSettings& settings);
 // Resolve the optimal configuration and inherited Auto requests from device capability: the HW tier where
 // it can run (GetHardwareTierUnavailableReason), Compute otherwise. Explicit requests remain authoritative.

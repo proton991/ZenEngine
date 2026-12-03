@@ -10,7 +10,7 @@ the [render pipeline hardening plan](RenderPipelineHardeningPlan.md) and keeps i
 amended Phase 4 timing budget. Phase 0 instruments, Phase 1 opt-ins, and a first Phase 2 cache candidate
 are implemented; none of the refinement options has been promoted to a default. Qualification and
 remaining work are recorded in the [denoiser ledger](HybridGI/Denoiser.md#gi-refinement-2026-11-14)
-and [cache ledger](HybridGI/RadianceCache.md). The user's decisions of
+and the [Phase 2 record](#phase-2-record-2026-11-14). The user's decisions of
 2026-11-14 are recorded under [Decisions](#decisions-2026-11-14).
 
 **What was reviewed.** RTXGI 2.9.0 contains:
@@ -335,10 +335,10 @@ Still open: whether to build Phase 4, decided after Phase 3.
   - Options-off moving sparks (30.9 px/frame) are above the 13.75 limit. That limit was measured with
     ray queries and the previous denoiser, before the RT pipeline and `relaxDenoiser` became the
     accepted HW path. The increase is not from Phase 1, and its cause is not isolated.
-- Phase 2's first cache candidate is implemented and **rejected by its cost gate**. Final trace,
+- Phase 2's first cache candidate was implemented and **rejected by its cost gate**. Final trace,
   update and resolve total 9.512 ms versus 8.324–8.339 ms for paired cache-off trace launches.
-  The constrained 8 GiB fallback and native integration checks pass. See the
-  [cache ledger](HybridGI/RadianceCache.md) for exact runs, candidate revisions and unrun gates.
+  The constrained 8 GiB fallback and native integration checks passed. The candidate was removed
+  on 2026-12-03; the [Phase 2 record](#phase-2-record-2026-11-14) keeps its results.
 - Review (2026-11-14): the rejection stands.
   - The cache cut RT-core work by 27%, but this pass is limited by SM-side work. The cache also
     lowered occupancy by 8%, and closest-hit lanes that miss still make their warp issue the
@@ -348,10 +348,52 @@ Still open: whether to build Phase 4, decided after Phase 3.
     lighting on.
   - The full test suites and a nine-configuration Vulkan validation matrix pass, covering ray
     queries, Compute and environment lighting on.
-  - Details are in the [cache ledger review](HybridGI/RadianceCache.md#review-2026-11-14).
 - The user requested stopping after the current phase. Work stops at the Phase 2 evaluation;
   Phase 3 and dependent Phase 5 work are not implemented. Phase 4 remains unapproved and Phase 6
   remains optional. No default or accepted baseline is changed.
+
+## Phase 2 record (2026-11-14)
+
+The rejected hit cache (`radianceCache`), its ledger `HybridGI/RadianceCache.md`, its tests and the native probe
+benchmark built on it were removed on 2026-12-03. The code is in the local checkpoint commit e4898fe7 and in git
+history. Its hash table (keys, fixed-point accumulation, resolved records, budgeted power-of-two capacity) lives on
+as the [world radiance cache](HybridGI/GIConfiguration.md)'s storage. Evidence stays under
+`build/checks/gi-refinement-phase0`, `gi-refinement-phase2` and `gi-refinement-review`.
+
+**What it was.**
+- 40 bytes per entry on both key widths: 8-byte keys, 16-byte fixed-point accumulation, 16-byte resolved records.
+- Capacity: a power of two bounded by scene surface-area demand, storage-buffer limits and a quarter of free headroom
+  after a 10% reserve. The Sponza pilot took 2,097,152 entries (80 MiB).
+- Keys hashed quantized position, a logarithmic camera-distance level and the dominant normal; lookups used eight
+  linear probes.
+- `GICacheUpdate` traced one texel of each 4×4 block per frame.
+- A hit read the cache only when its segment was longer than the cell diagonal, `segment × roughness²` exceeded the
+  cell, the hit was away from local lights, and the entry was populated.
+
+**Results.**
+
+| Sponza HW fast pan, pose 32 | Pixels above 4/255 | RMS /255 |
+|---|---:|---:|
+| Paired cache-off baseline | 0.2832% | 0.6374 |
+| Cache only | 0.2876% | 0.6386 |
+| Cache plus young receivers | 0.2567% | 0.5748 |
+
+- **Quality:** cache alone regressed the pan measure.
+- **Cost:** the final candidate's trace, update and resolve took 9.175 + 0.215 + 0.122 = 9.512 ms, against
+  8.32–8.34 ms for the cache-off trace. Whole frames were 0.6–1.0 ms slower at that view.
+- **Why it did not pay:** the cache cut RT-core work by 27% (38.9% → 25.8% of peak) and local-memory traffic by 22%.
+  - The pass is limited by SM-side work, not by the RT units.
+  - About 6 more bytes of per-thread RT storage lowered occupancy by 8% (14.37 → 13.22 warps/SM).
+  - Lanes that miss still issue the shadow trace, so a warp skips it only when all 32 lanes hit: about 19% of warps at
+    the 95% per-lane hit rate.
+  - A hit cache pays only if misses leave closest-hit, for example in a compacted follow-up pass.
+- **Footprint rule:** SHaRC tests no footprint on diffuse rays, and on specular lobes it accepts segments 1.4–2.4×
+  shorter at roughness 0.5–0.9. Even a perfect hit rate does not remove the limits above.
+- **Never run:** full one-bounce reference bias, static flicker and sparks, both pan speeds, lighting recovery, and
+  the editor and Compute matrix.
+- **Native probe benchmark** ([native GI plan](NativeGIPlan.md), Phase 0): 64 cache-only rays per 16×16 tile plus 25%
+  extra probes measured 1.35 ms at 4K. It passed the 3.0 ms ray-cost gate, which supported starting screen probes
+  with 16×16 tiles and 64 rays.
 
 ## Risks
 

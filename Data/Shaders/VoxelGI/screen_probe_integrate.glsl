@@ -8,7 +8,6 @@
 #define SCREEN_CDF_READ
 #define SCREEN_REPROJECT_LANES uint(ZEN_SCREEN_PROBE_RAYS)
 #define SCREEN_PROBE_COMPUTE
-#define SCREEN_PROBE_CHURN_ACCESS
 #include "screen_probe.glsl"
 layout(local_size_x = ZEN_SCREEN_PROBE_RAYS) in;
 shared vec4  sum[ZEN_SCREEN_PROBE_RAYS][8];
@@ -21,30 +20,22 @@ shared vec4  pastIrradiance[2];
 shared vec4  observedDirection[ZEN_SCREEN_PROBE_RAYS];
 shared uint  observedSector[ZEN_SCREEN_PROBE_RAYS];
 shared uvec2 currentLobes[3];
-// Each lane's cosine-weighted density sum of the samples that pass the near-field radius (ProbeFarShareOf).
-shared float farWeight[ZEN_SCREEN_PROBE_RAYS];
 #ifdef SCREEN_PROBE_INTEGRATE_HITS
 #    include "screen_probe_hits.glsl"
 #    include "screen_probe_moments.glsl"
-// This lane's recorded samples as the packed moments of both signals, and the mean over its batches of
-// cosine / density of the samples outside the near-field radius.
-void ProbeAccumulateHits(ScreenProbe probe, uint index, uint ray, uint batches, mat3 basis, out uvec4 packed[2], out float far)
+// This lane's recorded samples as the packed moments of both signals.
+void ProbeAccumulateHits(ScreenProbe probe, uint index, uint ray, uint batches, mat3 basis, out uvec4 packed[2])
 {
     mat4x3 moments[2] = {mat4x3(0), mat4x3(0)};
-    far               = 0.0;
     if (probe.position.w != 0.0)
     {
         for (uint batch = 0u; batch < batches; ++batch)
         {
-            uint address   = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
-            uint flags     = probeHits[address];
-            vec4 sampleRay = ProbeHitSample(address);
-            vec3 light     = ProbeHitRadiance(address) * ProbeNearFieldShare((flags & kHitNear) != 0u);
-            ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, light, (flags & kHitSurface) != 0u,
-                           (flags & kHitValid) != 0u);
-            far += (flags & kHitNear) != 0u ? 0.0 : max(dot(probe.normal.xyz, sampleRay.xyz), 0.0) / sampleRay.w;
+            uint address = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
+            uint flags   = probeHits[address];
+            ProbeAddSample(moments, basis, probe.normal.xyz, ProbeHitSample(address), ProbeHitRadiance(address),
+                           (flags & kHitSurface) != 0u, (flags & kHitValid) != 0u);
         }
-        far /= float(batches);
     }
     for (uint signal = 0u; signal < 2u; ++signal)
     {
@@ -123,53 +114,17 @@ void ProbeFitLobe(ScreenProbe probe, uint sector, bool history)
     }
     currentLobes[sector] = ProbeWriteLobe(observed);
 }
-// Diagnostic (ScreenProbeChurnCounts, counted when ProbeCountChurn): how this slot's probe came by its anchor, and whether the anchor this slot held
-// last frame is held by no probe now. A last-frame anchor counts once, through its lowest-index holder. A kept anchor
-// from an older frame counts as revived when no probe of the last frame held it.
-void ProbeRecordChurn(uint index, ScreenProbe probe)
-{
-    uint kind = index < screenProbe.grid.z ? 0u : 1u;
-    if (probe.position.w != 0.0)
-    {
-        uint source  = probe.source.x;
-        bool kept    = source != 0xffffffffu && all(equal(probe.position.xyz, PreviousProbe(source).position.xyz));
-        bool revived = kept && (source >> 30u) != 0u && !ProbeAnchorHeldBelow(0xffffffffu, probe, true);
-        uint column  = !kept ? 3u : source == index ? 0u : revived ? 2u : 1u;
-        atomicAdd(churnCounts[kind * 4u + column], 1u);
-        atomicAdd(churnCounts[12u + kind], 1u);
-    }
-    ScreenProbe old = PreviousProbe(index);
-    if (old.position.w != 0.0 && !ProbeAnchorHeldBelow(index, old, true))
-    {
-        atomicAdd(churnCounts[14u + kind], 1u);
-        if (!ProbeAnchorHeldBelow(0xffffffffu, old, false))
-        {
-            bool visible = ProbeAnchorVisiblePixel(ProbeProject(old.position.xyz, screenProbe.projectionView), old).x >= 0;
-            atomicAdd(churnCounts[8u + 2u * kind], 1u);
-            atomicAdd(churnCounts[9u + 2u * kind], visible ? 1u : 0u);
-        }
-    }
-}
 void main()
 {
     uint index = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
     if (index < screenProbe.grid.w)
     {
         ScreenProbe probe = probes[index];
-        if (lane == 0u && ProbeCountChurn() && screenProbe.control.y != 0.0)
-        {
-            ProbeRecordChurn(index, probe);
-        }
 #ifdef SCREEN_PROBE_INTEGRATE_HITS
         uint  batches = ProbeScheduledBatches(index);
         mat3  basis   = HybridBasis(probe.normal.xyz);
         uvec4 packedSignals[2];
-        float far;
-        ProbeAccumulateHits(probe, index, lane, batches, basis, packedSignals, far);
-        farWeight[lane] = far;
-#else
-        // Field-traced probes keep their whole hemisphere.
-        farWeight[lane] = HYBRID_PI;
+        ProbeAccumulateHits(probe, index, lane, batches, basis, packedSignals);
 #endif
         if (probe.position.w == 0.0)
         {
@@ -230,7 +185,6 @@ void main()
                 {
                     sum[lane][item] += sum[lane + stride][item];
                 }
-                farWeight[lane] += farWeight[lane + stride];
             }
             barrier();
         }
@@ -293,23 +247,6 @@ void main()
             uvec3 words   = uvec3(currentLobes[0][lane], currentLobes[1][lane], currentLobes[2][lane]);
             probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + kSource + lane] =
                 vec4(surface, uintBitsToFloat(words));
-        }
-        if (lane == kProbeFarShare)
-        {
-            // The cosine-weighted estimate of the share of the hemisphere beyond the near-field radius. It blends with
-            // the sky signal's weights, so the far field and the share it divides by average the same frames.
-            float share = farWeight[0] / (HYBRID_PI * float(ZEN_SCREEN_PROBE_RAYS));
-            if (history)
-            {
-                float previous = relocated ? ProbePastValue(probe, kProbeFarShare).x
-                                           : PreviousProbeLighting(probe.source.x, kProbeFarShare).x;
-                share          = mix(previous, share, frameAlpha[0]);
-            }
-            // The frames this anchor has existed (ProbeAnchorRamp): zero for a new or re-placed anchor.
-            bool kept =
-                probe.source.x != 0xffffffffu && all(equal(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
-            float frames = kept ? min(PreviousProbeLighting(probe.source.x, kProbeFarShare).y + 1.0, 255.0) : 0.0;
-            probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + kProbeFarShare] = vec4(share, frames, 0.0, 0.0);
         }
         if (lane < 8u)
         {

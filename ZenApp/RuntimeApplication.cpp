@@ -54,16 +54,6 @@ const char* GetRayProviderName(const rc::VoxelGIRenderer* gi, rc::VoxelGISetting
     return name;
 }
 
-// The frame summary's anchor churn (rc::ProbeChurnCounts) as a JSON object.
-std::string ProbeChurnJson(const rc::ProbeChurnCounts& churn)
-{
-    return fmt::format("{{\"base\":[{},{},{},{}],\"adaptive\":[{},{},{},{}],\"dropped\":[{},{},{},{}],"
-                       "\"totals\":[{},{},{},{}]}}",
-                       churn.base.x, churn.base.y, churn.base.z, churn.base.w, churn.adaptive.x, churn.adaptive.y,
-                       churn.adaptive.z, churn.adaptive.w, churn.dropped.x, churn.dropped.y, churn.dropped.z, churn.dropped.w,
-                       churn.totals.x, churn.totals.y, churn.totals.z, churn.totals.w);
-}
-
 class RuntimeApplication final
 {
 public:
@@ -618,8 +608,8 @@ private:
                     breakdown[counter] += pixels[pixel * 8u + counter];
                 }
             }
-            LOGI("ZenApp trace breakdown: GI={}, hit_light={}, hit_sky={}, reflection={}, cache_queries={}, cache_hits={}",
-                 breakdown[0], breakdown[1], breakdown[2], breakdown[3], breakdown[4], breakdown[5]);
+            LOGI("ZenApp trace breakdown: GI={}, hit_light={}, hit_sky={}, reflection={}", breakdown[0], breakdown[1],
+                 breakdown[2], breakdown[3]);
             const std::string prefix = !m_options.profile.empty() ? m_options.profile : m_options.logPath;
             if (!prefix.empty())
             {
@@ -1116,8 +1106,6 @@ private:
                                                                                                                   : "false")
                 << ",\"giSpatialFilter\":" << (gi != nullptr && recordedSettings.filter ? "true" : "false")
                 << ",\"rayTracingPipeline\":" << (gi != nullptr && gi->UsesRayTracingPipeline() ? "true" : "false")
-                << ",\"radianceCacheCapacity\":" << (hybrid != nullptr ? hybrid->GetRadianceCacheCapacity() : 0u)
-                << ",\"nativeProbeRaySlots\":" << (hybrid != nullptr ? hybrid->GetNativeProbeRaySlots() : 0u)
                 << ",\"newProbeCache\":[" << seeds.x << "," << seeds.y << "," << seeds.z << "]"
                 << ",\"worldCacheSeed\":" << (seed ? "true" : "false") << ",\"probeRadianceCache\":"
                 << (probeSlots != 0u ? static_cast<uint32_t>(recordedSettings.probeRadianceCache) : 0u)
@@ -1127,35 +1115,11 @@ private:
                 << ",\"probeCachePrefetch\":" << (probeSlots != 0u && recordedSettings.probeCachePrefetch ? "true" : "false")
                 << ",\"probeCacheSlots\":" << probeSlots << ",\"probeCacheCounts\":[" << cacheCounts.x << "," << cacheCounts.y
                 << "," << cacheCounts.z << "," << cacheCounts.w << "]"
-                << ",\"probeSamplingPattern\":" << (local ? recordedSettings.probeSamplingPattern : 0u)
-                << ",\"probePlacement\":" << (local ? static_cast<uint32_t>(recordedSettings.probePlacement) : 0u)
-                << ",\"probeJitterIndex\":"
-                << (local ? recordedSettings.probeJitterIndex : rc::VoxelGISettings::kProbeJitterPerFrame)
-                << ",\"probeNearField\":" << (local ? static_cast<uint32_t>(recordedSettings.probeNearField) : 0u)
-                << ",\"nearFieldSpacing\":" << (local ? recordedSettings.nearFieldSpacing : 0u)
-                << ",\"probeSpatialFilter\":" << (local && !recordedSettings.probeSpatialFilter ? "false" : "true")
-                << ",\"probeGatherDiagnostic\":" << (local ? recordedSettings.probeGatherDiagnostic : 0u)
-                << ",\"probeAnchorOwnership\":" << (local ? static_cast<uint32_t>(recordedSettings.probeAnchorOwnership) : 0u)
-                << ",\"probeFilterAnchors\":" << (local && recordedSettings.probeFilterAnchors ? "true" : "false")
-                << ",\"probeStillRecenter\":" << (local && !recordedSettings.probeStillRecenter ? "false" : "true")
-                << ",\"probeGatherSlope\":" << (local ? static_cast<uint32_t>(recordedSettings.probeGatherSlope) : 0u)
-                << ",\"probeAnchorPersist\":" << (local && recordedSettings.probeAnchorPersist ? "true" : "false")
-                << ",\"probeGatherDedupe\":" << (local && recordedSettings.probeGatherDedupe ? "true" : "false")
-                << ",\"probeAdaptive\":" << (local ? static_cast<uint32_t>(recordedSettings.probeAdaptive) : 0u)
-                << ",\"probeStableAnchors\":" << (local && recordedSettings.probeStableAnchors ? "true" : "false")
-                << ",\"probeFilterDirect\":" << (local && recordedSettings.probeFilterDirect ? "true" : "false")
-                << ",\"probeFilterFast\":" << (local && recordedSettings.probeFilterFast ? "true" : "false")
-                << ",\"probeStableGather\":" << (local && recordedSettings.probeStableGather ? "true" : "false")
-                << ",\"probeAnchorRamp\":" << (local ? recordedSettings.probeAnchorRamp : 0u)
-                << ",\"probeChurn\":" << ProbeChurnJson(probes ? hybrid->ReadProbeChurnCounts() : rc::ProbeChurnCounts{})
                 << ",\"giSamplingFrame\":" << (hybrid != nullptr ? hybrid->GetSamplingFrame() : 0u)
-                << ",\"roughFootprintHistory\":" << (local && recordedSettings.roughFootprintHistory ? "true" : "false")
-                << ",\"glossySurfaceHistory\":" << (local && recordedSettings.glossySurfaceHistory ? "true" : "false")
                 << ",\"historyResetReason\":" << std::quoted(hybrid != nullptr ? hybrid->GetResetReason() : "inactive")
                 << ",\"radianceGeneration\":" << (gi != nullptr ? gi->GetRadianceGeneration() : 0u)
                 << ",\"worldCacheCapacity\":" << (hybrid != nullptr ? hybrid->GetWorldCacheCapacity() : 0u)
                 << ",\"screenProbeCount\":" << (hybrid != nullptr ? hybrid->GetScreenProbeCount() : 0u)
-                << ",\"nativeProbeBenchmark\":" << (gi != nullptr && recordedSettings.nativeProbeBenchmark ? "true" : "false")
                 << ",\"radianceCacheKeyBits\":" << (m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32)
                 << ",\"bicubicHistory\":" << (!probes && gi != nullptr && recordedSettings.bicubicHistory ? "true" : "false")
                 << ",\"dataDrivenAntiLag\":"

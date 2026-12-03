@@ -355,8 +355,8 @@ void EditorViewport::UpdateGPUTimings(const rc::RDGMetricsSnapshot& timings)
             const std::string_view name(node.name.CStr());
             if (name.starts_with("Hybrid") || name.starts_with("Voxel") || name.starts_with("WorldCache")
                 || name.starts_with("ScreenProbe") || name.starts_with("Glossy") || name.starts_with("ReSTIR")
-                || name.starts_with("GIDenoise") || name.starts_with("GICache") || name.starts_with("ReceiverVisibility")
-                || name == "BuildSceneBLAS" || name == "UpdateSceneBLAS" || name == "BuildSceneTLAS")
+                || name.starts_with("GIDenoise") || name.starts_with("ReceiverVisibility") || name == "BuildSceneBLAS"
+                || name == "UpdateSceneBLAS" || name == "BuildSceneTLAS")
             {
                 m_giPassTimings.push_back(node);
             }

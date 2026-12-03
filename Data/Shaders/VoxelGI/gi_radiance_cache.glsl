@@ -1,9 +1,7 @@
 #ifndef ZEN_GI_RADIANCE_CACHE
 #define ZEN_GI_RADIANCE_CACHE
+// The world cache's spatial hash: keys, per-frame accumulation and resolved records (world_cache.glsl).
 #include "hybrid_sampling.glsl"
-#ifndef GI_CACHE_RECORDS
-#    define GI_CACHE_RECORDS 1u
-#endif
 #ifdef GI_CACHE_KEY64
 #    extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #    extension GL_EXT_shader_atomic_int64 : require
@@ -89,26 +87,19 @@ CacheKey CacheLoadKey(uint slot)
 }
 uint CacheProbeSlot(CacheKey key, uint probe)
 {
-#ifdef ZEN_WORLD_CACHE
     // The low bit of every valid key is set. Use the remaining bits for
     // the home slot and independently displaced pairs for collisions.
     // Independent pairs disperse keys with a shared home slot.
-#    ifdef GI_CACHE_KEY64
+#ifdef GI_CACHE_KEY64
     uint stride = uint(key >> 32u) | 1u;
-#    else
-    uint stride = HybridHash(uint(key) ^ 0xa0761d65u) | 1u;
-#    endif
-    uint address = (uint(key) >> 1u) + (probe & ~1u) * stride + (probe & 1u);
 #else
-    uint address = uint(key) + probe;
+    uint stride = HybridHash(uint(key) ^ 0xa0761d65u) | 1u;
 #endif
+    uint address = (uint(key) >> 1u) + (probe & ~1u) * stride + (probe & 1u);
     return address & (giCache.limits.x - 1u);
 }
-#ifdef ZEN_WORLD_CACHE
 const uint kCacheProbes = 4u;
-#else
-const uint kCacheProbes = 8u;
-#endif
+// The slot that holds key, or 0xffffffff.
 uint CacheFind(CacheKey key)
 {
     uint found = 0xffffffffu;
@@ -125,33 +116,18 @@ uint CacheFind(CacheKey key)
 }
 vec3 CacheUnpack(uvec4 data)
 {
-#ifdef ZEN_WORLD_CACHE
     vec2 chroma = unpackHalf2x16(data.x);
     vec3 color  = vec3(chroma, max(0.0, 1.0 - chroma.x - chroma.y));
     return color * (uintBitsToFloat(data.y) / max(1.0, chroma.x + chroma.y));
-#else
-    return vec3(unpackHalf2x16(data.x), unpackHalf2x16(data.y).x);
-#endif
 }
 uvec2 CachePack(vec3 value)
 {
-#ifdef ZEN_WORLD_CACHE
     // Preserve intensity in FP32 so long feedback histories keep small updates.
     // Two normalized color coordinates need only FP16; reconstructing the third
     // preserves the RGB sum even when their quantization crosses the simplex edge.
     float magnitude = value.r + value.g + value.b;
     vec2  chroma    = magnitude > 0.0 ? value.rg / magnitude : vec2(0);
     return uvec2(packHalf2x16(chroma), floatBitsToUint(magnitude));
-#else
-    return uvec2(packHalf2x16(value.rg), packHalf2x16(vec2(value.b, 0)));
-#endif
-}
-bool CacheLookup(vec3 position, vec3 normal, int level, out vec3 value)
-{
-    uint  slot = CacheFind(CacheCellKey(position, normal, level));
-    uvec4 data = slot != 0xffffffffu ? cacheResolved[slot] : uvec4(0);
-    value      = CacheUnpack(data);
-    return data.z != 0u;
 }
 #ifdef GI_CACHE_WRITE
 uint CacheClaim(CacheKey key)
@@ -173,59 +149,6 @@ uint CacheClaim(CacheKey key)
         }
     }
     return found;
-}
-uvec4 CacheEncodeSample(vec3 sampleValue)
-{
-    bool invalid = any(greaterThan(sampleValue, vec3(255.0)));
-    return uvec4(invalid ? uvec3(0) : uvec3(round(sampleValue * 65536.0)), invalid ? 0x80000000u : 1u);
-}
-void CacheAccumulateSlot(uint slot, vec3 sampleValue)
-{
-    // Bounded fixed-point additions cannot overflow even if all update paths share a cell.
-    // Values outside the encoding range invalidate this cell for the frame.
-    uvec4 encoded = CacheEncodeSample(sampleValue);
-    if ((encoded.w & 0x80000000u) != 0u)
-    {
-        atomicOr(cacheAccumulation[slot].w, 0x80000000u);
-    }
-    else
-    {
-        uint count   = atomicAdd(cacheAccumulation[slot].w, 0u);
-        bool claimed = false;
-        while ((count & 0x3fffffffu) < 255u && (count & 0x80000000u) == 0u && !claimed)
-        {
-            uint previous = atomicCompSwap(cacheAccumulation[slot].w, count, count + 1u);
-            claimed       = previous == count;
-            count         = previous;
-        }
-        if (claimed)
-        {
-            atomicAdd(cacheAccumulation[slot].x, encoded.x);
-            atomicAdd(cacheAccumulation[slot].y, encoded.y);
-            atomicAdd(cacheAccumulation[slot].z, encoded.z);
-        }
-    }
-}
-void CacheAccumulate(vec3 position, vec3 normal, vec3 radiance)
-{
-    int  level = CacheLevel(position, giCache.camera.xyz);
-    uint slot  = CacheClaim(CacheCellKey(position, normal, level));
-    if (slot != 0xffffffffu && !any(isnan(radiance)) && !any(isinf(radiance)))
-    {
-        vec3 sampleValue = max(radiance, vec3(0));
-        // The read-only resolved buffer still contains the previous frame here. At a level
-        // transition seed an empty cell from its adjacent level, without mixing direct/emission.
-        int previousLevel = CacheLevel(position, giCache.previousCamera.xyz);
-        if (giCache.grid.z != 0.0 && cacheResolved[slot].z == 0u && abs(previousLevel - level) == 1)
-        {
-            vec3 adjacent;
-            if (CacheLookup(position, normal, previousLevel, adjacent))
-            {
-                sampleValue = mix(adjacent, sampleValue, 0.5);
-            }
-        }
-        CacheAccumulateSlot(slot, sampleValue);
-    }
 }
 #endif
 #undef CACHE_ACCESS
