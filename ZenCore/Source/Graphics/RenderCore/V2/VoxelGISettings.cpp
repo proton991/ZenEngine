@@ -20,6 +20,7 @@ const char* const kTracingNames[]     = {"auto", "compute", "ray-queries", "rt-p
 const char* const kDenoiserNames[]    = {"spatiotemporal", "temporal", "spatial", "off"};
 const char* const kShadowNames[]      = {"maps", "ray-traced", "ray-traced-reuse"};
 const char* const kProbeCacheNames[]  = {"off", "guide", "farField"};
+const char* const kProbeModeNames[]   = {"anchored", "lumen"};
 const char* const kPresetNames[]      = {"custom", "optimal"};
 // Presets removed on 2026-12-03. A config that still names one loads as custom.
 const char* const kRemovedPresetNames[] = {"low", "medium", "high", "ultra", "native", "balanced"};
@@ -72,6 +73,7 @@ constexpr GIConfigOption kOptions[] = {
     ZEN_PIXEL_OPTION("young_receiver_samples", "true|false"),
     ZEN_PIXEL_OPTION("footprint_receivers", "true|false"),
     {"voxel_gi_probe_radiance_cache", "off|guide|farField", false},
+    {"voxel_gi_probe_mode", "anchored|lumen", false},
     ZEN_PIXEL_OPTION("world_cache_secondary_specular", "true|false"),
     ZEN_PIXEL_OPTION("world_cache_feedback", "true|false"),
     ZEN_PIXEL_OPTION("restir_specular", "true|false"),
@@ -161,6 +163,7 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
     optimal.cone.probeCachePrefetch  = settings.cone.probeCachePrefetch;
     optimal.cone.probeCacheMatureMix = settings.cone.probeCacheMatureMix;
     optimal.cone.probeRadianceCache  = settings.cone.probeRadianceCache;
+    optimal.cone.probeMode           = settings.cone.probeMode;
     optimal.optimal                  = true;
     optimal.resolution               = 128;
     SetGITracing(optimal.cone, GITracing::Automatic);
@@ -370,6 +373,10 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     else if (key == "voxel_gi_probe_radiance_cache")
     {
         value = kProbeCacheNames[static_cast<uint32_t>(cone.probeRadianceCache)];
+    }
+    else if (key == "voxel_gi_probe_mode")
+    {
+        value = kProbeModeNames[static_cast<uint32_t>(cone.probeMode)];
     }
     else if (key == "voxel_gi_world_cache_secondary_specular")
     {
@@ -889,6 +896,7 @@ bool LoadVoxelGIRuntimeSettings(const platform::ConfigLoader& config,
         SetGIMethod(settings.cone, method);
     }
     valid = valid && ReadName(config, "voxel_gi_probe_radiance_cache", kProbeCacheNames, settings.cone.probeRadianceCache)
+         && ReadName(config, "voxel_gi_probe_mode", kProbeModeNames, settings.cone.probeMode)
          && ReadCombinedControls(config, settings.cone);
     if (valid && settings.cone.pixelGather)
     {

@@ -1,0 +1,188 @@
+#ifndef ZEN_LUMEN_PROBE
+#define ZEN_LUMEN_PROBE
+// The Lumen-mirror screen probes (Doc/HybridGI/LumenProbeModePlan.md). They share the screen-probe uniform block and
+// probe record with the anchored probes, but keep no lighting history: screen_probe.glsl declares neither the anchored
+// probes' previous frames nor their lighting here.
+#define SCREEN_PROBE_LUMEN
+#define SCREEN_PROBE_COMPUTE
+#include "screen_probe.glsl"
+#include "Graphics/Shared/LumenProbeGI.h"
+const uint kLumenAdaptiveCount = 0u;
+#ifndef LUMEN_ADAPTIVE_UNUSED
+#    ifdef LUMEN_ADAPTIVE_READ
+#        define LUMEN_ADAPTIVE_ACCESS readonly
+#    elif defined(LUMEN_ADAPTIVE_WRITE)
+#        define LUMEN_ADAPTIVE_ACCESS writeonly
+#    else
+#        define LUMEN_ADAPTIVE_ACCESS
+#    endif
+// This frame's adaptive placement: the spawned adaptive probe count, then ZEN_LUMEN_PROBE_TILE_WORDS per uniform tile.
+layout(std430, set = 1, binding = 160) LUMEN_ADAPTIVE_ACCESS buffer LumenProbeAdaptive
+{
+    uint lumenAdaptive[];
+};
+#endif
+// The bits of a tile's candidates without uniform support (ScreenProbeAdaptivePlacementMarkCS).
+uint LumenTileMaskAddress(uint tile)
+{
+    return 1u + tile * ZEN_LUMEN_PROBE_TILE_WORDS;
+}
+// The number of adaptive probes spawned in a tile (Lumen's ScreenTileAdaptiveProbeHeader).
+uint LumenTileCountAddress(uint tile)
+{
+    return LumenTileMaskAddress(tile) + 1u;
+}
+// The adaptive probe indices of a tile, counted from the first adaptive slot (ScreenTileAdaptiveProbeIndices).
+uint LumenTileProbeAddress(uint tile, uint item)
+{
+    return LumenTileMaskAddress(tile) + 2u + item;
+}
+uint LumenProbeTileIndex(uvec2 tile)
+{
+    return tile.x + tile.y * screenProbe.grid.x;
+}
+uint LumenMaxAdaptiveProbes()
+{
+    return screenProbe.grid.w - screenProbe.grid.z;
+}
+#if !defined(LUMEN_ADAPTIVE_UNUSED) && !defined(LUMEN_ADAPTIVE_WRITE)
+// The spawned adaptive probes; the counter keeps counting past the cap (GetNumAdaptiveScreenProbes).
+uint LumenAdaptiveProbeCount()
+{
+    return min(lumenAdaptive[kLumenAdaptiveCount], LumenMaxAdaptiveProbes());
+}
+#endif
+// The tile and sample index of a lane when one 64-lane group handles all candidates of eight uniform probes.
+const uint kLumenTilesPerGroup = 64u / ZEN_LUMEN_PROBE_ADAPTIVE_SAMPLES;
+uint       LumenGroupTile(uint lane)
+{
+    return ProbeGroupIndex() * kLumenTilesPerGroup + lane / ZEN_LUMEN_PROBE_ADAPTIVE_SAMPLES;
+}
+uvec2 LumenTileCoordinate(uint tile)
+{
+    return uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x);
+}
+// Lumen's GetScreenTileJitter: Hammersley16(index, 8, 0) scaled to the tile, one offset for the whole grid each frame.
+uvec2 LumenProbeJitter()
+{
+    uint index = screenProbe.placement % ZEN_LUMEN_PROBE_JITTER_FRAMES;
+    return uvec2(index, bitfieldReverse(index) >> 29u) * screenProbe.spacing / ZEN_LUMEN_PROBE_JITTER_FRAMES;
+}
+// Lumen's Rand3DPCG16 (RandomPCG.ush): three 16-bit values per integer coordinate.
+uvec3 LumenRand3DPCG16(ivec3 p)
+{
+    uvec3 v  = uvec3(p) * 1664525u + 1013904223u;
+    v.x     += v.y * v.z;
+    v.y     += v.z * v.x;
+    v.z     += v.x * v.y;
+    v.x     += v.y * v.z;
+    v.y     += v.z * v.x;
+    v.z     += v.x * v.y;
+    return v >> 16u;
+}
+// Lumen's Hammersley16 (MonteCarlo.ush).
+vec2 LumenHammersley16(uint index, uint count, uvec2 random)
+{
+    return vec2(fract(float(index) / float(count) + float(random.x) * (1.0 / 65536.0)),
+                float((bitfieldReverse(index) >> 16u) ^ random.y) * (1.0 / 65536.0));
+}
+// The uniform probe's pixel in a tile: jittered, and kept inside the view (GetUniformScreenProbeScreenPosition).
+ivec2 LumenUniformProbePixel(uvec2 tile)
+{
+    return ivec2(min(tile * screenProbe.spacing + LumenProbeJitter(), hybrid.resolution.xy - 1u));
+}
+// A candidate for an adaptive probe in a uniform probe's tile (GetAdaptiveSampleCoord). It may lie outside the view.
+ivec2 LumenAdaptiveSamplePixel(uvec2 tile, uint sampleIndex)
+{
+    uvec2 seed   = LumenRand3DPCG16(ivec3(tile, screenProbe.placement % ZEN_LUMEN_PROBE_JITTER_FRAMES)).xy;
+    vec2  offset = LumenHammersley16(sampleIndex, ZEN_LUMEN_PROBE_ADAPTIVE_SAMPLES, seed) * float(screenProbe.spacing);
+    return ivec2(tile * screenProbe.spacing + LumenProbeJitter()
+                 + uvec2(clamp(offset, vec2(0), vec2(screenProbe.spacing - 1u))));
+}
+bool LumenValidReceiver(ivec2 pixel)
+{
+    return HybridInView(pixel) && texelFetch(receiverDepth, pixel, 0).r < 1.0 && texelFetch(receiverSurface, pixel, 0).g != 0u;
+}
+// A probe at a receiver pixel, invalid where the pixel shows no geometry. Probes keep the geometric normal for their
+// ray origins, as anchored probes do; normal.w counts no history.
+ScreenProbe LumenProbeReceiver(ivec2 pixel)
+{
+    bool valid = LumenValidReceiver(pixel);
+    return ScreenProbe(vec4(valid ? HybridPosition(pixel) : vec3(0), valid ? 1.0 : 0.0),
+                       vec4(valid ? HybridGeometricNormal(pixel) : vec3(0, 0, 1), 1),
+                       uvec4(0xffffffffu, uvec2(pixel), valid ? texelFetch(receiverSurface, pixel, 0).g : 0u));
+}
+// Lumen's interpolation weights: InterpolationDepthWeight 1 and its fallback 0.1, each times the -10000 scale.
+const float kLumenProbeDepthWeight         = -10000.0;
+const float kLumenProbeFallbackDepthWeight = -1000.0;
+// Below this summed weight a receiver has no probe support (MIN_PROBE_INTERPOLATION_WEIGHT).
+const float kLumenProbeMinWeight = .01;
+// Lumen's SceneDepth: the view-space depth of a position.
+float LumenProbeSceneDepth(vec3 position)
+{
+    return max((screenProbe.projectionView * vec4(position, 1)).w, 1e-6);
+}
+// A receiver's plane (Lumen's ScenePlane) from its shading normal and position.
+vec4 LumenReceiverPlane(ivec2 pixel)
+{
+    vec3 normal = HybridNormal(pixel);
+    return vec4(normal, dot(HybridPosition(pixel), normal));
+}
+// The squared distance of a probe from a receiver's plane, relative to the receiver's depth.
+float LumenRelativePlaneDistance(vec4 plane, float depth, vec3 probePosition)
+{
+    float distance = abs(dot(probePosition, plane.xyz) - plane.w) / depth;
+    return distance * distance;
+}
+// The pixel's position on the uniform probe grid, without the jitter (ScreenProbeFullResScreenCoord).
+uvec2 LumenGridPixel(ivec2 pixel, vec2 noiseOffset)
+{
+    return uvec2(clamp(vec2(pixel) - vec2(LumenProbeJitter()) + noiseOffset, vec2(0), vec2(hybrid.resolution.xy - 1u)));
+}
+// The first of the 2x2 uniform probe tiles that interpolate a grid pixel (ScreenTileCoord00).
+uvec2 LumenCornerTile(uvec2 gridPixel)
+{
+    return min(gridPixel / screenProbe.spacing, uvec2(max(ivec2(screenProbe.grid.xy) - 2, ivec2(0))));
+}
+uvec2 LumenCornerOffset(uint corner)
+{
+    return uvec2(corner & 1u, corner >> 1u);
+}
+#ifndef SCREEN_PROBE_WRITE
+// Lumen's CalculateUniformUpsampleInterpolationWeights with plane weighting: bilinear weights over the 2x2 uniform
+// probes around a pixel, on a tile expanded by one pixel, times each probe's distance from the receiver's plane.
+// Corners are ordered 00, 10, 01, 11; invalid probes get no weight. Returns the 00 tile.
+uvec2 LumenUniformWeights(ivec2 pixel, vec2 noiseOffset, vec4 plane, float depth, out vec4 weights, out vec4 fallback)
+{
+    uvec2 coordinate = LumenGridPixel(pixel, noiseOffset);
+    uvec2 tile00     = LumenCornerTile(coordinate);
+    vec2  bilinear   = (vec2(coordinate - tile00 * screenProbe.spacing) + 1.0) / float(screenProbe.spacing + 2u);
+    vec4  corners    = vec4((1.0 - bilinear.y) * (1.0 - bilinear.x), (1.0 - bilinear.y) * bilinear.x,
+                            bilinear.y * (1.0 - bilinear.x), bilinear.y * bilinear.x);
+    for (uint corner = 0u; corner < 4u; ++corner)
+    {
+        uvec2 tile     = tile00 + LumenCornerOffset(corner);
+        float relative = 0.0;
+        bool  valid    = all(lessThan(tile, screenProbe.grid.xy));
+        if (valid)
+        {
+            ScreenProbe probe = probes[LumenProbeTileIndex(tile)];
+            valid             = probe.position.w != 0.0;
+            relative          = LumenRelativePlaneDistance(plane, depth, probe.position.xyz);
+        }
+        weights[corner]  = valid ? corners[corner] * exp2(kLumenProbeDepthWeight * relative) : 0.0;
+        fallback[corner] = valid ? corners[corner] * exp2(kLumenProbeFallbackDepthWeight * relative) : 0.0;
+    }
+    return tile00;
+}
+#endif
+// Lumen's GetAdaptiveProbeInterpolationWeight: an adaptive probe's plane weight and fallback weight at a pixel, faded
+// out over one tile along the nearer axis.
+vec2 LumenAdaptiveWeight(ivec2 pixel, vec4 plane, float depth, ivec2 probePixel, vec3 probePosition)
+{
+    float relative = LumenRelativePlaneDistance(plane, depth, probePosition);
+    vec2  distance = abs(vec2(probePixel - pixel));
+    float corner   = 1.0 - clamp(min(distance.x, distance.y) / float(screenProbe.spacing), 0.0, 1.0);
+    return vec2(exp2(kLumenProbeDepthWeight * relative), exp2(kLumenProbeFallbackDepthWeight * relative)) * corner;
+}
+#endif

@@ -105,6 +105,7 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     source.rendering.gi.cone.probeCacheRefine       = true;
     source.rendering.gi.cone.probeCachePrefetch     = true;
     source.rendering.gi.cone.probeCacheMatureMix    = true;
+    source.rendering.gi.cone.probeMode              = rc::VoxelGISettings::ScreenProbeMode::Lumen;
     source.rendering.gi.cone.rayProvider            = rc::VoxelGISettings::RayProvider::Hardware;
     source.rendering.gi.reflectanceBudgetBytes      = 4294967296ull;
     source.rendering.gi.cone.indirectIntensity      = 0.25f;
@@ -185,6 +186,22 @@ TEST(RuntimeLaunch, OlderSetupsKeepWorldCacheFeedbackEnabled)
     RuntimeLaunchSettings loaded;
     ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
     EXPECT_TRUE(loaded.rendering.gi.cone.worldCacheFeedback);
+}
+
+// Setups saved before the Lumen probe mode existed keep the anchored probes.
+TEST(RuntimeLaunch, OlderSetupsKeepAnchoredScreenProbes)
+{
+    std::string json;
+    std::string error;
+    ASSERT_TRUE(EncodeRuntimeLaunchSettings(Fixture(), json, error));
+    const std::string field    = "\"probeMode\":0,";
+    const size_t      position = json.find(field);
+    ASSERT_NE(position, std::string::npos);
+    json.erase(position, field.size());
+    RuntimeLaunchSettings loaded;
+    loaded.rendering.gi.cone.probeMode = rc::VoxelGISettings::ScreenProbeMode::Lumen;
+    ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
+    EXPECT_EQ(loaded.rendering.gi.cone.probeMode, rc::VoxelGISettings::ScreenProbeMode::Anchored);
 }
 
 // Archived setups name GI fields that the 2026-12-03 cleanup removed; they load and the fields are ignored.

@@ -30,6 +30,8 @@ struct GIChanges
 {
     bool configuration{false};
     bool content{false};
+    // The screen-probe layout is kept by the optimal configuration (rc::ApplyOptimalDefaults), like content.
+    bool probeMode{false};
 };
 
 bool IsPixelMethod(GIMethod method)
@@ -112,6 +114,22 @@ void DrawSelector(rc::VoxelGIRuntimeSettings&       settings,
     if (optimal)
     {
         Hint(("Chosen for this GPU at startup: " + GetSummary(shown, active) + ".").c_str());
+    }
+}
+
+// Lumen's probe layout runs on the RT pipeline tier only; elsewhere the probes stay anchored.
+void DrawProbeMode(rc::VoxelGISettings& cone, GITracing active, GIChanges& changes)
+{
+    const char* modes[] = {"Anchored", "Lumen"};
+    int         mode    = static_cast<int>(cone.probeMode);
+    if (ImGui::Combo("Probe layout", &mode, modes, 2))
+    {
+        cone.probeMode    = static_cast<rc::VoxelGISettings::ScreenProbeMode>(mode);
+        changes.probeMode = true;
+    }
+    if (cone.probeMode == rc::VoxelGISettings::ScreenProbeMode::Lumen && active != GITracing::RayTracingPipeline)
+    {
+        Hint("Lumen probes need the RT pipeline tier; anchored probes run on this tier.");
     }
 }
 
@@ -205,6 +223,7 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
     else
     {
         ImGui::TextDisabled("Full-resolution probe gather");
+        DrawProbeMode(cone, active, changes);
     }
     if (UsesReSTIR(method) && active != GITracing::Compute)
     {
@@ -432,7 +451,11 @@ bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContex
         {
             rc::CopyVoxelGIContent(working, settings);
         }
-        changed = changes.configuration || changes.content;
+        if (changes.probeMode)
+        {
+            settings.cone.probeMode = working.cone.probeMode;
+        }
+        changed = changes.configuration || changes.content || changes.probeMode;
     }
     return changed;
 }

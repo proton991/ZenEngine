@@ -117,6 +117,15 @@ struct VoxelGISettings : PixelGatherControls
     uint32_t worldCacheHistory{8};
     uint32_t worldCacheUnusedFrames{240};
     bool     screenProbeGI{false}; // Native-resolution gather from world-anchored screen probes.
+    // The screen probes' layout (Doc/HybridGI/LumenProbeModePlan.md). Lumen re-places 16-pixel probes on a jittered
+    // grid every frame and keeps no probe lighting history. It applies on the ray-tracing pipeline tier; elsewhere the
+    // probes stay anchored.
+    enum class ScreenProbeMode : uint32_t
+    {
+        Anchored,
+        Lumen
+    };
+    ScreenProbeMode probeMode{ScreenProbeMode::Anchored};
     // RT-pipeline direct shadows from a 4x4 coarse grid, with exact rays where neighbours disagree.
     // nativeShadowReuse serves screen probes and shadowReuse the per-pixel methods (UsesShadowReuse).
     bool nativeShadowReuse{true};

@@ -15,8 +15,12 @@ layout(std140, set = 1, binding = 80) uniform uScreenProbeData
     uint  adaptiveTiles;
     // Nonzero when per-pixel rays light the environment's source tiles (screen_probe_sources.comp).
     // Probes then sample and integrate only the residual environment.
-    uint  residualEnvironment;
-    uint  padding;
+    uint residualEnvironment;
+#ifdef SCREEN_PROBE_LUMEN
+    uint placement; // The Lumen probes' jitter index (lumen_probe.glsl).
+#else
+    uint padding;
+#endif
     uvec4 layoutInfo;                                   // lighting stride, proposal flags, proposal stride, unused
     vec4  environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]; // effective intensity, rotation, source-tile mask enabled
     vec4  orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES];
@@ -67,19 +71,21 @@ layout(std430, set = 1, binding = 81) PROBE_ACCESS buffer ScreenProbes
 #else
 #    define PREVIOUS_ACCESS readonly
 #endif
+// The Lumen probes keep no lighting history and declare their own buffers (lumen_probe.glsl).
+#ifndef SCREEN_PROBE_LUMEN
 layout(std430, set = 1, binding = 82) PREVIOUS_ACCESS buffer PreviousScreenProbes
 {
     ScreenProbe values[];
 }
 previousProbes[ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1];
 // Three RGB L1 coefficient vectors and exact irradiance/pi at the anchor normal, per signal.
-#ifdef SCREEN_LIGHT_READ_WRITE
-#    define LIGHT_ACCESS
-#elif defined(SCREEN_LIGHT_WRITE)
-#    define LIGHT_ACCESS writeonly
-#else
-#    define LIGHT_ACCESS readonly
-#endif
+#    ifdef SCREEN_LIGHT_READ_WRITE
+#        define LIGHT_ACCESS
+#    elif defined(SCREEN_LIGHT_WRITE)
+#        define LIGHT_ACCESS writeonly
+#    else
+#        define LIGHT_ACCESS readonly
+#    endif
 layout(std430, set = 1, binding = 83) LIGHT_ACCESS buffer ScreenProbeLighting
 {
     vec4 probeLighting[];
@@ -89,6 +95,7 @@ layout(std430, set = 1, binding = 84) PREVIOUS_ACCESS buffer PreviousScreenProbe
     vec4 values[];
 }
 previousProbeLighting[ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1];
+#endif
 #if defined(SCREEN_SPECULAR_READ) || defined(SCREEN_SPECULAR_WRITE) \
     || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
 #    if defined(SCREEN_SPECULAR_WRITE) || defined(SCREEN_PROBE_CLEAR)
@@ -139,6 +146,7 @@ uint ProbeInvocationIndex(uint groupSize)
 }
 #endif
 #ifndef SCREEN_PROBE_CLEAR
+#    ifndef SCREEN_PROBE_LUMEN
 // Constant descriptor indices keep this path available without nonuniform storage-buffer indexing.
 ScreenProbe PreviousProbe(uint source)
 {
@@ -157,6 +165,7 @@ vec4 PreviousProbeLighting(uint source, uint item)
 {
     return PreviousLightingAt(source, ProbeLightingAddress(source & 0x3fffffffu, item));
 }
+#    endif
 #    if defined(SCREEN_SPECULAR_WRITE) || defined(PROBE_ATLAS_GUIDE)
 uvec2 PreviousProbeSpecular(uint source, uint texel)
 {
@@ -333,7 +342,7 @@ uint ProbeOctBin(vec3 direction)
 // here, so the limit is wider.
 const float kProbeFilterMaxHitAngle = radians(20.0);
 // Writing passes cannot read the probes' lighting.
-#    ifndef SCREEN_LIGHT_WRITE
+#    if !defined(SCREEN_LIGHT_WRITE) && !defined(SCREEN_PROBE_LUMEN)
 // Direction along the receiver plane and distance to the nearest detected junction. Zero distance means no junction.
 vec4 ProbeNearSurface(uint index)
 {

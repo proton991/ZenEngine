@@ -3,6 +3,7 @@
 #include "Graphics/RenderCore/V2/RenderCoreDefs.h"
 #include "Math/Math.h"
 #include "Graphics/Shared/ScreenProbeGI.h"
+#include "Graphics/Shared/LumenProbeGI.h"
 #include "Graphics/RenderCore/V2/Renderer/GlossyReflections.h"
 #include "Graphics/RenderCore/V2/Renderer/ProbeRadianceCache.h"
 
@@ -15,12 +16,13 @@ class WorldRadianceCache;
 struct HybridGIUniformData;
 
 // Per-view probe history. Persistent resources are committed only after successful submission.
+// The Lumen mode (Doc/HybridGI/LumenProbeModePlan.md) records its own path with its own buffers and programs.
 class ScreenProbeGI
 {
 public:
     explicit ScreenProbeGI(RenderDevice* device);
     ~ScreenProbeGI();
-    bool       Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine);
+    bool       Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine, bool lumen);
     bool       InitializeHistories();
     void       Record(VoxelGIRenderer&           voxelGI,
                       RenderScene&               scene,
@@ -75,6 +77,14 @@ public:
     }
     uint64_t GetHistoryBytes() const
     {
+        return m_lumen ? uint64_t(GetProbeCount()) * 48u * std::size(m_lumenProbes) : GetAnchoredHistoryBytes();
+    }
+
+private:
+    static constexpr uint32_t kPixelGuideBytes = 3u * sizeof(uint32_t);
+    static_assert(ZEN_SCREEN_PROBE_HISTORY_FRAMES % 2u == 0u);
+    uint64_t GetAnchoredHistoryBytes() const
+    {
         return uint64_t(GetProbeCount())
                  * (48u + m_uniforms.layoutInfo.x * sizeof(Vec4)
                     + (m_useSpecular ? (ZEN_SCREEN_PROBE_SPECULAR_TEXELS + 1u) * 8u : 0u)
@@ -83,31 +93,43 @@ public:
              + (m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * (16u + kPixelGuideBytes) : 0u)
              + m_glossy.GetHistoryBytes();
     }
-
-private:
-    static constexpr uint32_t kPixelGuideBytes = 3u * sizeof(uint32_t);
-    static_assert(ZEN_SCREEN_PROBE_HISTORY_FRAMES % 2u == 0u);
     struct PixelHistorySide
     {
         RHITexture* diffuse[2]{};
         RHIBuffer*  guide{nullptr};
     };
-    bool               AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
-    void               DestroyPixelHistory();
-    void               RecordPixelHistory(VoxelGIRenderer&           voxelGI,
-                                          RenderScene&               scene,
-                                          const HybridGIUniformData& receiver,
-                                          RHISampler*                sampler,
-                                          RDGBuffer                  filtered,
-                                          bool                       reset);
-    void               RecordCacheRays(VoxelGIRenderer&           voxelGI,
-                                       RenderScene&               scene,
-                                       const WorldRadianceCache&  cache,
-                                       const HybridGIUniformData& receiver,
-                                       RHISampler*                sampler,
-                                       uint32_t                   bits);
-    void               RecordClear(RenderGraph& graph) const;
-    void               Bind(RDGPassDescBase& pass, const HybridGIUniformData& receiver, RHISampler* sampler) const;
+    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
+    bool PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine);
+    bool PrepareLumen(glm::uvec2 extent);
+    void RecordAnchored(VoxelGIRenderer&           voxelGI,
+                        RenderScene&               scene,
+                        WorldRadianceCache&        cache,
+                        const HybridGIUniformData& receiver,
+                        const Mat4&                projectionView,
+                        RHISampler*                sampler,
+                        bool                       reset,
+                        bool                       pixelReset,
+                        bool                       skyLight);
+    void RecordLumen(RenderScene& scene, const HybridGIUniformData& receiver, const Mat4& projectionView, RHISampler* sampler);
+    void DestroyPixelHistory();
+    void RecordPixelHistory(VoxelGIRenderer&           voxelGI,
+                            RenderScene&               scene,
+                            const HybridGIUniformData& receiver,
+                            RHISampler*                sampler,
+                            RDGBuffer                  filtered,
+                            bool                       reset);
+    void RecordCacheRays(VoxelGIRenderer&           voxelGI,
+                         RenderScene&               scene,
+                         const WorldRadianceCache&  cache,
+                         const HybridGIUniformData& receiver,
+                         RHISampler*                sampler,
+                         uint32_t                   bits);
+    void RecordClear(RenderGraph& graph) const;
+    // probes is the content guarantee of this frame's probe records, for a pass that writes all of them.
+    void               Bind(RDGPassDescBase&           pass,
+                            const HybridGIUniformData& receiver,
+                            RHISampler*                sampler,
+                            RDGContentGuarantee        probes = RDGContentGuarantee::eNone) const;
     void               BindHistory(RDGPassDescBase& pass,
                                    const char*      currentName,
                                    const char*      previousName,
@@ -134,8 +156,13 @@ private:
     RHIBuffer*         m_lighting[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     RHIBuffer*         m_specular[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     RHIBuffer*         m_cdf[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
-    Vec4 m_environmentHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{}, m_orientationHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
-    Mat4 m_projectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    // The Lumen mode's probe records, this frame's and last frame's. They are re-placed every frame.
+    bool       m_lumen{false};
+    RHIBuffer* m_lumenProbes[2]{};
+    // Submitted Lumen frames. It selects the probe side and the placement jitter, and advances on a still camera too.
+    uint32_t m_lumenFrame{0};
+    Vec4     m_environmentHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{}, m_orientationHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    Mat4     m_projectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     PixelHistorySide m_pixelHistory[2];
     RDGTexture       m_gatheredDiffuse[2];
     RDGTexture       m_output[3];
@@ -162,7 +189,7 @@ private:
         alignas(16) uint32_t spacing{0};
         uint32_t   adaptiveTiles{0};
         uint32_t   residualEnvironment{0};
-        uint32_t   padding{0};
+        uint32_t   placement{0}; // The Lumen probes' jitter frame; zero for the anchored probes.
         glm::uvec4 layoutInfo{}; // lighting stride, proposal flags, proposal stride, unused
         Vec4       environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
         Vec4       orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};

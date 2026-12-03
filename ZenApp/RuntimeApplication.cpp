@@ -1106,6 +1106,12 @@ private:
                                                                                                                   : "false")
                 << ",\"giSpatialFilter\":" << (gi != nullptr && recordedSettings.filter ? "true" : "false")
                 << ",\"rayTracingPipeline\":" << (gi != nullptr && gi->UsesRayTracingPipeline() ? "true" : "false")
+                << ",\"probeMode\":\""
+                << (probes && gi != nullptr && gi->UsesRayTracingPipeline()
+                            && recordedSettings.probeMode == rc::VoxelGISettings::ScreenProbeMode::Lumen
+                        ? "lumen"
+                        : "anchored")
+                << "\""
                 << ",\"newProbeCache\":[" << seeds.x << "," << seeds.y << "," << seeds.z << "]"
                 << ",\"worldCacheSeed\":" << (seed ? "true" : "false") << ",\"probeRadianceCache\":"
                 << (probeSlots != 0u ? static_cast<uint32_t>(recordedSettings.probeRadianceCache) : 0u)

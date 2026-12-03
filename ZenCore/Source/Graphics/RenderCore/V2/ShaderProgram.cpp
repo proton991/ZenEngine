@@ -742,6 +742,12 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                                              "VoxelGI/screen_probe_history_sources.comp.spv"));
         StoreProgram(ZEN_NEW()
                          ComputeFileSP(pRenderDevice, "ScreenProbeSkySourcesSP", "VoxelGI/screen_probe_sky_sources.comp.spv"));
+        // The Lumen probe mode (Doc/HybridGI/LumenProbeModePlan.md) runs on this tier only.
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbePlaceSP", "VoxelGI/lumen_probe_place.comp.spv"));
+        StoreProgram(
+            ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeAdaptiveMarkSP", "VoxelGI/lumen_probe_adaptive_mark.comp.spv"));
+        StoreProgram(
+            ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeAdaptiveSpawnSP", "VoxelGI/lumen_probe_adaptive_spawn.comp.spv"));
         for (uint32_t bits : {32u, 64u})
         {
             if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)

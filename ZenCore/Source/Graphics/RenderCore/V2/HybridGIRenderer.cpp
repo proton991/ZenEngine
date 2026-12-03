@@ -913,9 +913,11 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
     const VoxelGISettings& settings = requested.pixelGather && !cacheReady ? fallback : cacheSettings;
     const bool refine = settings.probeCacheRefine && settings.probeRadianceCache != VoxelGISettings::ProbeRadianceCache::Off
                      && hardwareProbes && settings.specularOcclusion && settings.temporal && reflections;
-    const bool probes = probeRequested && cacheReady
-                     && m_screenProbes.Prepare(outputExtent, settings.specularOcclusion, voxelGI.UsesRayTracingPipeline(),
-                                               settings.temporal, refine);
+    // The Lumen probe layout needs the ray-tracing pipeline; other tiers keep the anchored probes.
+    const bool lumenProbes = hardwareProbes && settings.probeMode == VoxelGISettings::ScreenProbeMode::Lumen;
+    const bool probes      = probeRequested && cacheReady
+                          && m_screenProbes.Prepare(outputExtent, settings.specularOcclusion, voxelGI.UsesRayTracingPipeline(),
+                                                    settings.temporal, refine, lumenProbes);
     if (!probes && m_probePath)
     {
         m_screenProbes.Destroy();
@@ -1011,6 +1013,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                  || settings.probeCachePrefetch != m_previousSettings.probeCachePrefetch
                  || settings.probeCacheMatureMix != m_previousSettings.probeCacheMatureMix
                  || settings.probeRadianceCache != m_previousSettings.probeRadianceCache
+                 || settings.probeMode != m_previousSettings.probeMode
                  || settings.samplingPhase != m_previousSettings.samplingPhase || settings.samples != m_previousSettings.samples
                  || settings.rayProvider != m_previousSettings.rayProvider
                  || settings.normalBiasVoxels != m_previousSettings.normalBiasVoxels

@@ -4,15 +4,15 @@ A second mode of the screen-probe method that follows Lumen's screen probe gathe
 grid every frame with no probe lighting history, a wide probe filter, a per-ray clamp, per-pixel short-range AO, and
 one 10-frame per-pixel history. Today's world-anchored probes stay the default until the user's eye check decides.
 
-Status: plan only. Nothing is implemented. It waits for the user's go and for the cleanup on branch `gi-cleanup` to be
-committed (stage P).
+Status: stage P done and L1 implemented (uncommitted on `gi-cleanup`). The Lumen mode places its probes but records
+no lighting yet: its gathered images stay black until L4.
 
 ## Plan progress
 
 | Stage | Status | Notes |
 |---|---|---|
-| P · Commit the cleanup, record the anchored SPIR-V | Waiting for the user | The cleanup to two GI methods is uncommitted on `gi-cleanup` |
-| L1–L7 · Code stages, no measurements | Not started | |
+| P · Commit the cleanup, record the anchored SPIR-V | Done | Cleanup `2bfb8480`, plan `f0a0c46f`. Hashes of 73 anchored SPIR-V modules (627 in all) and the pinned anchored pass lists in `build/lumen-probe/stage-p/` |
+| L1–L7 · Code stages, no measurements | L1 done | L1: `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. Anchored SPIR-V 73/73 identical |
 | Code-finished checks | Not started | Builds, tests, validation launches, anchored SPIR-V unchanged |
 | E · The user's eye check | Not started | |
 | M · Captures for problems the user names | Not started | |
