@@ -19,7 +19,8 @@ public:
     void BindLookup(RDGPassDescBase& pass) const;
     void BindUpdate(RDGPassDescBase& pass, uint32_t chunk, bool integrate = false) const;
     // The mark pass names its program and binds the probes that mark their cells; the cache adds its own bindings.
-    void RecordSchedule(RDGComputePassDesc&& mark, uint32_t probes, RDGComputePassDesc* prefetch);
+    // `lumenBudget` spends Lumen's update budget instead of the anchored probes' (probe_cache_budget.glsl).
+    void RecordSchedule(RDGComputePassDesc&& mark, uint32_t probes, RDGComputePassDesc* prefetch, bool lumenBudget);
     void RequestCounts()
     {
         m_requestCounts = true;

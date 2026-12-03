@@ -172,7 +172,10 @@ void ProbeRadianceCache::BindUpdate(RDGPassDescBase& pass, uint32_t chunk, bool 
     pass.BindStorageBuffer(kBufferNames[Hits], m_buffers[Hits]);
 }
 
-void ProbeRadianceCache::RecordSchedule(RDGComputePassDesc&& mark, uint32_t probes, RDGComputePassDesc* prefetch)
+void ProbeRadianceCache::RecordSchedule(RDGComputePassDesc&& mark,
+                                        uint32_t             probes,
+                                        RDGComputePassDesc*  prefetch,
+                                        bool                 lumenBudget)
 {
     RenderGraph& graph = *m_device->GetCurrentFrameRDG();
     if (m_frame == 0)
@@ -198,7 +201,9 @@ void ProbeRadianceCache::RecordSchedule(RDGComputePassDesc&& mark, uint32_t prob
         pass.SetPassTag(NameID(tag));
         if (stage != 1)
         {
-            pass.SetShaderProgramName(NameID(tag + "SP"));
+            // The budget and schedule stages have Lumen variants; the pass keeps its tag.
+            const bool lumen = lumenBudget && stage >= 6;
+            pass.SetShaderProgramName(NameID(std::string(lumen ? "Lumen" : "") + tag + "SP"));
         }
         BindGrid(pass);
         if (stage == 6)

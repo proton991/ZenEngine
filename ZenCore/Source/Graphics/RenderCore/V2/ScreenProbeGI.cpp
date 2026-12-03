@@ -766,7 +766,7 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
         RDGComputePassDesc cacheMark;
         cacheMark.SetShaderProgramName("LumenProbeCacheMarkSP");
         Bind(cacheMark, receiver, sampler);
-        m_radiance.RecordSchedule(std::move(cacheMark), count, nullptr);
+        m_radiance.RecordSchedule(std::move(cacheMark), count, nullptr, true);
         RecordCacheRays(voxelGI, scene, cache, receiver, sampler, bits);
     }
     const uint32_t slots            = count * ZEN_LUMEN_PROBE_RAYS;
@@ -1086,7 +1086,7 @@ void ScreenProbeGI::RecordAnchored(VoxelGIRenderer&           voxelGI,
             prefetch.BindValue("uPrefetchView", projectionView);
             cache.BindRecordedPaths(prefetch);
         }
-        m_radiance.RecordSchedule(std::move(mark), count, proactive ? &prefetch : nullptr);
+        m_radiance.RecordSchedule(std::move(mark), count, proactive ? &prefetch : nullptr, false);
         RecordCacheRays(voxelGI, scene, cache, receiver, sampler, bits);
         m_radiance.BindLookup(proposal);
         BindHistory(proposal, nullptr, "PreviousScreenProbeSpecular", m_specular);

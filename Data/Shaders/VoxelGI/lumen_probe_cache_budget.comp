@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The Lumen probes' cache spends Lumen's update budget (r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget).
+#define LUMEN_PROBE_CACHE_BUDGET
+#include "probe_cache_budget.glsl"

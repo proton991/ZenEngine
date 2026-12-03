@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The Lumen probes' cache schedules its update as its budget split it (lumen_probe_cache_budget.comp).
+#define LUMEN_PROBE_CACHE_BUDGET
+#include "probe_cache_schedule.glsl"

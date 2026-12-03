@@ -1,8 +1,8 @@
 // Lumen's ScreenProbeTemporalReprojectionCS (Doc/HybridGI/LumenProbeModePlan.md section 9), one invocation per pixel in
 // 8 x 8 groups: the gathered diffuse sky, bounce and rough specular blend with last frame's history through the 2 x 2
 // taps of lumen_probe_reprojection.glsl.
-// - alpha = 1 / (1 + n) with n the accumulated frames, at most 10, and 1 / (1 + 4n) where this frame's gather found no
-//   probe support (its bounce age -1).
+// - alpha = 1 / (1 + n) with n the accumulated frames, at most 32 (Lumen's 10, section 10 of the plan), and
+//   1 / (1 + 4n) where this frame's gather found no probe support (its bounce age -1).
 // - No neighbourhood clamp: Lumen clamps only in fast-update mode with FastUpdateModeUseNeighborhoodClamp, off by default.
 // - Fast-update mode keeps Lumen's rule, driven by the share of moving hits (LumenLightingMoving), zero for now.
 // - Rough specular blends with its history only above the glossy reflections' band, which keep their own history; a

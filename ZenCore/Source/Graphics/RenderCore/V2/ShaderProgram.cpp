@@ -746,6 +746,10 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbePlaceSP", "VoxelGI/lumen_probe_place.comp.spv"));
         StoreProgram(ZEN_NEW()
                          ComputeFileSP(pRenderDevice, "LumenProbeCacheMarkSP", "VoxelGI/lumen_probe_cache_mark.comp.spv"));
+        StoreProgram(ZEN_NEW()
+                         ComputeFileSP(pRenderDevice, "LumenProbeCacheBudgetSP", "VoxelGI/lumen_probe_cache_budget.comp.spv"));
+        StoreProgram(
+            ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeCacheScheduleSP", "VoxelGI/lumen_probe_cache_schedule.comp.spv"));
         StoreProgram(
             ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeAdaptiveMarkSP", "VoxelGI/lumen_probe_adaptive_mark.comp.spv"));
         StoreProgram(

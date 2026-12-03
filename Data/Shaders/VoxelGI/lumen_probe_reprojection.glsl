@@ -23,8 +23,10 @@ layout(std430, set = 1, binding = 181) readonly buffer LumenPreviousPixelHistory
 const float kLumenHistoryDistanceThreshold = .01;
 // r.Lumen.ScreenProbeGather.Temporal.NormalThreshold (45 degrees), as RejectBasedOnNormal applies it.
 const float kLumenHistoryNormalCos = .70710678;
-// r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated.
-const float kLumenMaxFramesAccumulated = 10.0;
+// The history's frame limit. Lumen's r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated is 10, and TSR hides the
+// stateless probes' per-frame noise; without TSR the history keeps 32 frames, the anchored probes' window
+// (LumenProbeModePlan.md section 10).
+const float kLumenMaxFramesAccumulated = 32.0;
 // Taps of at most this bilinear weight are left out: renormalization would overweight them.
 const float kLumenHistoryMinTapWeight = .01;
 // Noise dimension of the per-pixel depth threshold (HybridSample).
