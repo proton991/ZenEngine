@@ -41,7 +41,7 @@ vec2 LumenLookupOffset(ivec2 pixel, vec4 plane, float depth)
     float metres   = depth / max(screenProbe.control.w, 1e-6);
     float fade     = clamp((metres - kLumenJitterFadeStart) / (kLumenJitterFadeEnd - kLumenJitterFadeStart), 0.0, 1.0);
     float width    = kLumenJitterWidth * mix(1.0, .5, fade);
-    vec2  noise    = HybridSample(uvec2(pixel), screenProbe.placement, kLumenJitterDimension);
+    vec2  noise    = HybridSample(uvec2(pixel), LumenNoiseFrame(), kLumenJitterDimension);
     vec2  offset   = (noise * 2.0 - 1.0) * float(screenProbe.spacing) * width;
     ivec2 jittered = ivec2(clamp(vec2(pixel) + offset, vec2(0), vec2(hybrid.resolution.xy - 1u)));
     bool  coplanar = false;
@@ -105,7 +105,7 @@ bool LumenPickProbe(ivec2 pixel, out uint picked)
         sum     = dot(weights, vec4(1));
     }
     // Lumen normalizes the weights first; picking from the unnormalized ones selects the same probe.
-    float random = min(HybridSample(uvec2(pixel), screenProbe.placement, kLumenPickDimension).x, .99) * sum;
+    float random = min(HybridSample(uvec2(pixel), LumenNoiseFrame(), kLumenPickDimension).x, .99) * sum;
     picked       = random >= weights.x + weights.y + weights.z ? corners.w
                  : random >= weights.x + weights.y             ? corners.z
                  : random >= weights.x                         ? corners.y

@@ -77,6 +77,12 @@ uvec2 LumenProbeJitter()
 {
     return LumenProbeJitterAt(screenProbe.placement);
 }
+// The frame index of the sampling noise. A measurement's sampling phase (VoxelGISettings::samplingPhase, in
+// layoutInfo.w) offsets it by whole jitter and direction cycles, so it reseeds the noise without moving the probes.
+uint LumenNoiseFrame()
+{
+    return screenProbe.placement + screenProbe.layoutInfo.w * 65536u;
+}
 // Lumen's Rand3DPCG16 (RandomPCG.ush): three 16-bit values per integer coordinate.
 uvec3 LumenRand3DPCG16(ivec3 p)
 {
@@ -308,7 +314,7 @@ uvec2 LumenProbeTile(uvec2 pixel)
 vec2 LumenProbeTexelCenter(uvec2 tile)
 {
     return LumenHammersley16(screenProbe.placement % kLumenRayDirectionFrames, kLumenRayDirectionFrames,
-                             LumenRand3DPCG16(ivec3(tile, 0)).xy);
+                             LumenRand3DPCG16(ivec3(tile, int(screenProbe.layoutInfo.w))).xy);
 }
 // Lumen's PackRayInfo: a ray's texel on the octahedron of its level (ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON >> level).
 uint LumenPackRayInfo(uvec2 texel, uint level)

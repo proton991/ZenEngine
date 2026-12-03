@@ -701,6 +701,9 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     m_uniforms.control   = Vec4(scene.GetVoxelSceneBounds().GetMaxExtent(), history ? 1 : 0,
                                 voxelGI.GetSettings().lumenMaxRayIntensity, scene.GetSceneUnitScale());
     m_uniforms.placement = m_lumenFrame;
+    // A measurement's sampling phase reseeds the probes' sampling noise but leaves their placement, as for the anchored
+    // probes (LumenNoiseFrame in lumen_probe.glsl).
+    m_uniforms.layoutInfo.w = voxelGI.GetSettings().samplingPhase;
     // As for the anchored probes, per-pixel rays light the environment's compact sources, so the probes' misses see
     // only the residual environment (ProbeMissRadiance).
     m_uniforms.residualEnvironment = skyLight ? 1u : 0u;

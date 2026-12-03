@@ -134,7 +134,7 @@ bool LumenAOSample(ivec2 pixel, bool anyHistory, out ivec2 traced)
     }
     float sum    = dot(weights, vec4(1));
     bool  valid  = sum >= .01 || (!anyHistory && sum >= .0001);
-    float pick   = HybridSample(uvec2(pixel), screenProbe.placement, kLumenAOUpsampleDimension).x * sum;
+    float pick   = HybridSample(uvec2(pixel), LumenNoiseFrame(), kLumenAOUpsampleDimension).x * sum;
     uint  chosen = 3u;
     float prefix = 0.0;
     for (uint corner = 0u; corner < 3u; ++corner)

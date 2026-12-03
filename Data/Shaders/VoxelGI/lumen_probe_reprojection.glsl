@@ -67,7 +67,7 @@ LumenReprojection LumenReprojectPixel(ivec2 pixel)
         {
             vec3  position = HybridPosition(pixel), normal = HybridNormal(pixel);
             vec3  view        = LumenViewDirection(position);
-            float noise       = HybridSample(uvec2(pixel), screenProbe.placement, kLumenHistoryNoiseDimension).x;
+            float noise       = HybridSample(uvec2(pixel), LumenNoiseFrame(), kLumenHistoryNoiseDimension).x;
             float threshold   = motion.z * kLumenHistoryDistanceThreshold * mix(.5, 1.5, noise)
                               / mix(.1, 1.0, clamp(dot(normal, view), 0.0, 1.0));
             reprojection.base = ivec2(floor(previous));

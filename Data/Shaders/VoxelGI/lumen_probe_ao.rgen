@@ -31,7 +31,7 @@ void main()
         for (uint ray = 0u; ray < kLumenAORays; ++ray)
         {
             float pdf;
-            vec2  u          = HybridSample(uvec2(pixel), screenProbe.placement * kLumenAORays + ray, kLumenAORayDimension);
+            vec2  u          = HybridSample(uvec2(pixel), LumenNoiseFrame() * kLumenAORays + ray, kLumenAORayDimension);
             vec3  direction  = HybridCosineSample(normal, u, pdf);
             unoccluded      += direction;
             bentNormal      += HardwareOccluded(origin, direction, distance) ? vec3(0) : direction;
