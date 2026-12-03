@@ -39,8 +39,10 @@ void ScreenProbeGI::DestroyPixelHistory()
             signal = nullptr;
         }
         m_device->DestroyTexture(side.specular);
+        m_device->DestroyTexture(side.ao);
         m_device->DestroyBuffer(side.guide);
         side.specular = nullptr;
+        side.ao       = nullptr;
         side.guide    = nullptr;
     }
 }
@@ -83,7 +85,7 @@ void ScreenProbeGI::Destroy()
     m_recorded           = false;
 }
 
-bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool specular)
+bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool specular, bool ambientOcclusion)
 {
     TextureFormat format;
     format.dimension = TextureDimension::e2D;
@@ -91,6 +93,9 @@ bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes,
     format.height    = extent.y;
     format.depth     = 1;
     format.format    = DataFormat::eR16G16B16A16SFloat;
+    // The short-range AO is a packed bent normal (lumen_probe_ao.glsl).
+    TextureFormat aoFormat = format;
+    aoFormat.format        = DataFormat::eR32UInt;
     RHIBufferCreateInfo guide{};
     guide.size         = guideBytes;
     guide.allocateType = RHIBufferAllocateType::eGPU;
@@ -104,9 +109,10 @@ bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes,
             side.diffuse[0] = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistorySky");
             side.diffuse[1] = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistoryBounce");
             side.specular   = specular ? m_device->CreateTextureStorage(format, {}, "ScreenProbeHistorySpecular") : nullptr;
+            side.ao         = ambientOcclusion ? m_device->CreateTextureStorage(aoFormat, {}, "ScreenProbeHistoryAO") : nullptr;
             side.guide      = m_device->CreateBuffer(guide);
             ready = side.diffuse[0] != nullptr && side.diffuse[1] != nullptr && (!specular || side.specular != nullptr)
-                 && side.guide != nullptr;
+                 && (!ambientOcclusion || side.ao != nullptr) && side.guide != nullptr;
         }
     }
     return ready;
@@ -164,7 +170,7 @@ bool ScreenProbeGI::PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool ha
             ready = m_glossy.Prepare(extent);
         }
         // The pixel history only reduces motion noise. Without memory for it, the probes still gather.
-        if (ready && pixelHistory && !AllocatePixelHistory(extent, uint32_t(guideBytes), false))
+        if (ready && pixelHistory && !AllocatePixelHistory(extent, uint32_t(guideBytes), false, false))
         {
             DestroyPixelHistory();
             LOGW("Screen-probe pixel history unavailable at {}x{}; gathering without it", extent.x, extent.y);
@@ -191,7 +197,7 @@ bool ScreenProbeGI::PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool ha
 // One uniform probe per 16-pixel tile and room for adaptive probes up to half the uniform count. The placement,
 // ray, hit and radiance buffers of a frame are transient (RecordLumen). With specular, the glossy reflections below
 // their roughness limit keep their own history, as in the anchored mode. With temporal accumulation, the pixel
-// history (RecordLumenHistory) keeps sky, bounce and, with specular, rough specular.
+// history (RecordLumenHistory) keeps sky, bounce, the short-range AO and, with specular, rough specular.
 bool ScreenProbeGI::PrepareLumen(glm::uvec2 extent, bool useSpecular, bool temporal)
 {
     const uint32_t    spacing      = ZEN_LUMEN_PROBE_SPACING;
@@ -223,7 +229,7 @@ bool ScreenProbeGI::PrepareLumen(glm::uvec2 extent, bool useSpecular, bool tempo
             ready = m_glossy.Prepare(extent);
         }
         // As in the anchored mode, the probes still gather without memory for the pixel history.
-        if (ready && pixelHistory && !AllocatePixelHistory(extent, uint32_t(guideBytes), useSpecular))
+        if (ready && pixelHistory && !AllocatePixelHistory(extent, uint32_t(guideBytes), useSpecular, true))
         {
             DestroyPixelHistory();
             LOGW("Lumen probe pixel history unavailable at {}x{}; gathering without it", extent.x, extent.y);
@@ -845,9 +851,10 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
         m_glossy.BindGather(gather);
     }
     FinishGather(std::move(gather), 8u);
+    // The short-range AO is accumulated and applied by the pixel history, so it is traced only with one.
     if (pixelHistory)
     {
-        RecordLumenHistory(voxelGI, scene, pixels, sampler);
+        RecordLumenHistory(voxelGI, scene, pixels, sampler, RecordLumenAO(voxelGI, scene, receiver, sampler));
     }
     if (m_useSpecular)
     {
@@ -856,15 +863,50 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     m_recorded = true;
 }
 
+// Lumen's ShortRangeAOHardwareRayTracing (lumen_probe_ao.rgen), one launch per half-resolution pixel. Its visibility rays
+// use the shadow rays' miss and alpha-tested any-hit.
+RDGTexture ScreenProbeGI::RecordLumenAO(VoxelGIRenderer&           voxelGI,
+                                        RenderScene&               scene,
+                                        const HybridGIUniformData& receiver,
+                                        RHISampler*                sampler) const
+{
+    RenderGraph&     graph  = *m_device->GetCurrentFrameRDG();
+    const glm::uvec2 extent = (m_extent + glm::uvec2(1u)) / 2u;
+    RDGTextureDesc   texture;
+    texture.name                = "lumen_probe_short_range_ao";
+    texture.texFormat.dimension = TextureDimension::e2D;
+    texture.texFormat.width     = extent.x;
+    texture.texFormat.height    = extent.y;
+    texture.texFormat.depth     = 1;
+    texture.texFormat.format    = DataFormat::eR32UInt;
+    texture.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
+    const RDGTexture      ao = graph.GetResourceManager()->CreateTexture(texture);
+    RDGRayTracingPassDesc trace;
+    trace.SetShaderProgramName("LumenProbeAOSP");
+    trace.SetPassTag("LumenProbeAO");
+    trace.SetShaderGroups({{RHIRayTracingShaderGroupType::eRayGeneration, 0},
+                           {RHIRayTracingShaderGroupType::eMiss, 1},
+                           {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, kUnusedRayTracingShader, 2}});
+    Bind(trace, receiver, sampler);
+    voxelGI.BindHardwareRayInputs(trace, false);
+    trace.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
+    trace.BindStorageImage("lumenShortRangeAOTrace", ao, RDGContentGuarantee::eFullWrite);
+    graph.AddRayTracingPass(std::move(trace)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
+        encoder.TraceRays(extent.x, extent.y, 1);
+    });
+    return ao;
+}
+
 // Lumen's ScreenProbeTemporalReprojectionCS (lumen_probe_history.glsl), one pixel per invocation in 8 x 8 groups. The
-// history sides alternate with the Lumen frames. The final sky, bounce and specular images come from it; the raw sky and
-// bounce stay the gather. With per-pixel sources the history keeps the gather without them, and the pass writes the lit
-// sky and specular to this frame's images. The specular image is always this frame's, so the uncovered-receiver trace
-// that completes it never enters the history.
+// history sides alternate with the Lumen frames. It keeps sky, bounce, specular and the upsampled short-range AO, and
+// writes this frame's final sky, bounce and specular images with the AO applied; the raw sky and bounce stay the gather.
+// With per-pixel sources the history keeps the sky without them, and the pass adds them to the final sky. The final
+// specular image is always this frame's, so the uncovered-receiver trace that completes it never enters the history.
 void ScreenProbeGI::RecordLumenHistory(VoxelGIRenderer&           voxelGI,
                                        RenderScene&               scene,
                                        const HybridGIUniformData& receiver,
-                                       RHISampler*                sampler)
+                                       RHISampler*                sampler,
+                                       RDGTexture                 ao)
 {
     RenderGraph&            graph     = *m_device->GetCurrentFrameRDG();
     RDGResourceManager&     resources = *graph.GetResourceManager();
@@ -897,23 +939,25 @@ void ScreenProbeGI::RecordLumenHistory(VoxelGIRenderer&           voxelGI,
         m_output[signal] = resources.ImportTexture(newer[signal]);
         pass.BindStorageImage(historyNames[signal], m_output[signal], RDGContentGuarantee::eFullWrite);
     }
+    pass.BindSampledTexture("lumenShortRangeAO", sampler, ao);
+    // Without a valid history this frame's trace stands in for last frame's AO, which the shader then does not read.
+    pass.BindSampledTexture("lumenPreviousAO", sampler, valid ? resources.ImportTexture(previous.ao) : ao);
+    pass.BindStorageImage("lumenHistoryAO", resources.ImportTexture(current.ao), RDGContentGuarantee::eFullWrite);
+    pass.BindSampledTexture("receiverAlbedo", sampler, "offscreen_albedo");
     if (sources)
     {
         pass.BindStorageBuffer("ScreenProbeSourceLights", m_sourceLights);
         pass.BindSampledTexture("probeSourceVisibility", sampler, m_sourceVisibility);
-        m_output[0] = CreateSignalImage(resources, "lumen_probe_final_sky");
-        pass.BindStorageImage("lumenFinalSky", m_output[0], RDGContentGuarantee::eFullWrite);
     }
+    // The history keeps the unoccluded signals; the AO applies to this frame's final images only.
+    m_output[0] = CreateSignalImage(resources, "lumen_probe_final_sky");
+    pass.BindStorageImage("lumenFinalSky", m_output[0], RDGContentGuarantee::eFullWrite);
+    m_output[1] = CreateSignalImage(resources, "lumen_probe_final_bounce");
+    pass.BindStorageImage("lumenFinalBounce", m_output[1], RDGContentGuarantee::eFullWrite);
     if (m_useSpecular)
     {
         m_output[2] = CreateSignalImage(resources, "lumen_probe_final_specular");
         pass.BindStorageImage("lumenFinalSpecular", m_output[2], RDGContentGuarantee::eFullWrite);
-    }
-    if (sources && m_useSpecular)
-    {
-        // The share of the sources' specular in the gather depends on the glossy reflection's coverage.
-        voxelGI.BindSecondaryBRDF(pass);
-        m_glossy.BindGather(pass);
     }
     const glm::uvec2 groups = (m_extent + glm::uvec2(7u)) / 8u;
     graph.AddComputePass(std::move(pass)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {

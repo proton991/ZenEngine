@@ -881,11 +881,13 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
             {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_radiance_counts.rahit.spv"},
             {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_shadow_counts.rahit.spv"}};
         StoreRayGuidePrograms(*this, pRenderDevice, "HybridTracePipelineCountsSP", countModules, true);
-        const char* const restirPrograms[][2] = {
+        // Visibility-only programs: their rays use the shadow rays' miss and alpha-tested any-hit.
+        const char* const shadowRayPrograms[][2] = {
             {"ReSTIRTemporalPipelineSP", "VoxelGI/restir_temporal.rgen.spv"},
             {"ReSTIRSpatialDiffusePipelineSP", "VoxelGI/restir_spatial_diffuse.rgen.spv"},
-            {"ReSTIRSpatialReflectionPipelineSP", "VoxelGI/restir_spatial_reflection.rgen.spv"}};
-        for (const char* const(&program)[2] : restirPrograms)
+            {"ReSTIRSpatialReflectionPipelineSP", "VoxelGI/restir_spatial_reflection.rgen.spv"},
+            {"LumenProbeAOSP", "VoxelGI/lumen_probe_ao.rgen.spv"}};
+        for (const char* const(&program)[2] : shadowRayPrograms)
         {
             const HeapVector<ShaderProgram::StageFile> modules = {{RHIShaderStage::eRayGeneration, program[1]},
                                                                   {RHIShaderStage::eMiss, "VoxelGI/ray_shadow.rmiss.spv"},

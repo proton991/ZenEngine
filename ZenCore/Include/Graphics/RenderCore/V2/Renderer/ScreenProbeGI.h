@@ -96,21 +96,24 @@ private:
                  * ZEN_SCREEN_PROBE_HISTORY_FRAMES
              + GetPixelHistoryBytes() + m_glossy.GetHistoryBytes();
     }
-    // Both sides of the pixel history: sky and bounce, the Lumen mode's specular, and the per-pixel guide.
+    // Both sides of the pixel history: sky and bounce, the Lumen mode's specular and short-range AO, and the per-pixel
+    // guide.
     uint64_t GetPixelHistoryBytes() const
     {
-        const uint64_t signals = m_pixelHistory[0].specular != nullptr ? 3u : 2u;
-        return m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * (signals * 8u + kPixelGuideBytes)
-                                                  : 0u;
+        const uint64_t signals  = m_pixelHistory[0].specular != nullptr ? 3u : 2u;
+        const uint64_t aoBytes  = m_pixelHistory[0].ao != nullptr ? sizeof(uint32_t) : 0u;
+        const uint64_t perPixel = signals * 8u + aoBytes + kPixelGuideBytes;
+        return m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * perPixel : 0u;
     }
     struct PixelHistorySide
     {
         RHITexture* diffuse[2]{};
-        // The Lumen mode keeps rough specular in its pixel history too.
+        // The Lumen mode keeps rough specular and its short-range AO (a packed bent normal) in its pixel history too.
         RHITexture* specular{nullptr};
+        RHITexture* ao{nullptr};
         RHIBuffer*  guide{nullptr};
     };
-    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool specular);
+    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool specular, bool ambientOcclusion);
     bool PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool hardwareTracing, bool temporal, bool refine);
     bool PrepareLumen(glm::uvec2 extent, bool useSpecular, bool temporal);
     void RecordAnchored(VoxelGIRenderer&           voxelGI,
@@ -131,11 +134,17 @@ private:
                      bool                       reset,
                      bool                       pixelReset,
                      bool                       skyLight);
-    // receiver's sampling.w says whether last frame's pixel history is valid (RecordLumen).
+    // Lumen's short-range AO, traced at half resolution into a transient image of packed bent normals.
+    RDGTexture RecordLumenAO(VoxelGIRenderer&           voxelGI,
+                             RenderScene&               scene,
+                             const HybridGIUniformData& receiver,
+                             RHISampler*                sampler) const;
+    // receiver's sampling.w says whether last frame's pixel history is valid (RecordLumen). ao is RecordLumenAO's trace.
     void RecordLumenHistory(VoxelGIRenderer&           voxelGI,
                             RenderScene&               scene,
                             const HybridGIUniformData& receiver,
-                            RHISampler*                sampler);
+                            RHISampler*                sampler,
+                            RDGTexture                 ao);
     void DestroyPixelHistory();
     void RecordPixelHistory(VoxelGIRenderer&           voxelGI,
                             RenderScene&               scene,

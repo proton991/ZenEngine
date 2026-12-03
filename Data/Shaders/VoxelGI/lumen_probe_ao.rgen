@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_tracing : require
+// Lumen's short-range AO with hardware rays (LumenShortRangeAOHardwareRayTracing.usf), one launch per traced pixel at
+// half resolution: 4 cosine-distributed visibility rays of the AO length from the pixel each traced pixel stands for.
+// Rays end at their first hit, through the shadow rays' alpha-tested any-hit. The output is the bent normal, the mean
+// visible direction over the length of the mean direction, whose length is the AO; pixels without a receiver are
+// unoccluded.
+#define ZEN_NO_PRIMARY_REORDER
+#define LUMEN_ADAPTIVE_UNUSED
+#define LUMEN_PROBE_RAY_PIPELINE
+#include "../Common/ray_pipeline.glsl"
+#include "../Common/scene_lighting.glsl"
+#include "lumen_probe.glsl"
+#include "hybrid_sampling.glsl"
+#include "lumen_probe_ao.glsl"
+#include "ray_shadow.glsl"
+layout(set = 1, binding = 183, r32ui) uniform writeonly uimage2D lumenShortRangeAOTrace;
+void main()
+{
+    ivec2 traced     = ivec2(gl_LaunchIDEXT.xy);
+    ivec2 pixel      = LumenAOPixel(traced);
+    vec3  bentNormal = kLumenUnoccluded.xyz;
+    if (LumenValidReceiver(pixel))
+    {
+        vec3  position = HybridPosition(pixel), normal = HybridNormal(pixel);
+        vec3  origin     = HybridTraceOrigin(position, HybridGeometricNormal(pixel), 0.0);
+        float distance   = LumenAOTraceDistance(position);
+        vec3  unoccluded = vec3(0);
+        bentNormal       = vec3(0);
+        for (uint ray = 0u; ray < kLumenAORays; ++ray)
+        {
+            float pdf;
+            vec2  u          = HybridSample(uvec2(pixel), screenProbe.placement * kLumenAORays + ray, kLumenAORayDimension);
+            vec3  direction  = HybridCosineSample(normal, u, pdf);
+            unoccluded      += direction;
+            bentNormal      += HardwareOccluded(origin, direction, distance) ? vec3(0) : direction;
+        }
+        float normalization = length(unoccluded);
+        bentNormal          = normalization > 0.0 ? bentNormal / normalization : bentNormal;
+    }
+    imageStore(lumenShortRangeAOTrace, traced, uvec4(LumenPackBentNormal(bentNormal)));
+}

@@ -4,7 +4,10 @@
 // probe record with the anchored probes, but keep no lighting history: screen_probe.glsl declares neither the anchored
 // probes' previous frames nor their lighting here.
 #define SCREEN_PROBE_LUMEN
-#define SCREEN_PROBE_COMPUTE
+// Ray generation (LUMEN_PROBE_RAY_PIPELINE) has no compute groups.
+#ifndef LUMEN_PROBE_RAY_PIPELINE
+#    define SCREEN_PROBE_COMPUTE
+#endif
 #include "screen_probe.glsl"
 #include "Graphics/Shared/LumenProbeGI.h"
 const uint kLumenAdaptiveCount = 0u;
@@ -52,12 +55,14 @@ uint LumenAdaptiveProbeCount()
     return min(lumenAdaptive[kLumenAdaptiveCount], LumenMaxAdaptiveProbes());
 }
 #endif
+#ifdef SCREEN_PROBE_COMPUTE
 // The tile and sample index of a lane when one 64-lane group handles all candidates of eight uniform probes.
 const uint kLumenTilesPerGroup = 64u / ZEN_LUMEN_PROBE_ADAPTIVE_SAMPLES;
 uint       LumenGroupTile(uint lane)
 {
     return ProbeGroupIndex() * kLumenTilesPerGroup + lane / ZEN_LUMEN_PROBE_ADAPTIVE_SAMPLES;
 }
+#endif
 uvec2 LumenTileCoordinate(uint tile)
 {
     return uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x);

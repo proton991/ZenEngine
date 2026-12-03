@@ -14,7 +14,6 @@
 layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
 #    define GLOSSY_FILTER_READ
 #    include "glossy_reflection.glsl"
-#    include "lumen_probe_glossy.glsl"
 #endif
 layout(set = 1, binding = 88, rgba16f) writeonly uniform image2D probeSky;
 layout(set = 1, binding = 89, rgba16f) writeonly uniform image2D probeBounce;
@@ -134,6 +133,29 @@ void LumenProbeSH(uint index, vec3 direction, out vec3 sky, out vec3 bounce, out
     escape = clamp(values[6] * 4.0, 0.0, 1.0);
 }
 #ifndef SCREEN_PROBE_DIFFUSE_ONLY
+// The filtered glossy reflection at a pixel, read as the anchored gather reads it.
+void LumenGlossySample(ivec2 pixel, GIDenoiseGuide guide, out vec4 value, out float weight)
+{
+    value  = vec4(0);
+    weight = 0.0;
+    if (GlossyReceiver(guide))
+    {
+        vec2  coordinate = GlossyCoordinate(vec2(pixel));
+        ivec2 base       = ivec2(floor(coordinate));
+        vec2  fraction   = fract(coordinate);
+        for (uint tap = 0u; tap < 4u; ++tap)
+        {
+            ivec2          q         = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), ivec2(glossy.extent.xy) - 1);
+            uint           index     = GlossyIndex(q);
+            GIDenoiseGuide other     = GlossyHistoryGuide(glossyCurrent[index]);
+            vec2           bilinear  = mix(vec2(1) - fraction, fraction, vec2(tap & 1u, tap >> 1u));
+            float          w         = bilinear.x * bilinear.y;
+            w                       *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other);
+            value                   += glossyFiltered[index] * w;
+            weight                  += w;
+        }
+    }
+}
 // Rough specular in the anchored specular image's convention: rgb plus the escape fraction in alpha. Deferred lighting
 // adds the unoccluded environment at the mirror direction times alpha, so rgb keeps the traced lobe minus that term.
 // Bounce light reflects only where hybrid reflections are on, as in the anchored probes' prefilter.
@@ -192,9 +214,9 @@ void main()
         vec4           glossyValue;
         float          glossyWeight;
         LumenGlossySample(pixel, guide, glossyValue, glossyWeight);
-        float probeBlend = LumenProbeBlend(guide);
+        float probeBlend = smoothstep(glossy.control.z - .05, glossy.control.z, guide.roughness);
         bool  hasProbe   = valid && probeBlend > 0.0;
-        bool  hasGlossy  = glossyWeight > kLumenGlossyMinWeight;
+        bool  hasGlossy  = glossyWeight > .001;
         vec4  reflected  = vec4(0);
         if (hasProbe)
         {

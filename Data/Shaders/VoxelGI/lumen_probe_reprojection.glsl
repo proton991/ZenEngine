@@ -46,6 +46,11 @@ ivec2 LumenHistoryTap(LumenReprojection reprojection, uint tap)
 {
     return min(reprojection.base + ivec2(tap & 1u, tap >> 1u), ivec2(hybrid.resolution.xy) - 1);
 }
+// The direction from a position towards the camera, or against an orthographic view's direction.
+vec3 LumenViewDirection(vec3 position)
+{
+    return normalize(sceneUbo.viewPosition.w < .5 ? sceneUbo.lightInfo.yzw : sceneUbo.viewPosition.xyz - position);
+}
 // Lumen's history position (GetHistoryScreenPosition: camera reprojection, or a dynamic pixel's velocity), on screen,
 // then per tap the depth test with its noisy grazing-angle threshold and the normal test. The G-buffer motion holds
 // both kinds of motion, and the position's w holds the previous clip depth (offscreen_surface.glsl).
@@ -60,8 +65,8 @@ LumenReprojection LumenReprojectPixel(ivec2 pixel)
         vec2 previous = hybrid.resolution.w != 0u ? vec2(pixel) : vec2(pixel) + motion.xy * .5 * extent;
         if (all(greaterThanEqual(previous, vec2(0))) && all(lessThanEqual(previous, extent - 1.0)))
         {
-            vec3 position = HybridPosition(pixel), normal = HybridNormal(pixel);
-            vec3 view = normalize(sceneUbo.viewPosition.w < .5 ? sceneUbo.lightInfo.yzw : sceneUbo.viewPosition.xyz - position);
+            vec3  position = HybridPosition(pixel), normal = HybridNormal(pixel);
+            vec3  view        = LumenViewDirection(position);
             float noise       = HybridSample(uvec2(pixel), screenProbe.placement, kLumenHistoryNoiseDimension).x;
             float threshold   = motion.z * kLumenHistoryDistanceThreshold * mix(.5, 1.5, noise)
                               / mix(.1, 1.0, clamp(dot(normal, view), 0.0, 1.0));
