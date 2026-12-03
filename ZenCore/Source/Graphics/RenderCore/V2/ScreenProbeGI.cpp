@@ -361,11 +361,13 @@ void ScreenProbeGI::RecordCacheRays(VoxelGIRenderer&           voxelGI,
 {
     RenderGraph& graph     = *m_device->GetCurrentFrameRDG();
     RHIBuffer*   arguments = m_radiance.IndirectArgs();
+    // The Lumen variants bind the Lumen probes (screen_probe.glsl); the cache update reads no probe.
+    const char* probes = m_lumen ? "Lumen" : "";
     for (uint32_t chunk = 0; chunk < ZEN_PROBE_CACHE_CHUNKS(m_radiance.Capacity()); ++chunk)
     {
         const uint32_t        offset = 6u * sizeof(uint32_t) * chunk;
         RDGRayTracingPassDesc trace;
-        trace.SetShaderProgramName(NameID(fmt::format("ProbeCacheTrace{}SP", bits)));
+        trace.SetShaderProgramName(NameID(fmt::format("{}ProbeCacheTrace{}SP", probes, bits)));
         trace.SetPassTag("ProbeCacheTrace");
         BindTrace(trace, voxelGI, scene, cache, receiver, sampler);
         m_radiance.BindUpdate(trace, chunk);
@@ -387,7 +389,7 @@ void ScreenProbeGI::RecordCacheRays(VoxelGIRenderer&           voxelGI,
             RDGComputePassDesc pass;
             if (stage == 0)
             {
-                pass.SetShaderProgramName(NameID(fmt::format("ProbeCacheShade{}SP", bits)));
+                pass.SetShaderProgramName(NameID(fmt::format("{}ProbeCacheShade{}SP", probes, bits)));
                 pass.SetPassTag("ProbeCacheShade");
                 BindTrace(pass, voxelGI, scene, cache, receiver, sampler);
                 voxelGI.BindSecondaryBRDF(pass);
@@ -673,10 +675,11 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
 }
 
 // Lumen's screen probe gather (Doc/HybridGI/LumenProbeModePlan.md): placement (ScreenProbeDownsampleDepthUniformCS,
-// ScreenProbeAdaptivePlacementMarkCS and SpawnCS), ray directions from the BRDF and last frame's lighting, 64 rays per
-// probe through the shared hit passes, the composite, the spatial filter, SH3 irradiance, the per-pixel gather with
-// the glossy reflections below their roughness limit, the short-range AO and the pixel history. The final images come
-// from the pixel history, with the AO applied; the raw images are the gather.
+// ScreenProbeAdaptivePlacementMarkCS and SpawnCS), the radiance cache's update, ray directions from the BRDF and last
+// frame's lighting, 64 rays per probe through the shared hit passes with the radiance cache beyond their handoff
+// distance, the composite, the spatial filter, SH3 irradiance, the per-pixel gather with the glossy reflections below
+// their roughness limit, the short-range AO and the pixel history. The final images come from the pixel history, with
+// the AO applied; the raw images are the gather.
 void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
                                 RenderScene&               scene,
                                 WorldRadianceCache&        cache,
@@ -750,7 +753,22 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     spawn.BindStorageBuffer("LumenProbeAdaptive", adaptive);
     Dispatch(graph, std::move(spawn), groups);
 
-    const uint32_t bits             = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
+    const uint32_t bits = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
+    // Lumen's radiance cache (r.Lumen.ScreenProbeGather.RadianceCache, on by default), whatever the anchored probes'
+    // cache setting: this frame's probes mark the cells around them, the marked cells update, and then the lighting PDF
+    // and the probe rays read it (LumenScreenProbeGather.cpp). The rays stop at the cache's handoff distance and read
+    // the cache beyond it. Without the cache's memory the probes keep the world-cache PDF and full-length rays.
+    const bool radianceCache =
+        m_radiance.Prepare(true, lighting.viewPos, m_uniforms.control.x / 32.0f, scene.GetGeometryRevision(),
+                           static_cast<uint32_t>(VoxelGISettings::ProbeRadianceCache::FarField));
+    if (radianceCache)
+    {
+        RDGComputePassDesc cacheMark;
+        cacheMark.SetShaderProgramName("LumenProbeCacheMarkSP");
+        Bind(cacheMark, receiver, sampler);
+        m_radiance.RecordSchedule(std::move(cacheMark), count, nullptr);
+        RecordCacheRays(voxelGI, scene, cache, receiver, sampler, bits);
+    }
     const uint32_t slots            = count * ZEN_LUMEN_PROBE_RAYS;
     buffer.name                     = "lumen_probe_hits";
     buffer.size                     = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
@@ -762,10 +780,14 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     buffer.size                     = uint64_t(count) * sizeof(uint32_t);
     const RDGBuffer    disocclusion = resources.CreateBuffer(buffer);
     RDGComputePassDesc generate;
-    generate.SetShaderProgramName(NameID(fmt::format("LumenProbeGenerateRays{}SP", bits)));
+    generate.SetShaderProgramName(NameID(fmt::format("LumenProbeGenerateRays{}{}SP", radianceCache ? "Cache" : "", bits)));
     generate.SetPassTag("LumenProbeGenerateRays");
     Bind(generate, pixels, sampler);
     cache.Bind(generate);
+    if (radianceCache)
+    {
+        m_radiance.BindLookup(generate);
+    }
     generate.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     // Without a valid pixel history the shader reads none of it; this frame's records stand in, as below.
     generate.BindStorageBuffer("LumenPreviousPixelHistory", pixels.sampling.w != 0u
@@ -781,9 +803,13 @@ void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
     generate.BindStorageBuffer("LumenProbeDisocclusion", disocclusion, RDGContentGuarantee::eFullWrite);
     Dispatch(graph, std::move(generate), count);
     RDGRayTracingPassDesc trace;
-    trace.SetShaderProgramName(NameID(fmt::format("LumenProbeTraceHits{}SP", bits)));
+    trace.SetShaderProgramName(NameID(fmt::format("LumenProbeTrace{}{}SP", radianceCache ? "Far" : "Hits", bits)));
     trace.SetPassTag("LumenProbeTraceHits");
     BindTrace(trace, voxelGI, scene, cache, receiver, sampler);
+    if (radianceCache)
+    {
+        m_radiance.BindLookup(trace);
+    }
     trace.BindStorageBuffer("ScreenProbeHits", hits);
     AddTracePass(std::move(trace), ZEN_SCREEN_PROBE_RAYS, count * ZEN_LUMEN_PROBE_BATCHES);
     RDGComputePassDesc shade;
@@ -1049,6 +1075,7 @@ void ScreenProbeGI::RecordAnchored(VoxelGIRenderer&           voxelGI,
     if (atlasGuide)
     {
         RDGComputePassDesc mark;
+        mark.SetShaderProgramName("ProbeCacheMarkSP");
         Bind(mark, receiver, sampler);
         RDGComputePassDesc prefetch;
         const bool         proactive = settings.probeCachePrefetch && cache.IsRecorded();

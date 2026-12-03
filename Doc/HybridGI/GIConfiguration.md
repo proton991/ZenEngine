@@ -138,7 +138,7 @@ the screen-probe method.
 | Layout | What it does |
 |---|---|
 | `anchored` (default) | World-anchored 8-pixel probes that keep their lighting history, then the screen-probe pixel history |
-| `lumen` | Lumen's screen probe gather: 16-pixel probes re-placed on a jittered grid every frame, with adaptive probes where the grid misses surfaces, 64 importance-sampled rays per probe, a per-ray clamp, three filter passes, SH3 irradiance, a per-pixel gather, a 10-frame pixel history and half-resolution hardware-ray short-range AO |
+| `lumen` | Lumen's screen probe gather: 16-pixel probes re-placed on a jittered grid every frame, with adaptive probes where the grid misses surfaces, 64 importance-sampled rays per probe that read Lumen's radiance cache beyond a handoff distance, a per-ray clamp, three filter passes, SH3 irradiance, a per-pixel gather, a 10-frame pixel history and half-resolution hardware-ray short-range AO |
 
 - **Scope.** `lumen` applies only to the screen-probe method on the RT pipeline tier. On the Compute and ray-query
   tiers the probes stay anchored, and the panel says so. Device capability decides this, never device or driver
@@ -146,6 +146,9 @@ the screen-probe method.
 - **Clamp.** `lumenMaxRayIntensity` (`voxel_gi_lumen_max_ray_intensity`, `--gi-lumen-max-ray-intensity`, default 10)
   limits each Lumen probe ray's radiance to that maximum channel value before the composite, as Lumen's
   `r.Lumen.ScreenProbeGather.MaxRayIntensity` does. It applies only to the Lumen layout and has no panel control.
+- **Radiance cache.** The Lumen layout always uses the probe radiance cache with its far field, as Lumen does (about
+  42 MB). `probeRadianceCache` (`--gi-probe-radiance-cache`) applies to anchored probes only. Without the memory for
+  the cache, the Lumen probes trace full-length rays and their lighting PDF reads the world cache.
 - **Preset.** Neither option is a configuration key: the optimal configuration keeps the chosen layout and clamp.
   Setups written before the field existed load as `anchored`.
 - **Temporal accumulation.** The Lumen layout's pixel history and its short-range AO follow `temporal`. Without it,

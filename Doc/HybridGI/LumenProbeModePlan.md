@@ -5,8 +5,10 @@ grid every frame with no probe lighting history, a wide probe filter, a per-ray 
 one 10-frame per-pixel history. Today's world-anchored probes stay the default until the user's eye check decides.
 
 Status: stage P, L1 (`8f4b986a`), L2 (`cf6cce46`), L3 (`a796779b`), L4 (`238c3c8f`), L5 (`821e359d`), L6 (`f843ec07`),
-L7 and the code-finished checks done; the user's eye check (E) is prepared.
-The Lumen mode places its probes, traces 64 importance-sampled rays per probe, composites and filters them, and gathers
+L7 (`53cebf3f`) and the code-finished checks done; the user's eye check (E) is prepared. M1, Lumen's radiance cache
+for the still-camera noise, is done.
+The Lumen mode places its probes, updates Lumen's radiance cache around them, traces 64 importance-sampled rays per
+probe to the cache's handoff distance and reads the cache beyond it, composites and filters them, and gathers
 them per pixel through SH3, with the glossy reflections below roughness 0.4. A 10-frame per-pixel history gives the
 final sky, bounce and specular, occluded by a half-resolution hardware-ray short-range AO that the history accumulates;
 the raw images stay the un-occluded gather.
@@ -19,7 +21,8 @@ the raw images stay the un-occluded gather.
 | L1–L7 · Code stages, no measurements | Done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2 (`cf6cce46`): one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. L3: Lumen's 3-pass spatial filter (position and 10° angle weights, relaxed for probes no previous probe covers, unused moving-lighting hook); the lighting PDF reads the filtered luminance; untraced and invalid rays leave their texel without a sample; the cache-gap fallback is the probe's mean. L3 (`a796779b`). L4: the composite and filter carry each texel's escape fraction; SH3 per probe of sky, bounce and escape fraction; per-pixel gather (plane-weighted 2 × 2 plus adaptive probes and fallback weights, random pick, lookup jitter from `HybridSample`); diffuse at the normal, rough specular at the off-specular direction mapped to the anchored `rgb` + escape `a`; per-pixel environment sources; glossy reflections below 0.4; raw outputs. L4 (`238c3c8f`). L5: Lumen's pixel history for sky, bounce and rough specular in one pass (bilinear 2 × 2 reprojection with depth and normal tests, `α = 1 / (1 + n)` up to 10 frames, `1 / (1 + 4n)` without lighting, no clamp, fast-update hook), per-pixel frame counts, the sources kept out of the history, the final images from the history; the filter relaxes by Lumen's 40% / 4-frame rule. L5 (`821e359d`). L6: short-range AO traced at half resolution with 4 cosine visibility rays (`lumen_probe_ao.rgen`, Lumen's length rule, bent normal), upsampled stochastically and accumulated in the history pass with a neighbourhood clamp (scale 1), applied there to the final sky, bounce (`AOMultiBounce`) and rough specular (bent-normal specular occlusion); the history keeps only the sky's sources out, as the anchored history does, and the gather is L4's again. L6 (`f843ec07`). L7: the Lumen pass lists pinned in `HybridGIPassListTests.inl` (two tiers: specular with sky and temporal accumulation, and diffuse only without temporal accumulation; 54 probes in the 96 × 96 fixture; the history reads the gather's three signals and the AO and feeds scene lighting's sky and bounce), a [GIConfiguration.md section](GIConfiguration.md#screen-probe-layout), a tooltip on the editor's **Probe layout** combo (`ZenApp --help` already lists both options). Anchored SPIR-V 73/73 identical after each stage |
 | Code-finished checks | Done | Records in `build/lumen-probe/checks/`. Release and debug builds of every target (only the known gli C4005 warning). RenderCore 661, Common 20, RuntimeLaunch 25, ConfigLoader 20, EditorRendering 77 and UIDrawPacket 18 tests pass; the pass-list pins pass in all four submission modes with both Lumen tiers. `--validation=required` launches of `anchored` and `lumen`: exit 0, no validation errors. Anchored SPIR-V 73/73 and the other 554 files identical to stage P; the anchored pins are unchanged. Every file the stages touched is LF without a BOM |
 | E · The user's eye check | Prepared | Commands and checklist in section E; not run |
-| M · Captures for problems the user names | Not started | |
+| M · Captures for problems the user names | M1 done | |
+| M1 · Noise fix: Lumen's radiance cache | Done | The Lumen mode was far noisier than anchored probes on a still camera; the plan had dropped Lumen's radiance cache as a performance feature. It now always uses the probe radiance cache with its far field (section 4): mark, update, lighting PDF, then rays that stop at the handoff. Still camera, junction view, light 3 on, 1080p, 7 × 7 box (`build/sra-near/still_noise.py`); wall band / bench band in %, one-frame step and 40-frame deviation. Raw gather (debug 7,2): step 38.9 / 47.8 → 32.3 / 37.5, deviation 27.7 / 34.1 → 26.5 / 29.3. After history (debug 8,2): step 2.79 / 3.60 → 2.52 / 3.13, deviation 3.20 / 4.29 → 4.85 / 9.58. The deviation rises because the bands drift over the 40 frames (bench +21%, wall −4%); without each pixel's linear trend it is 3.66 / 5.24 against 2.91 / 3.91. Wall-band level: raw 0.063 (unchanged), after history 0.060 (0.061 before; anchored 0.067). The target, anchored probes' 0.14 / 0.22 step after history, is not reached. Records in `build/lumen-probe/m1/` |
 | D · Default decision | Not started | The user decides |
 
 ## Working rule
@@ -91,6 +94,9 @@ Source: the local UE5 checkout, `E:\Dev\UE5`. Shader paths are under `Engine/Sha
 - The hit trace and shading passes (`ScreenProbeTraceHits`, `ScreenProbeShadeHits`) with the world cache at hits.
   They take Lumen's hardware hit-lighting role. The Lumen mode builds its own variants of them (`lumen_probe_trace_hits`,
   `lumen_probe_shade_hits`) and replaces `ScreenProbeSampleHits` with its own ray generation.
+- The probe radiance cache (`ProbeRadianceCache`, [RadianceCachePlan.md](RadianceCachePlan.md)) and its far-field
+  lookup, as Lumen's radiance cache (M1). The Lumen mode builds variants of its mark, trace and shade passes with the
+  Lumen probes' bindings (`lumen_probe_cache_*`).
 - Per-pixel rays for compact environment sources (`RecordSources`, `residualEnvironment`). The probes keep leaving
   those sources out, so nothing is counted twice.
 - `GlossyReflections` below roughness 0.4, which matches Lumen's split between traced and probe reflections.
@@ -157,12 +163,14 @@ short-range AO pass, the Lumen pixel history and the AO application.
   writes the ray list and the hit records. Lumen uses separate passes.
 - BRDF PDF: SH of the cosine lobes of the tile's pixel normals.
 - Lighting PDF: luminance of last frame's filtered probe radiance read at the reprojected position
-  (`ProbeJitteredGuide`), one float per texel. For the share no previous probe covers, the world cache's lookup stands
-  in for Lumen's radiance cache. Where the cache has no usable cell, Lumen uses 1; here the texel takes the probe's own
-  mean instead (last frame's mean where last frame's probes count, else the mean of the texels the cache covers), so
-  the share does not depend on the scene's brightness. With neither, the lighting PDF is uniform (BRDF only). Last
-  frame's probes count only behind a shader flag: never on the first frame after the buffers are (re)created, after a
-  mode switch or after a history reset. Nothing clears them.
+  (`ProbeJitteredGuide`), one float per texel. For the share no previous probe covers (Lumen's `Transparency = 1 −
+  accepted / 4`), the radiance cache gives the luminance where it covers the probe: the cache bin of 2 × 2 atlas
+  texels holding the texel's direction, trilinear over the cache probes already traced. Where it does not, the world
+  cache's lookup stands in. Where neither cache has a usable cell, Lumen uses 1; here the texel takes the probe's own
+  mean instead (last frame's mean where last frame's probes count, else the mean of the texels a cache covers), so the
+  share does not depend on the scene's brightness. With neither, the lighting PDF is uniform (BRDF only). Last frame's
+  probes count only behind a shader flag: never on the first frame after the buffers are (re)created, after a mode
+  switch or after a history reset. Nothing clears them.
 - Directions whose combined PDF is below 0.1 are dropped; their rays subdivide the highest-PDF directions, as in
   `ScreenProbeGenerateRaysCS`.
 - The texel jitter of the ray directions uses Lumen's non-LUT alternative (Hammersley16 with Rand3DPCG16) in place
@@ -170,6 +178,20 @@ short-range AO pass, the Lumen pixel history and the AO application.
 - Directions below the probe's geometric surface are not traced. Their records carry no valid flag, and the composite
   leaves them out like a direction Lumen culls.
 - Today's lamp lobes and learned lobes are not used: Lumen's lighting PDF covers the same bright directions.
+- **Radiance cache (M1).** As in Lumen (`r.Lumen.ScreenProbeGather.RadianceCache` 1, the default), the Lumen mode
+  always uses the probe radiance cache with its far field, whatever the anchored probes' `probeRadianceCache` setting.
+  The order follows `LumenScreenProbeGather.cpp` (2478–2673):
+  1. after placement, this frame's probes mark the eight cache cells around them (`lumen_probe_cache_mark.comp`, the
+     anchored mark shader with the Lumen probes' bindings);
+  2. the marked cells update: schedule, trace, shade and integrate, with the anchored budget;
+  3. the generate pass reads the cache in the lighting PDF (`lumen_probe_generate_rays_cache*.comp`);
+  4. the trace (`lumen_probe_trace_far.rgen`) stops each ray at the handoff distance, two cell diagonals
+     (Lumen's `TMin` + cell diagonal), and on a miss reads the cache beyond it with the anchored far-field lookup
+     (`ProbeCacheFar`). The share the lookup cannot assign continues the trace from the handoff.
+  - A surface read gives the composite the distance along the ray to the surface the lookup reprojected, for the
+    filter's angle test; a sky read keeps the miss distance.
+  - Without the cache's memory, the probes keep full-length rays and the world-cache lighting PDF (the programs
+    without the cache, unchanged).
 
 ### 5. Composite
 
@@ -314,16 +336,19 @@ short-range AO pass, the Lumen pixel history and the AO application.
 | Lumen | Here | Why |
 |---|---|---|
 | One radiance signal | Sky and bounce kept apart | Deferred lighting and the compact environment sources need the split |
-| Screen traces, radiance cache shortening, surface cache | Full hardware rays shaded with the world cache | Our tracer; these are Lumen performance features |
+| Screen traces before the hardware rays, surface cache at hits | Hardware rays only, shaded with the world cache at hits | Our tracer; these are Lumen performance features |
 | Screen-space horizon AO by default | Lumen's hardware-ray AO option | Simpler in our engine, no thickness tuning |
 | AO applied in the final composite | Applied in the Lumen path's last pass | Keeps deferred lighting and the anchored path unchanged |
 | Octahedral irradiance by default | SH3 | One representation for diffuse and rough specular |
 | Fast update from moving geometry | Hook without velocity | Our scenes have no moving geometry yet |
-| Radiance cache for the lighting PDF where no history | World-cache lookup | Our renderer's world-space cache |
+| Lumen's own radiance cache: 32 × 32 texels per probe with mips, its own clipmap extents and update budget | The anchored probes' cache: 4 clipmaps of 48³ cells (level-0 cell = scene extent / 32), 16 × 16 texels with a sky or surface class and hit distance, 1,024 updates a frame, a 4-update window (RadianceCachePlan.md) | One cache for both layouts, as the M1 task asks |
+| Radiance cache sampled over one tracing texel's cone (a mip) for the lighting PDF | The cache bin of 2 × 2 atlas texels holding the texel's direction | The atlas has no mips; one bin is about one tracing texel's solid angle |
+| Trilinear cache radiance in the ray's direction at the handoff | The anchored far-field lookup: each corner's surface texels reprojected along the ray, sky and surface drawn by their interpolated mass, the unassigned share traced on from the handoff | Reused as is (`ProbeCacheFar`); it keeps light from leaking through the cell |
+| A cache read's hit distance from the cache probe's depth | The distance along the ray to the reprojected surface; a sky read keeps the miss distance | The lookup already reprojects onto the ray; the distance feeds only the filter's angle test |
 | Blue-noise texture for ray jitter and composite dither | Lumen's Hammersley16 + Rand3DPCG16 alternative | No blue-noise texture in the engine |
 | Float probe radiance textures | RGBE words per signal | Two signals in the memory of one |
 | Separate BRDF PDF, lighting PDF and ray generation passes | One fused generate pass | Fewer passes, same arithmetic |
-| Lighting PDF 1 where the radiance cache has no data | The probe's mean: last frame's, else that of the texels the cache covers | The share no longer depends on the scene's brightness |
+| Lighting PDF 1 where the radiance cache does not cover the probe | The world cache's lookup, then the probe's mean: last frame's, else that of the texels a cache covers | The share no longer depends on the scene's brightness |
 | Below-horizon directions traced | Not traced; their texels count as without a ray | They point into the probe's own surface |
 | History tap rejection by depth only (`RejectBasedOnNormal` 0) | Depth and a 45° normal test (`NormalThreshold`) | The plan asks for per-tap depth and normal validity |
 | History taps rejected on foliage and hair; pre-exposure ratio applied to history | Neither | No such shading-model flags and no pre-exposure in our lighting images |
@@ -434,6 +459,12 @@ The user decides after E and any M rounds. Removing the anchored mode is not par
   80 bytes per pixel, about 664 MB at 4K, against 56 bytes, about 464 MB, for the anchored pixel history's two images.
   Each frame adds transients: the half-resolution AO trace (1 byte per pixel) and the final sky, bounce and specular
   images (8 bytes per pixel each).
+- Radiance cache (M1), memory: at its full 16,384 slots, the atlas holds 16,384 × 256 texels × 8 bytes = 32 MiB, the
+  cell grid 4 × 48³ × 4 bytes = 1.7 MiB, the update's hit records 262,144 × 24 bytes = 6 MiB, and the slots and work
+  lists about 0.6 MB: 42.2 MB in all, the same at every resolution (the launch log reports 42,207,840 bytes). Under
+  memory pressure it shrinks by halves or is not allocated, and the Lumen probes then trace without it. Rays: up to
+  1,024 × 256 = 262,144 cache rays a frame, about 8% of the 4K probe rays, while the probe rays stop at two cell
+  diagonals (about 3.9 m at level 0 in New Sponza).
 
 ## Risks and abandon criteria
 

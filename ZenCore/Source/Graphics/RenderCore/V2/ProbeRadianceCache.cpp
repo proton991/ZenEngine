@@ -196,7 +196,10 @@ void ProbeRadianceCache::RecordSchedule(RDGComputePassDesc&& mark, uint32_t prob
         RDGComputePassDesc pass = stage == 1 ? std::move(mark) : RDGComputePassDesc{};
         const std::string  tag  = fmt::format("ProbeCache{}", names[stage]);
         pass.SetPassTag(NameID(tag));
-        pass.SetShaderProgramName(NameID(tag + "SP"));
+        if (stage != 1)
+        {
+            pass.SetShaderProgramName(NameID(tag + "SP"));
+        }
         BindGrid(pass);
         if (stage == 6)
         {

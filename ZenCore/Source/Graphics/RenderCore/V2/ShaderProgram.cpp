@@ -744,6 +744,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                          ComputeFileSP(pRenderDevice, "ScreenProbeSkySourcesSP", "VoxelGI/screen_probe_sky_sources.comp.spv"));
         // The Lumen probe mode (Doc/HybridGI/LumenProbeModePlan.md) runs on this tier only.
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbePlaceSP", "VoxelGI/lumen_probe_place.comp.spv"));
+        StoreProgram(ZEN_NEW()
+                         ComputeFileSP(pRenderDevice, "LumenProbeCacheMarkSP", "VoxelGI/lumen_probe_cache_mark.comp.spv"));
         StoreProgram(
             ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeAdaptiveMarkSP", "VoxelGI/lumen_probe_adaptive_mark.comp.spv"));
         StoreProgram(
@@ -791,15 +793,27 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path = "VoxelGI/probe_cache_trace.rgen.spv";
                 StoreProgram(
                     ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheTrace{}SP", bits)), screenModules));
-                // The Lumen probes' variants of the shared hit passes, and their ray generation.
+                // The Lumen probes' variants of the shared hit passes and the radiance cache update, and their ray
+                // generation, with and without the radiance cache.
                 screenModules[0].path = "VoxelGI/lumen_probe_trace_hits.rgen.spv";
                 StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("LumenProbeTraceHits{}SP", bits)),
                                                         screenModules));
+                screenModules[0].path = "VoxelGI/lumen_probe_trace_far.rgen.spv";
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("LumenProbeTraceFar{}SP", bits)),
+                                                        screenModules));
+                screenModules[0].path = "VoxelGI/lumen_probe_cache_trace.rgen.spv";
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("LumenProbeCacheTrace{}SP", bits)),
+                                                        screenModules));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("LumenProbeShadeHits{}SP", bits)),
                                                      fmt::format("VoxelGI/lumen_probe_shade_hits{}.comp.spv", bits).c_str()));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("LumenProbeCacheShade{}SP", bits)),
+                                                     fmt::format("VoxelGI/lumen_probe_cache_shade{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW()
                                  ComputeFileSP(pRenderDevice, NameID(fmt::format("LumenProbeGenerateRays{}SP", bits)),
                                                fmt::format("VoxelGI/lumen_probe_generate_rays{}.comp.spv", bits).c_str()));
+                StoreProgram(
+                    ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("LumenProbeGenerateRaysCache{}SP", bits)),
+                                            fmt::format("VoxelGI/lumen_probe_generate_rays_cache{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCachePrefetch{}SP", bits)),
                                                      fmt::format("VoxelGI/probe_cache_prefetch{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheShade{}SP", bits)),

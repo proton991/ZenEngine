@@ -76,6 +76,11 @@ void ProbeCacheTap(uint slot, vec2 point, uint tap, out float weight, out uint c
     value         = ProbeCacheUnpack(packed);
     category      = (packed.y >> 16u) & 3u;
 }
+#    ifdef SCREEN_PROBE_LUMEN
+// The distance along the ray to the surface the last ProbeCacheFar call reprojected: its corners' sphere hits, weighted
+// by their surface mass. The Lumen probes' spatial filter takes it as a cache surface read's hit distance.
+float probeCacheSurfaceDistance;
+#    endif
 vec3 ProbeCacheFar(vec3     position,
                    vec3     direction,
                    uint     level,
@@ -88,6 +93,9 @@ vec3 ProbeCacheFar(vec3     position,
 {
     vec4 sky = vec4(0), reflected = vec4(0);
     vec2 initial = EncodeGBufferNormal(direction) * 16.0 - .5;
+#    ifdef SCREEN_PROBE_LUMEN
+    vec2 surfaceDistance = vec2(0);
+#    endif
     for (uint corner = 0u; corner < 8u; ++corner)
     {
         ivec3 offset  = ProbeCacheCorner(corner);
@@ -126,6 +134,9 @@ vec3 ProbeCacheFar(vec3     position,
                 float distance  = sqrt(max(radius * radius - perpendicular2, 0.0)) - axial;
                 vec3  projected = normalize(delta + direction * distance);
                 vec2  point     = EncodeGBufferNormal(projected) * 16.0 - .5;
+#    ifdef SCREEN_PROBE_LUMEN
+                surfaceDistance += spatial * surfaceMass * vec2(distance, 1.0);
+#    endif
                 for (uint tap = 0u; tap < 4u; ++tap)
                 {
                     uint  category;
@@ -142,6 +153,9 @@ vec3 ProbeCacheFar(vec3     position,
             }
         }
     }
+#    ifdef SCREEN_PROBE_LUMEN
+    probeCacheSurfaceDistance = surfaceDistance.x / max(surfaceDistance.y, 1e-20);
+#    endif
     // Each signal gets its original interpolation mass in expectation. Unassigned
     // probability traces the actual scene along the original direction and PDF.
     surface       = draw >= sky.a;

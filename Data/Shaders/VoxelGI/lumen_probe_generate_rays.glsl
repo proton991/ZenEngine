@@ -11,6 +11,9 @@
 #define SCREEN_PROBE_SAMPLE_HITS
 #include "lumen_probe.glsl"
 #include "world_cache.glsl"
+#ifdef LUMEN_PROBE_RADIANCE_CACHE
+#    include "probe_cache_lookup.glsl"
+#endif
 #include "screen_probe_hits.glsl"
 #include "lumen_probe_reprojection.glsl"
 layout(local_size_x = ZEN_LUMEN_PROBE_RAYS) in;
@@ -19,8 +22,8 @@ const float kLumenMinPDFToTrace = .1;
 // The 8 x 8 octahedron is level 1 of the refined 16 x 16 one.
 const uint kLumenUniformLevel = 1u;
 // Per lane, reduced into the first column: the BRDF PDF's SH3 coefficients of the lane's pixel and whether the pixel
-// counts, then the lane's texel's lighting estimates: last frame's luminance, the world cache's luminance where usable,
-// and whether it is usable; and whether the lane's pixel counts as disoccluded.
+// counts, then the lane's texel's lighting estimates: last frame's luminance, a cache's luminance where one is usable,
+// and whether one is; and whether the lane's pixel counts as disoccluded.
 const uint kLumenAcceptedRow    = 9u;
 const uint kLumenHistoryRow     = 10u;
 const uint kLumenCacheRow       = 11u;
@@ -105,7 +108,7 @@ float LumenHistoryWeight()
     return historyWeights[0] + historyWeights[1] + historyWeights[2] + historyWeights[3];
 }
 // The luminance estimates of the light arriving through a texel: last frame's probes where they pass the plane test,
-// and the world cache at the probe (Lumen's radiance cache) when they do not all pass.
+// and, when they do not all pass, Lumen's radiance cache where it covers the probe, else the world cache at the probe.
 void LumenTexelLighting(ScreenProbe probe, uint texel, vec2 texelCenter, out float history, out float cache, out bool usable)
 {
     float weightSum = 0.0;
@@ -126,9 +129,22 @@ void LumenTexelLighting(ScreenProbe probe, uint texel, vec2 texelCenter, out flo
     {
         uvec2 cell      = uvec2(texel % ZEN_LUMEN_PROBE_OCTAHEDRON, texel / ZEN_LUMEN_PROBE_OCTAHEDRON);
         vec3  direction = LumenEquiAreaDirection((vec2(cell) + texelCenter) / float(ZEN_LUMEN_PROBE_OCTAHEDRON));
-        bool  found;
-        vec3  world = WorldLookup(probe.position.xyz, probe.normal.xyz, direction, found, usable);
-        cache       = usable ? HybridLuminance(world) : 0.0;
+#ifdef LUMEN_PROBE_RADIANCE_CACHE
+        // Lumen's SampleRadianceCacheInterpolated over about one tracing texel's cone: the cache bin of 2 x 2 atlas
+        // texels holding the direction, trilinearly interpolated across the cache probes that have been traced.
+        uvec2 bin      = min(uvec2(EncodeGBufferNormal(direction) * 8.0), uvec2(7u));
+        vec3  radiance = ProbeCacheGuide(probe.position.xyz, bin.x + 8u * bin.y, usable);
+        if (usable)
+        {
+            cache = HybridLuminance(radiance);
+        }
+        else
+#endif
+        {
+            bool found;
+            vec3 world = WorldLookup(probe.position.xyz, probe.normal.xyz, direction, found, usable);
+            cache      = usable ? HybridLuminance(world) : 0.0;
+        }
     }
 }
 // The estimate of a texel the cache does not cover, for the share last frame's probes miss. Lumen uses 1 there, which

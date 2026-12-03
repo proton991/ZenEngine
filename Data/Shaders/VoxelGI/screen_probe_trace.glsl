@@ -492,6 +492,14 @@ void main()
                 if (valid)
                 {
                     ProbeWriteResolved(address, light, surface, true);
+#            ifdef SCREEN_PROBE_LUMEN
+                    // The Lumen composite keeps each direction's nearest hit for the spatial filter; a sky read keeps
+                    // the miss distance the ray generation wrote. Lumen takes the cache's own hit distance here.
+                    if (surface)
+                    {
+                        probeHits[address + 5u] = floatBitsToUint(probeCacheSurfaceDistance);
+                    }
+#            endif
                 }
                 else
                 {

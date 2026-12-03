@@ -153,9 +153,10 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
         nativePasses.insert(nativePasses.find("GlossyUncovered"), "ScreenProbeSkySources, ");
         const std::string nativeComputePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, " + fillField + nativeGIPasses
                                               + computePasses.substr(computePasses.find("ForwardBackground"));
-        // The Lumen probe layout (LumenProbeModePlan.md): placement, 64 rays per probe through the shared hit passes,
-        // the composite, three filter passes, SH3 irradiance, the per-pixel sources and glossy reflections, the
-        // gather, then the half-resolution short-range AO and the pixel history that accumulates and applies it.
+        // The Lumen probe layout (LumenProbeModePlan.md): placement, the radiance cache's update (inserted below), 64
+        // rays per probe through the shared hit passes, the composite, three filter passes, SH3 irradiance, the
+        // per-pixel sources and glossy reflections, the gather, then the half-resolution short-range AO and the pixel
+        // history that accumulates and applies it.
         const std::string lumenHead =
             "SkyboxDraw, GBufferFrustumCull, OffScreen, LightOccluders, " + fillHardware
             + "WorldCacheResolve, LumenProbePlacement, LumenProbeAdaptiveMark, LumenProbeAdaptiveSpawn, "
@@ -273,6 +274,12 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 // The CDF consumes this frame's integrated directional atlas.
                 EXPECT_GE(CountPassOutputReads(*device, "ProbeCacheIntegrate", "ScreenProbeProposal"), 1u);
             }
+            if (lumen && budgetAvailable)
+            {
+                // The Lumen lighting PDF and the probe rays beyond their handoff read this frame's updated cache.
+                EXPECT_GE(CountPassOutputReads(*device, "ProbeCacheIntegrate", "LumenProbeGenerateRays"), 1u);
+                EXPECT_GE(CountPassOutputReads(*device, "ProbeCacheIntegrate", "LumenProbeTraceHits"), 1u);
+            }
             if (native && budgetAvailable)
             {
                 if (lumen && temporal)
@@ -336,7 +343,9 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 expected.insert(expected.find("ReceiverVisibilityCoarse"), "HybridSpecularDifference, ");
                 EXPECT_EQ(hybrid->GetGIExtent(), glm::uvec2(side / 2u));
             }
-            if (probeCacheGuide)
+            // The anchored guide tier opts into the probe radiance cache; the Lumen layout always updates it before its
+            // ray generation, as Lumen does.
+            if (probeCacheGuide || lumen)
             {
                 const uint32_t slots = hybrid->GetProbeRadianceCache().Capacity();
                 ASSERT_NE(slots, 0u);
@@ -347,7 +356,7 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 {
                     update += "ProbeCacheTrace, ProbeCacheShade, ProbeCacheIntegrate, ";
                 }
-                expected.insert(expected.find("ScreenProbeProposal"), update);
+                expected.insert(expected.find(lumen ? "LumenProbeGenerateRays" : "ScreenProbeProposal"), update);
             }
             if (seeded)
             {
