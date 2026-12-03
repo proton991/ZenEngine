@@ -4,15 +4,16 @@ A second mode of the screen-probe method that follows Lumen's screen probe gathe
 grid every frame with no probe lighting history, a wide probe filter, a per-ray clamp, per-pixel short-range AO, and
 one 10-frame per-pixel history. Today's world-anchored probes stay the default until the user's eye check decides.
 
-Status: stage P done and L1 implemented (uncommitted on `gi-cleanup`). The Lumen mode places its probes but records
-no lighting yet: its gathered images stay black until L4.
+Status: stage P, L1 (`8f4b986a`) and L2 done. The Lumen mode
+places its probes and traces and composites 64 importance-sampled rays per probe, but nothing reads the composited
+radiance yet: its gathered images stay black until L4.
 
 ## Plan progress
 
 | Stage | Status | Notes |
 |---|---|---|
 | P · Commit the cleanup, record the anchored SPIR-V | Done | Cleanup `2bfb8480`, plan `f0a0c46f`. Hashes of 73 anchored SPIR-V modules (627 in all) and the pinned anchored pass lists in `build/lumen-probe/stage-p/` |
-| L1–L7 · Code stages, no measurements | L1 done | L1: `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. Anchored SPIR-V 73/73 identical |
+| L1–L7 · Code stages, no measurements | L2 done | L1 (`8f4b986a`): `probeMode` setting, `--gi-probe-mode`, editor combo, setup round trip; `LumenProbe*` record path, uniform and adaptive placement. L2: one fused generate pass (BRDF SH PDF, lighting PDF from last frame's probe luminance with the world-cache fallback, refinement), Lumen variants of the shared trace and shade passes (64 rays), composite with the per-ray clamp `voxel_gi_lumen_max_ray_intensity` (10) and the minimum hit distance; last frame's probes count only behind a shader flag. Anchored SPIR-V 73/73 identical after each stage |
 | Code-finished checks | Not started | Builds, tests, validation launches, anchored SPIR-V unchanged |
 | E · The user's eye check | Not started | |
 | M · Captures for problems the user names | Not started | |
@@ -72,7 +73,7 @@ Source: the local UE5 checkout, `E:\Dev\UE5`. Shader paths are under `Engine/Sha
 | Adaptive placement | 8 candidate points per uniform probe (`NumAdaptiveProbes`). A probe is spawned where the uniform probes' summed interpolation weight is below 0.01. At most 50% of the uniform count (`AdaptiveProbeAllocationFraction`) | `LumenScreenProbeGather.usf` `ScreenProbeAdaptivePlacementMarkCS`, `MIN_PROBE_INTERPOLATION_WEIGHT` |
 | Probe lighting history | None (`TemporalFilterProbes` 0) | `LumenScreenProbeGather.cpp` |
 | Ray directions | 64 rays on an 8 × 8 octahedral grid (`TracingOctahedronResolution` 8). Importance sampled from a BRDF PDF (SH of the tile's pixel normals) times a lighting PDF (luminance of last frame's probe radiance at the reprojected position, or the radiance cache). Directions below PDF 0.1 are dropped and their rays refine the highest-PDF directions | `LumenScreenProbeImportanceSampling.usf`, `LumenScreenProbeGatherScreenData.usf` |
-| Composite | One frame of rays per octahedral texel. Each ray's luminance is clamped to 10 after pre-exposure (`MaxRayIntensity`). The minimum hit distance per texel is kept for the filter | `LumenScreenProbeFiltering.usf` `ScreenProbeCompositeTracesWithScatterCS`; `.cpp` |
+| Composite | One frame of rays per octahedral texel. Each ray's largest colour channel is clamped to 10 after pre-exposure (`MaxRayIntensity`). The minimum hit distance per texel is kept for the filter | `LumenScreenProbeFiltering.usf` `ScreenProbeCompositeTracesWithScatterCS`; `.cpp` |
 | Spatial filter | 3 passes (`SpatialFilterNumPasses`). Per octahedral texel: self plus the 4 cross neighbours. Position weight `exp2(−1000 · (Δdepth / depth)²)`. Angle weight `1 − angle / 10°`, where the angle is between this texel's direction and the neighbour's hit point, with the neighbour's hit distance clamped to our own. Relaxed angle test where the probe was disoccluded; wider kernel where traced lighting moves | `LumenScreenProbeFiltering.usf` `GatherNeighborRadiance`, `ScreenProbeFilterGatherTracesCS` |
 | Irradiance | Preintegrated per probe: octahedral irradiance (`IrradianceFormat` 1) or SH3 (0) | `LumenScreenProbeGather.cpp` |
 | Per-pixel gather | 2 × 2 nearest uniform probes, bilinear weights over a tile expanded by one pixel, times `exp2(−10000 · (plane distance / depth)²)`. Adaptive probes in the tile add their own weights. A fallback weight (−1000) fills pixels with no support. One probe is picked at random by weight (`StochasticInterpolation` 1). The lookup position is jittered by up to one tile with blue noise (`FullResolutionJitterWidth` 1). Diffuse from the preintegrated irradiance at the normal; rough specular from the probe at the off-specular reflection direction | `LumenScreenProbeGather.usf` `CalculateUniformUpsampleInterpolationWeights`, `ScreenProbeIntegrateCS` |
@@ -84,8 +85,9 @@ Source: the local UE5 checkout, `E:\Dev\UE5`. Shader paths are under `Engine/Sha
 ## What we keep, reuse, replace and add
 
 **Kept from today's renderer, shared by both modes:**
-- The hit trace and shading passes (`ScreenProbeSampleHits`, `ScreenProbeTraceHits`, `ScreenProbeShadeHits`) with
-  the world cache at hits. They take Lumen's hardware hit-lighting role.
+- The hit trace and shading passes (`ScreenProbeTraceHits`, `ScreenProbeShadeHits`) with the world cache at hits.
+  They take Lumen's hardware hit-lighting role. The Lumen mode builds its own variants of them (`lumen_probe_trace_hits`,
+  `lumen_probe_shade_hits`) and replaces `ScreenProbeSampleHits` with its own ray generation.
 - Per-pixel rays for compact environment sources (`RecordSources`, `residualEnvironment`). The probes keep leaving
   those sources out, so nothing is counted twice.
 - `GlossyReflections` below roughness 0.4, which matches Lumen's split between traced and probe reflections.
@@ -146,20 +148,32 @@ short-range AO pass, the Lumen pixel history and the AO application.
 
 ### 4. Ray directions
 
-- 64 rays per probe, as four of today's 16-ray batches (`MAX_BATCHES` 4 for the Lumen programs).
+- 64 rays per probe, as four of today's 16-ray batches (`ZEN_LUMEN_PROBE_BATCHES` 4), traced and shaded by Lumen
+  variants of the shared hit passes.
+- One fused pass (`lumen_probe_generate_rays.glsl`, one 64-lane group per probe) computes both PDFs, refines and
+  writes the ray list and the hit records. Lumen uses separate passes.
 - BRDF PDF: SH of the cosine lobes of the tile's pixel normals.
-- Lighting PDF: luminance of last frame's probe radiance read at the reprojected position (`ProbeJitteredGuide`).
-  Where no previous probe passes the plane test, the world cache supplies the radiance; failing that, uniform.
+- Lighting PDF: luminance of last frame's probe radiance read at the reprojected position (`ProbeJitteredGuide`),
+  one float per texel. Where no previous probe passes the plane test, the world cache's lookup stands in for Lumen's
+  radiance cache; failing that, uniform. Last frame's probes count only behind a shader flag: never on the first
+  frame after the buffers are (re)created, after a mode switch or after a history reset. Nothing clears them.
 - Directions whose combined PDF is below 0.1 are dropped; their rays subdivide the highest-PDF directions, as in
   `ScreenProbeGenerateRaysCS`.
+- The texel jitter of the ray directions uses Lumen's non-LUT alternative (Hammersley16 with Rand3DPCG16) in place
+  of its blue-noise texture.
 - Today's lamp lobes and learned lobes are not used: Lumen's lighting PDF covers the same bright directions.
 
 ### 5. Composite
 
-- One frame only. Per 8 × 8 octahedral texel: the mean radiance of its rays for two signals (sky and bounce, the
-  split our deferred lighting needs) and the minimum hit distance.
-- Per-ray luminance clamp, setting `lumenMaxRayIntensity`, default 10. Our renderer applies no exposure before its
-  Reinhard tone map, so Lumen's pre-exposure is 1 here and its value carries over directly.
+- One frame only. Per 8 × 8 octahedral texel: the weighted sum of its rays for two signals (sky and bounce, the
+  split our deferred lighting needs) and the minimum hit distance. Each ray is dithered into a neighbouring texel as
+  in Lumen, with the same Hammersley alternative half a period on.
+- Per-ray clamp of the largest colour channel, as Lumen's `MaxRayIntensity`: setting `lumenMaxRayIntensity`
+  (`voxel_gi_lumen_max_ray_intensity`, `--gi-lumen-max-ray-intensity`, the setup field), default 10, no editor
+  control. Our renderer applies no exposure before its Reinhard tone map, so Lumen's pre-exposure is 1 here and its
+  value carries over directly.
+- Stored per texel as sky RGBE, bounce RGBE and the distance as a float, in a transient buffer, plus the texel's
+  luminance for the next frame's lighting PDF.
 
 ### 6. Spatial filter
 
@@ -205,6 +219,10 @@ short-range AO pass, the Lumen pixel history and the AO application.
 | AO applied in the final composite | Applied in the Lumen path's last pass | Keeps deferred lighting and the anchored path unchanged |
 | Octahedral irradiance by default | SH3 | One representation for diffuse and rough specular |
 | Fast update from moving geometry | Hook without velocity | Our scenes have no moving geometry yet |
+| Radiance cache for the lighting PDF where no history | World-cache lookup | Our renderer's world-space cache |
+| Blue-noise texture for ray jitter and composite dither | Lumen's Hammersley16 + Rand3DPCG16 alternative | No blue-noise texture in the engine |
+| Float probe radiance textures | RGBE words per signal | Two signals in the memory of one |
+| Separate BRDF PDF, lighting PDF and ray generation passes | One fused generate pass | Fewer passes, same arithmetic |
 
 ## Stages
 

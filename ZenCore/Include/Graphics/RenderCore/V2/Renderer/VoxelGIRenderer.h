@@ -126,6 +126,9 @@ struct VoxelGISettings : PixelGatherControls
         Lumen
     };
     ScreenProbeMode probeMode{ScreenProbeMode::Anchored};
+    // The Lumen probes clamp each ray's radiance to this maximum channel value before compositing it
+    // (r.Lumen.ScreenProbeGather.MaxRayIntensity). No exposure precedes the tone map here, so Lumen's value applies.
+    float lumenMaxRayIntensity{10.0f};
     // RT-pipeline direct shadows from a 4x4 coarse grid, with exact rays where neighbours disagree.
     // nativeShadowReuse serves screen probes and shadowReuse the per-pixel methods (UsesShadowReuse).
     bool nativeShadowReuse{true};

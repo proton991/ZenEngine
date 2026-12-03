@@ -77,11 +77,13 @@ public:
     }
     uint64_t GetHistoryBytes() const
     {
-        return m_lumen ? uint64_t(GetProbeCount()) * 48u * std::size(m_lumenProbes) : GetAnchoredHistoryBytes();
+        return m_lumen ? uint64_t(GetProbeCount()) * kLumenHistoryBytes * std::size(m_lumenProbes) : GetAnchoredHistoryBytes();
     }
 
 private:
     static constexpr uint32_t kPixelGuideBytes = 3u * sizeof(uint32_t);
+    // Per Lumen probe and side: its record and its radiance luminance per octahedral texel.
+    static constexpr uint32_t kLumenHistoryBytes = 48u + ZEN_LUMEN_PROBE_RAYS * sizeof(float);
     static_assert(ZEN_SCREEN_PROBE_HISTORY_FRAMES % 2u == 0u);
     uint64_t GetAnchoredHistoryBytes() const
     {
@@ -110,7 +112,14 @@ private:
                         bool                       reset,
                         bool                       pixelReset,
                         bool                       skyLight);
-    void RecordLumen(RenderScene& scene, const HybridGIUniformData& receiver, const Mat4& projectionView, RHISampler* sampler);
+    void RecordLumen(VoxelGIRenderer&           voxelGI,
+                     RenderScene&               scene,
+                     WorldRadianceCache&        cache,
+                     const HybridGIUniformData& receiver,
+                     const Mat4&                projectionView,
+                     RHISampler*                sampler,
+                     bool                       reset,
+                     bool                       skyLight);
     void DestroyPixelHistory();
     void RecordPixelHistory(VoxelGIRenderer&           voxelGI,
                             RenderScene&               scene,
@@ -159,10 +168,16 @@ private:
     // The Lumen mode's probe records, this frame's and last frame's. They are re-placed every frame.
     bool       m_lumen{false};
     RHIBuffer* m_lumenProbes[2]{};
+    // The luminance of each Lumen probe's composited radiance per octahedral texel, this frame's and last frame's. Last
+    // frame's guides this frame's ray directions (Lumen's lighting PDF).
+    RHIBuffer* m_lumenLuminance[2]{};
     // Submitted Lumen frames. It selects the probe side and the placement jitter, and advances on a still camera too.
     uint32_t m_lumenFrame{0};
-    Vec4     m_environmentHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{}, m_orientationHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
-    Mat4     m_projectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    // Whether last frame's Lumen side holds a submitted frame's probes, and that frame's view.
+    bool m_lumenHistory{false};
+    Mat4 m_lumenPreviousView{1};
+    Vec4 m_environmentHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{}, m_orientationHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    Mat4 m_projectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     PixelHistorySide m_pixelHistory[2];
     RDGTexture       m_gatheredDiffuse[2];
     RDGTexture       m_output[3];
@@ -185,7 +200,7 @@ private:
         Mat4       projectionView{1};
         Mat4       previousProjectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1]{};
         glm::uvec4 grid{0};
-        Vec4       control{0};
+        Vec4       control{0}; // Lumen: scene scale, last frame's probes valid, per-ray clamp, unused
         alignas(16) uint32_t spacing{0};
         uint32_t   adaptiveTiles{0};
         uint32_t   residualEnvironment{0};

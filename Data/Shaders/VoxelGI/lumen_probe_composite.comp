@@ -1,0 +1,116 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Lumen's ScreenProbeCompositeTracesWithScatterCS (Doc/HybridGI/LumenProbeModePlan.md section 5), one 64-lane group per
+// probe: each of this frame's rays, clamped, is added to an 8 x 8 octahedral texel, kept as sky and bounce, with the
+// texel's nearest hit.
+#define LUMEN_ADAPTIVE_UNUSED
+#define LUMEN_RAYS_READ
+#define LUMEN_RADIANCE_WRITE
+#define SCREEN_PROBE_HITS_READ
+#include "lumen_probe.glsl"
+#include "screen_probe_hits.glsl"
+layout(local_size_x = ZEN_LUMEN_PROBE_RAYS) in;
+// Per texel: sky RGB and bounce RGB as fixed point, whether any ray landed, and the nearest hit distance's bits.
+const uint  kLumenSampled     = 6u;
+const uint  kLumenHitDistance = 7u;
+shared uint accumulators[8][ZEN_LUMEN_PROBE_RAYS];
+// Lumen's OctahedralMapWrapBorder (OctahedralCommon.ush): a texel of the octahedron with a border of the given width,
+// folded back onto the octahedron.
+uvec2 LumenWrapBorder(uvec2 texel, uint resolution, uint border)
+{
+    if (texel.x < border)
+    {
+        texel.x = border - 1u + border - texel.x;
+        texel.y = resolution - 1u - texel.y;
+    }
+    if (texel.x >= resolution - border)
+    {
+        texel.x = (resolution - border) - (texel.x - (resolution - border - 1u));
+        texel.y = resolution - 1u - texel.y;
+    }
+    if (texel.y < border)
+    {
+        texel.y = border - 1u + border - texel.y;
+        texel.x = resolution - 1u - texel.x;
+    }
+    if (texel.y >= resolution - border)
+    {
+        texel.y = (resolution - border) - (texel.y - (resolution - border - 1u));
+        texel.x = resolution - 1u - texel.x;
+    }
+    return texel - border;
+}
+// The composite's dither of each ray into a neighbouring texel. Lumen offsets its blue noise half a period from the ray
+// jitter; this is the Hammersley alternative, half a period on and with its own seed.
+vec2 LumenCompositeDither(uvec2 tile)
+{
+    uint frame = (screenProbe.placement + kLumenRayDirectionFrames / 2u) % kLumenRayDirectionFrames;
+    return LumenHammersley16(frame, kLumenRayDirectionFrames, LumenRand3DPCG16(ivec3(tile, 1)).xy);
+}
+// Add one ray to its texel: its radiance times its share of the texel, clamped to the largest channel value
+// (MaxRayIntensity), and its hit distance. Below-surface rays add darkness at distance zero.
+void LumenAddRay(ScreenProbe probe, uint index, uint lane, float limit, float scale)
+{
+    uvec2 texel;
+    uint  level;
+    LumenUnpackRayInfo(lumenRays[index * ZEN_LUMEN_PROBE_RAY_WORDS + lane / 2u] >> (16u * (lane & 1u)), texel, level);
+    float mipSize   = float(ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON >> level);
+    float share     = float(ZEN_LUMEN_PROBE_OCTAHEDRON) / mipSize;
+    uint  rays      = uint(ZEN_SCREEN_PROBE_RAYS);
+    uint  address   = ProbeRecordAddress(ProbeRecordSlot(index, lane % rays, lane / rays));
+    uint  flags     = probeHits[address];
+    vec3  lighting  = ((flags & kHitValid) != 0u ? ProbeHitRadiance(address) : vec3(0)) * (share * share);
+    float largest   = max(lighting.r, max(lighting.g, lighting.b));
+    lighting       *= largest > limit ? limit / largest : 1.0;
+    // Dither the ray into a neighbouring texel by its exact direction, which hides the low-resolution octahedron.
+    uvec2 tile       = LumenProbeTile(probe.source.yz);
+    vec2  coordinate = (vec2(texel) + LumenProbeTexelCenter(tile)) * share - .5;
+    ivec2 quantized  = ivec2(floor(coordinate)) + ivec2(greaterThanEqual(fract(coordinate), LumenCompositeDither(tile)));
+    uvec2 target     = LumenWrapBorder(uvec2(quantized + 1), ZEN_LUMEN_PROBE_OCTAHEDRON + 2u, 1u);
+    uint  item       = target.x + target.y * ZEN_LUMEN_PROBE_OCTAHEDRON;
+    uvec3 amount     = uvec3(lighting * scale);
+    uint  signal     = (flags & kHitSurface) != 0u ? 3u : 0u;
+    for (uint channel = 0u; channel < 3u; ++channel)
+    {
+        atomicAdd(accumulators[signal + channel][item], amount[channel]);
+    }
+    atomicOr(accumulators[kLumenSampled][item], 1u);
+    atomicMin(accumulators[kLumenHitDistance][item], floatBitsToUint(max(uintBitsToFloat(probeHits[address + 5u]), 0.0)));
+}
+void main()
+{
+    uint index = ProbeGroupIndex();
+    uint lane  = gl_LocalInvocationID.x;
+    // The condition is uniform over the group, so the whole group reaches each barrier below or none does.
+    if (index < screenProbe.grid.w)
+    {
+        ScreenProbe probe = probes[index];
+        bool        valid = probe.position.w != 0.0;
+        for (uint item = 0u; item < kLumenHitDistance; ++item)
+        {
+            accumulators[item][lane] = 0u;
+        }
+        accumulators[kLumenHitDistance][lane] = floatBitsToUint(kLumenMaxHitDistance);
+        barrier();
+        // Lumen's fixed-point sums: 64 rays at the clamp fill the 32-bit range.
+        float limit = screenProbe.control.z;
+        float scale = 4294967295.0 / float(ZEN_LUMEN_PROBE_RAYS) / limit;
+        if (valid)
+        {
+            LumenAddRay(probe, index, lane, limit, scale);
+        }
+        barrier();
+        vec3  sky      = vec3(uvec3(accumulators[0][lane], accumulators[1][lane], accumulators[2][lane])) / scale;
+        vec3  bounce   = vec3(uvec3(accumulators[3][lane], accumulators[4][lane], accumulators[5][lane])) / scale;
+        bool  sampled  = accumulators[kLumenSampled][lane] != 0u;
+        float distance = sampled ? uintBitsToFloat(accumulators[kLumenHitDistance][lane]) : -1.0;
+        // A probe without a surface clears its texels to no light and no occluder.
+        distance                    = valid ? distance : kLumenMaxHitDistance;
+        uint texel                  = LumenProbeTexelAddress(index, lane);
+        uint address                = texel * ZEN_LUMEN_PROBE_RADIANCE_WORDS;
+        lumenRadiance[address]      = ProbePackRGBE(sky);
+        lumenRadiance[address + 1u] = ProbePackRGBE(bounce);
+        lumenRadiance[address + 2u] = floatBitsToUint(distance);
+        lumenLuminance[texel]       = HybridLuminance(sky + bounce);
+    }
+}

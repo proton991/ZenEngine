@@ -5,6 +5,10 @@
 #    include "hybrid_sampling.glsl"
 #endif
 #include "Graphics/Shared/ScreenProbeGI.h"
+#ifdef SCREEN_PROBE_LUMEN
+#    include "Graphics/Shared/LumenProbeGI.h"
+#endif
+// For the Lumen probes, control holds the scene scale, whether last frame's probes are valid and the per-ray clamp.
 layout(std140, set = 1, binding = 80) uniform uScreenProbeData
 {
     mat4  projectionView;
@@ -392,6 +396,12 @@ uint ProbeScheduledBatches(uint index)
 float ProbeColdAge(uint index)
 {
     return float(probeCDF[index * screenProbe.layoutInfo.z + 32u] >> 24u);
+}
+#    elif defined(SCREEN_PROBE_LUMEN)
+// Every Lumen probe traces all its rays each frame (lumen_probe_generate_rays.glsl).
+uint ProbeScheduledBatches(uint index)
+{
+    return ZEN_LUMEN_PROBE_BATCHES;
 }
 #    endif
 #    ifdef SCREEN_REPROJECT_LANES

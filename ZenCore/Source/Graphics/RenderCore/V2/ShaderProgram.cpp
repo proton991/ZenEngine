@@ -748,6 +748,7 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
             ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeAdaptiveMarkSP", "VoxelGI/lumen_probe_adaptive_mark.comp.spv"));
         StoreProgram(
             ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeAdaptiveSpawnSP", "VoxelGI/lumen_probe_adaptive_spawn.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "LumenProbeCompositeSP", "VoxelGI/lumen_probe_composite.comp.spv"));
         for (uint32_t bits : {32u, 64u})
         {
             if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)
@@ -771,6 +772,15 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path = "VoxelGI/probe_cache_trace.rgen.spv";
                 StoreProgram(
                     ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheTrace{}SP", bits)), screenModules));
+                // The Lumen probes' variants of the shared hit passes, and their ray generation.
+                screenModules[0].path = "VoxelGI/lumen_probe_trace_hits.rgen.spv";
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("LumenProbeTraceHits{}SP", bits)),
+                                                        screenModules));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("LumenProbeShadeHits{}SP", bits)),
+                                                     fmt::format("VoxelGI/lumen_probe_shade_hits{}.comp.spv", bits).c_str()));
+                StoreProgram(ZEN_NEW()
+                                 ComputeFileSP(pRenderDevice, NameID(fmt::format("LumenProbeGenerateRays{}SP", bits)),
+                                               fmt::format("VoxelGI/lumen_probe_generate_rays{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCachePrefetch{}SP", bits)),
                                                      fmt::format("VoxelGI/probe_cache_prefetch{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheShade{}SP", bits)),

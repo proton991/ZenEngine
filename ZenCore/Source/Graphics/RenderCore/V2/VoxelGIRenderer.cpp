@@ -98,7 +98,8 @@ bool ValidateVoxelGISettings(const VoxelGISettings& settings)
             || settings.referenceSamples == 1024 || settings.referenceSamples == 4096)
         && (settings.referenceTileStride == 1 || (settings.referenceTileStride == 8 && settings.referenceSamples != 0))
         && settings.probeRadianceCache <= VoxelGISettings::ProbeRadianceCache::FarField
-        && settings.probeMode <= VoxelGISettings::ScreenProbeMode::Lumen && settings.samplingPhase <= 63u
+        && settings.probeMode <= VoxelGISettings::ScreenProbeMode::Lumen && std::isfinite(settings.lumenMaxRayIntensity)
+        && settings.lumenMaxRayIntensity > 0 && settings.lumenMaxRayIntensity <= 65504 && settings.samplingPhase <= 63u
         && settings.restirSpatialSamples >= 1 && settings.restirSpatialSamples <= 4
         && static_cast<uint32_t>(settings.reflections) <= static_cast<uint32_t>(VoxelGISettings::Reflections::On)
         && (settings.fieldResolution == 32 || settings.fieldResolution == 64)
@@ -252,6 +253,7 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadNumber("voxel_gi_world_cache_tile_size", settings.worldCacheTileSize);
     valid &= config.ReadNumber("voxel_gi_world_cache_history", settings.worldCacheHistory);
     valid &= config.ReadNumber("voxel_gi_world_cache_unused_frames", settings.worldCacheUnusedFrames);
+    valid &= config.ReadNumber("voxel_gi_lumen_max_ray_intensity", settings.lumenMaxRayIntensity);
     valid &= config.ReadBool("voxel_gi_screen_probes", settings.screenProbeGI);
     valid &= config.ReadBool("voxel_gi_native_shadow_reuse", settings.nativeShadowReuse);
     valid &= config.ReadBool("voxel_gi_shadow_reuse", settings.shadowReuse);

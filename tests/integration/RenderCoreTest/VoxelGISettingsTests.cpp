@@ -26,6 +26,8 @@ TEST(VoxelGIRuntimeSettings, ReloadRejectsInvalidValuesWithoutPartiallyApplying)
                               "voxel_gi_ray_provider=legacy",
                               "voxel_gi_probe_radiance_cache=invalid",
                               "voxel_gi_probe_mode=invalid",
+                              "voxel_gi_lumen_max_ray_intensity=0",
+                              "voxel_gi_lumen_max_ray_intensity=inf",
                               "voxel_gi_rt_shadows=invalid",
                               "voxel_gi_restir_spatial_samples=0",
                               "voxel_gi_restir_spatial_samples=5",
@@ -668,7 +670,8 @@ TEST(VoxelGIRuntimeSettings, EveryCombinationRoundTripsThroughEngineConfigAndZen
                     settings.cone.antiFirefly            = denoiser != 0;
                     settings.cone.probeRadianceCache =
                         static_cast<VoxelGISettings::ProbeRadianceCache>((method + tracing) % 3u);
-                    settings.cone.probeMode = static_cast<VoxelGISettings::ScreenProbeMode>((method + shadows) % 2u);
+                    settings.cone.probeMode            = static_cast<VoxelGISettings::ScreenProbeMode>((method + shadows) % 2u);
+                    settings.cone.lumenMaxRayIntensity = (method + denoiser) % 2u == 0u ? 10.0f : 2.5f;
                     EXPECT_EQ(GetGIMethod(settings.cone), static_cast<GIMethod>(method));
                     EXPECT_EQ(GetGITracing(settings.cone), static_cast<GITracing>(tracing));
                     EXPECT_EQ(GetGIDenoiser(settings.cone), static_cast<GIDenoiser>(denoiser));

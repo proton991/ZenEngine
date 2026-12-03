@@ -1112,6 +1112,7 @@ private:
                         ? "lumen"
                         : "anchored")
                 << "\""
+                << ",\"lumenMaxRayIntensity\":" << (gi != nullptr ? recordedSettings.lumenMaxRayIntensity : 10.0f)
                 << ",\"newProbeCache\":[" << seeds.x << "," << seeds.y << "," << seeds.z << "]"
                 << ",\"worldCacheSeed\":" << (seed ? "true" : "false") << ",\"probeRadianceCache\":"
                 << (probeSlots != 0u ? static_cast<uint32_t>(recordedSettings.probeRadianceCache) : 0u)

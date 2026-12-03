@@ -10,7 +10,9 @@
 #    define HYBRID_RECORDED_HIT_SHADING
 #    define WRC_LIGHTING_WRITE
 #endif
-#define SCREEN_CDF_READ
+#ifndef SCREEN_PROBE_LUMEN
+#    define SCREEN_CDF_READ
+#endif
 #ifdef HYBRID_FIELD_TRAVERSAL
 #    define SCREEN_PROBE_COMPUTE
 #endif
@@ -73,6 +75,9 @@ bool ProbeSlotSample(uint slot, out uint index, out uint ray, out uint batch)
 #elif defined(PROBE_CACHE_FAR)
 #    include "probe_cache_lookup.glsl"
 #endif
+// The anchored probes' direction proposals. The Lumen probes draw their rays in lumen_probe_generate_rays.glsl and
+// share only the trace and shade passes.
+#ifndef SCREEN_PROBE_LUMEN
 // Lanes drawn from the environment's importance distribution when it lights the scene. Without
 // them a new probe finds the sun and bright sky only by chance: too dark until a rare hit, and
 // a sparkle when one arrives, for hundreds of frames after the view turns.
@@ -92,7 +97,7 @@ float ProbeCDFBoundary(uint index, uint boundary)
     vec2 pair  = unpackUnorm2x16(probeCDF[index * screenProbe.layoutInfo.z + entry / 2u]);
     return boundary == 0u ? 0.0 : pair[entry & 1u];
 }
-#ifdef SCREEN_PROBE_SAMPLE_HITS
+#    ifdef SCREEN_PROBE_SAMPLE_HITS
 // Read the four conditional weights frozen with this coarse CDF bin. Zero codes use equal areas.
 vec4 ProbeSubcellWeights(uint index, uint bin)
 {
@@ -100,7 +105,7 @@ vec4 ProbeSubcellWeights(uint index, uint bin)
     uint code = (word >> (8u * (bin & 3u))) & 255u;
     return code == 0u ? vec4(1) : vec4((uvec4(code) >> uvec4(0u, 2u, 4u, 6u)) & 3u);
 }
-#endif
+#    endif
 vec4 ProbeSampleDirection(uint        index,
                           uint        ray,
                           ScreenProbe probe,
@@ -127,7 +132,7 @@ vec4 ProbeSampleDirection(uint        index,
     uint fromLights         = min(replaceableLights, learnedCount);
     localCount             -= fromLights;
     cdfCount               -= learnedCount - fromLights;
-#ifdef SCREEN_PROBE_SAMPLE_HITS
+#    ifdef SCREEN_PROBE_SAMPLE_HITS
     if ((probeCDF[index * screenProbe.layoutInfo.z + 33u] & kProbeAtlasGuide) != 0u)
     {
         uniformCount     = 3u;
@@ -136,7 +141,7 @@ vec4 ProbeSampleDirection(uint        index,
         learnedCount     = hasLearned ? 2u - environmentCount : 0u;
         cdfCount         = uint(ZEN_SCREEN_PROBE_RAYS) - uniformCount - localCount - environmentCount - learnedCount;
     }
-#endif
+#    endif
     if (ray < uniformCount)
     {
         // The stratification grid must tile every uniform lane.
@@ -181,12 +186,12 @@ vec4 ProbeSampleDirection(uint        index,
     else
     {
         float selection = (float(ray - uniformCount - localCount - learnedCount - environmentCount) + u.x) / float(cdfCount);
-#ifdef SCREEN_PROBE_SAMPLE_HITS
+#    ifdef SCREEN_PROBE_SAMPLE_HITS
         if ((screenProbe.layoutInfo.y & 2u) != 0u)
         {
             selection = min(selection, .99999994);
         }
-#endif
+#    endif
         uint lo = 0u, hi = 64u;
         for (uint step = 0u; step < 6u; ++step)
         {
@@ -204,7 +209,7 @@ vec4 ProbeSampleDirection(uint        index,
         uvec2 binCell = uvec2(lo & 7u, lo >> 3u);
         vec2  within  = vec2((selection - a) / max(b - a, 1e-20), u.y);
         vec2  oct     = (vec2(binCell) + within) / 8.0;
-#ifdef SCREEN_PROBE_SAMPLE_HITS
+#    ifdef SCREEN_PROBE_SAMPLE_HITS
         if ((screenProbe.layoutInfo.y & 2u) != 0u)
         {
             vec4  weights = ProbeSubcellWeights(index, lo);
@@ -230,7 +235,7 @@ vec4 ProbeSampleDirection(uint        index,
             vec2  code    = round((vec2(binCell) + within) * (65535.0 / 8.0));
             oct           = clamp(code, vec2(lowest), vec2(highest)) / 65535.0;
         }
-#endif
+#    endif
         direction = DecodeGBufferNormal(oct);
     }
     // Recorded hits store the direction as 16-bit octahedral coordinates (screen_probe_hits.glsl), and the hit
@@ -241,7 +246,7 @@ vec4 ProbeSampleDirection(uint        index,
     uint  bin         = ProbeOctBin(direction);
     float probability = ProbeCDFBoundary(index, bin + 1u) - ProbeCDFBoundary(index, bin);
 
-#ifdef SCREEN_PROBE_SAMPLE_HITS
+#    ifdef SCREEN_PROBE_SAMPLE_HITS
     if ((screenProbe.layoutInfo.y & 2u) != 0u)
     {
         // All five proposals enter the same MIS density. Use the actually recorded direction's fine cell.
@@ -249,7 +254,7 @@ vec4 ProbeSampleDirection(uint        index,
         vec4  weights  = ProbeSubcellWeights(index, bin);
         probability   *= 4.0 * weights[(cell.x & 1u) | ((cell.y & 1u) << 1u)] / dot(weights, vec4(1));
     }
-#endif
+#    endif
     float localPdf = 0.0;
     for (uint i = 0u; i < 8u; ++i)
     {
@@ -324,12 +329,14 @@ float ProbeLoadGuides(ScreenProbe   probe,
     }
     return weightSum;
 }
+#endif
 // Anchored probes keep their sequence when reprojected to another tile.
 uint ProbeAnchorSeed(ScreenProbe probe)
 {
     uvec3 anchor = floatBitsToUint(probe.position.xyz);
     return HybridHash(anchor.x ^ HybridHash(anchor.y) ^ HybridHash(anchor.z));
 }
+#ifndef SCREEN_PROBE_LUMEN
 // Each 64-frame block has an independent scramble and a fixed proposal. Later batches take a
 // contiguous power-of-two Sobol interval, which covers each new receiver within this frame.
 vec2 ProbeBatchSample(ScreenProbe probe, uint index, uint seed, uint ray, uint batch, uint batches)
@@ -354,6 +361,7 @@ vec2 ProbeBatchSample(ScreenProbe probe, uint index, uint seed, uint ray, uint b
     }
     return u;
 }
+#endif
 uint ProbePathSeed(uint seed, uint ray, uint batch)
 {
     return HybridHash(seed ^ HybridHash(ray) ^ HybridHash(hybrid.sampling.x) ^ HybridHash(batch));
@@ -546,6 +554,15 @@ void main()
     {
         vec3 position = ProbeShadeRecorded(address, HybridHash(probeCache.control.x ^ HybridHash(slot) ^ HybridHash(texel)));
         probeHits[address + 5u] = floatBitsToUint(length(position - ProbeCacheCenter(slot).xyz));
+    }
+#    elif defined(SCREEN_PROBE_LUMEN)
+    uint index, ray, batch;
+    if (ProbeSlotSample(record, index, ray, batch) && (probeHits[address] & 0xffu) == kHitRecorded)
+    {
+        ScreenProbe probe    = probes[index];
+        vec3        position = ProbeShadeRecorded(address, ProbePathSeed(ProbeAnchorSeed(probe), ray, batch));
+        // The Lumen composite keeps each direction's nearest hit; the ray list holds the rest of the sample.
+        probeHits[address + 5u] = floatBitsToUint(length(position - probe.position.xyz));
     }
 #    else
     uint index, ray, batch;

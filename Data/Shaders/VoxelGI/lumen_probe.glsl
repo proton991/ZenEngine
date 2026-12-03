@@ -63,10 +63,14 @@ uvec2 LumenTileCoordinate(uint tile)
     return uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x);
 }
 // Lumen's GetScreenTileJitter: Hammersley16(index, 8, 0) scaled to the tile, one offset for the whole grid each frame.
+uvec2 LumenProbeJitterAt(uint frame)
+{
+    uint index = frame % ZEN_LUMEN_PROBE_JITTER_FRAMES;
+    return uvec2(index, bitfieldReverse(index) >> 29u) * screenProbe.spacing / ZEN_LUMEN_PROBE_JITTER_FRAMES;
+}
 uvec2 LumenProbeJitter()
 {
-    uint index = screenProbe.placement % ZEN_LUMEN_PROBE_JITTER_FRAMES;
-    return uvec2(index, bitfieldReverse(index) >> 29u) * screenProbe.spacing / ZEN_LUMEN_PROBE_JITTER_FRAMES;
+    return LumenProbeJitterAt(screenProbe.placement);
 }
 // Lumen's Rand3DPCG16 (RandomPCG.ush): three 16-bit values per integer coordinate.
 uvec3 LumenRand3DPCG16(ivec3 p)
@@ -184,5 +188,95 @@ vec2 LumenAdaptiveWeight(ivec2 pixel, vec4 plane, float depth, ivec2 probePixel,
     vec2  distance = abs(vec2(probePixel - pixel));
     float corner   = 1.0 - clamp(min(distance.x, distance.y) / float(screenProbe.spacing), 0.0, 1.0);
     return vec2(exp2(kLumenProbeDepthWeight * relative), exp2(kLumenProbeFallbackDepthWeight * relative)) * corner;
+}
+#ifdef LUMEN_PROBE_HISTORY
+// Last frame's probe records and the luminance of their composited radiance per octahedral texel. Only read when
+// screenProbe.control.y is set: on the first frame after an allocation, a reset or a mode switch they hold nothing.
+layout(std430, set = 1, binding = 161) readonly buffer PreviousLumenProbes
+{
+    ScreenProbe previousLumenProbes[];
+};
+layout(std430, set = 1, binding = 162) readonly buffer PreviousLumenProbeLuminance
+{
+    float previousLumenLuminance[];
+};
+#endif
+#ifdef LUMEN_RADIANCE_WRITE
+// This frame's composited radiance (ZEN_LUMEN_PROBE_RADIANCE_WORDS per probe texel) and its luminance, which guides
+// the next frame's rays.
+layout(std430, set = 1, binding = 163) writeonly buffer LumenProbeLuminance
+{
+    float lumenLuminance[];
+};
+layout(std430, set = 1, binding = 164) writeonly buffer LumenProbeRadiance
+{
+    uint lumenRadiance[];
+};
+#endif
+#if defined(LUMEN_RAYS_WRITE) || defined(LUMEN_RAYS_READ)
+#    ifdef LUMEN_RAYS_WRITE
+#        define LUMEN_RAYS_ACCESS writeonly
+#    else
+#        define LUMEN_RAYS_ACCESS readonly
+#    endif
+// This frame's rays: one 16-bit ray info per ray (LumenPackRayInfo), two per word, ZEN_LUMEN_PROBE_RAY_WORDS per probe.
+layout(std430, set = 1, binding = 165) LUMEN_RAYS_ACCESS buffer LumenProbeRays
+{
+    uint lumenRays[];
+};
+#endif
+// A ray's distance when it hits nothing (Lumen's GetProbeMaxHitDistance).
+const float kLumenMaxHitDistance = 65504.0;
+// The frames the ray directions cycle through (r.Lumen.ScreenProbeGather.Temporal.MaxRayDirections).
+const uint kLumenRayDirectionFrames = 8u;
+uint       LumenProbeTexelAddress(uint index, uint texel)
+{
+    return index * ZEN_LUMEN_PROBE_RAYS + texel;
+}
+// Lumen's EquiAreaSphericalMapping (MonteCarlo.ush): the probe octahedron's coordinates to a direction, equal areas
+// to equal solid angles.
+vec3 LumenEquiAreaDirection(vec2 uv)
+{
+    uv        = 2.0 * uv - 1.0;
+    float d   = 1.0 - (abs(uv.x) + abs(uv.y));
+    float r   = 1.0 - abs(d);
+    float phi = r == 0.0 ? 0.0 : (HYBRID_PI / 4.0) * ((abs(uv.y) - abs(uv.x)) / r + 1.0);
+    float f   = r * sqrt(2.0 - r * r);
+    return vec3(f * sign(uv.x) * abs(cos(phi)), f * sign(uv.y) * abs(sin(phi)), sign(d) * (1.0 - r * r));
+}
+// The uniform tile a probe's pixel lies in (Lumen's GetScreenTileCoord).
+uvec2 LumenProbeTile(uvec2 pixel)
+{
+    return uvec2(max(ivec2(pixel) - ivec2(LumenProbeJitter()), ivec2(0))) / screenProbe.spacing;
+}
+// Lumen's GetProbeTexelCenter: this frame's offset of a tile's ray directions inside their octahedral texels. Lumen
+// reads its blue-noise table; this is the Hammersley alternative it ships (JITTER_RAY_DIRECTION without BLUE_NOISE_LUT).
+vec2 LumenProbeTexelCenter(uvec2 tile)
+{
+    return LumenHammersley16(screenProbe.placement % kLumenRayDirectionFrames, kLumenRayDirectionFrames,
+                             LumenRand3DPCG16(ivec3(tile, 0)).xy);
+}
+// Lumen's PackRayInfo: a ray's texel on the octahedron of its level (ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON >> level).
+uint LumenPackRayInfo(uvec2 texel, uint level)
+{
+    return (texel.x & 0x3fu) | ((texel.y & 0x3fu) << 6u) | ((level & 0xfu) << 12u);
+}
+void LumenUnpackRayInfo(uint info, out uvec2 texel, out uint level)
+{
+    texel = uvec2(info & 0x3fu, (info >> 6u) & 0x3fu);
+    level = (info >> 12u) & 0xfu;
+}
+// Lumen's SHBasisFunction3 (SHCommon.ush): the nine three-band SH basis values of a direction, with Lumen's signs.
+void LumenSHBasis3(vec3 direction, out float basis[9])
+{
+    basis[0] = .282095;
+    basis[1] = -.488603 * direction.y;
+    basis[2] = .488603 * direction.z;
+    basis[3] = -.488603 * direction.x;
+    basis[4] = 1.092548 * direction.x * direction.y;
+    basis[5] = -1.092548 * direction.y * direction.z;
+    basis[6] = .315392 * (3.0 * direction.z * direction.z - 1.0);
+    basis[7] = -1.092548 * direction.x * direction.z;
+    basis[8] = .546274 * (direction.x * direction.x - direction.y * direction.y);
 }
 #endif

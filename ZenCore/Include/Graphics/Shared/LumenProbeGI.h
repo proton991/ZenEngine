@@ -12,4 +12,16 @@
 // Words of the per-frame adaptive placement buffer per uniform tile: the candidate mask, the adaptive probe count and
 // one adaptive probe index per candidate. The buffer starts with one word holding the spawned count.
 #define ZEN_LUMEN_PROBE_TILE_WORDS (2u + ZEN_LUMEN_PROBE_ADAPTIVE_SAMPLES)
+// Each probe traces one ray per texel of an 8 x 8 equal-area octahedron of directions
+// (r.Lumen.ScreenProbeGather.TracingOctahedronResolution), as four of the shared hit passes' 16-ray batches.
+#define ZEN_LUMEN_PROBE_OCTAHEDRON 8u
+#define ZEN_LUMEN_PROBE_RAYS       (ZEN_LUMEN_PROBE_OCTAHEDRON * ZEN_LUMEN_PROBE_OCTAHEDRON)
+#define ZEN_LUMEN_PROBE_BATCHES    4u
+// Importance sampling refines a direction once (r.Lumen.ScreenProbeGather.ImportanceSample.NumLevels 1): a refined
+// ray covers one texel of this finer octahedron.
+#define ZEN_LUMEN_PROBE_REFINED_OCTAHEDRON (2u * ZEN_LUMEN_PROBE_OCTAHEDRON)
+// Words per probe of the transient ray list: two 16-bit ray infos (texel and level) per word.
+#define ZEN_LUMEN_PROBE_RAY_WORDS (ZEN_LUMEN_PROBE_RAYS / 2u)
+// Words per probe texel of the composited radiance: sky RGBE, bounce RGBE and the minimum hit distance.
+#define ZEN_LUMEN_PROBE_RADIANCE_WORDS 3u
 #endif

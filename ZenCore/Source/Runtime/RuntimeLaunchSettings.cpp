@@ -148,6 +148,7 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("worldCacheUnusedFrames", value.worldCacheUnusedFrames, false);
     archive.Field("screenProbeGI", value.screenProbeGI, false);
     archive.Field("probeMode", value.probeMode, false);
+    archive.Field("lumenMaxRayIntensity", value.lumenMaxRayIntensity, false);
     archive.Field("nativeShadowReuse", value.nativeShadowReuse, false);
     archive.Field("denoiserValidation", value.denoiserValidation, false);
     // Removed 2026-11-14: the GI denoiser no longer has an alternative. Older setups still load.

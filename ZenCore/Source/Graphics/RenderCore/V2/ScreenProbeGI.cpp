@@ -20,6 +20,9 @@ static uint32_t HitBatchesPerProbe(bool useSpecular)
     return useSpecular ? ZEN_SCREEN_PROBE_MAX_BATCHES : ZEN_SCREEN_PROBE_DIFFUSE_BATCHES;
 }
 
+// The Lumen probes trace their rays as batches of the shared hit passes.
+static_assert(ZEN_LUMEN_PROBE_BATCHES * ZEN_SCREEN_PROBE_RAYS == ZEN_LUMEN_PROBE_RAYS);
+
 // The gathered sky, bounce and specular images. The clearable ones can also be cleared by a transfer pass.
 static void CreateProbeOutputs(RDGResourceManager& resources, glm::uvec2 extent, bool clearable, RDGTexture (&outputs)[3])
 {
@@ -79,13 +82,17 @@ void ScreenProbeGI::Destroy()
         m_specular[side] = nullptr;
         m_cdf[side]      = nullptr;
     }
-    for (RHIBuffer*& probes : m_lumenProbes)
+    for (uint32_t side = 0; side < std::size(m_lumenProbes); ++side)
     {
-        m_device->DestroyBuffer(probes);
-        probes = nullptr;
+        m_device->DestroyBuffer(m_lumenProbes[side]);
+        m_device->DestroyBuffer(m_lumenLuminance[side]);
+        m_lumenProbes[side]    = nullptr;
+        m_lumenLuminance[side] = nullptr;
     }
     m_lumen              = false;
     m_lumenFrame         = 0;
+    m_lumenHistory       = false;
+    m_lumenPreviousView  = Mat4(1);
     m_uniforms.placement = 0;
     m_useSpecular        = false;
     m_extent             = glm::uvec2(0);
@@ -198,25 +205,29 @@ bool ScreenProbeGI::PrepareAnchored(glm::uvec2 extent, bool useSpecular, bool ha
     return ready;
 }
 
-// One uniform probe per 16-pixel tile and room for adaptive probes up to half the uniform count. The adaptive
-// placement buffer is transient (RecordLumen).
+// One uniform probe per 16-pixel tile and room for adaptive probes up to half the uniform count. The placement,
+// ray, hit and radiance buffers of a frame are transient (RecordLumen).
 bool ScreenProbeGI::PrepareLumen(glm::uvec2 extent)
 {
-    const uint32_t    spacing  = ZEN_LUMEN_PROBE_SPACING;
-    const glm::uvec2  tiles    = (extent + glm::uvec2(spacing - 1u)) / spacing;
-    const uint64_t    uniform  = uint64_t(tiles.x) * tiles.y;
-    const uint64_t    count    = uniform + uniform / ZEN_LUMEN_PROBE_ADAPTIVE_DIVISOR;
-    const uint64_t    adaptive = (1u + uniform * ZEN_LUMEN_PROBE_TILE_WORDS) * sizeof(uint32_t);
-    const RHIGPUInfo& info     = m_device->GetGPUInfo();
+    const uint32_t    spacing   = ZEN_LUMEN_PROBE_SPACING;
+    const glm::uvec2  tiles     = (extent + glm::uvec2(spacing - 1u)) / spacing;
+    const uint64_t    uniform   = uint64_t(tiles.x) * tiles.y;
+    const uint64_t    count     = uniform + uniform / ZEN_LUMEN_PROBE_ADAPTIVE_DIVISOR;
+    const uint64_t    adaptive  = (1u + uniform * ZEN_LUMEN_PROBE_TILE_WORDS) * sizeof(uint32_t);
+    const uint64_t    texels    = count * ZEN_LUMEN_PROBE_RAYS;
+    const uint64_t    hits      = texels * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
+    const uint64_t    luminance = texels * sizeof(float);
+    const RHIGPUInfo& info      = m_device->GetGPUInfo();
     bool ready = count != 0 && count <= uint64_t(info.maxComputeWorkGroupCount[0]) * info.maxComputeWorkGroupCount[1]
-              && count * 48u <= info.maxStorageBufferRange && adaptive <= info.maxStorageBufferRange;
+              && adaptive <= info.maxStorageBufferRange && hits <= info.maxStorageBufferRange;
     if (ready && (!m_lumen || m_extent != extent))
     {
         Destroy();
-        for (RHIBuffer*& probes : m_lumenProbes)
+        for (uint32_t side = 0; side < std::size(m_lumenProbes) && ready; ++side)
         {
-            probes = ready ? m_device->CreateStorageBuffer(uint32_t(count * 48u), nullptr, "LumenProbes") : nullptr;
-            ready  = probes != nullptr;
+            m_lumenProbes[side]    = m_device->CreateStorageBuffer(uint32_t(count * 48u), nullptr, "LumenProbes");
+            m_lumenLuminance[side] = m_device->CreateStorageBuffer(uint32_t(luminance), nullptr, "LumenProbeLuminance");
+            ready                  = m_lumenProbes[side] != nullptr && m_lumenLuminance[side] != nullptr;
         }
         if (ready)
         {
@@ -306,7 +317,11 @@ void ScreenProbeGI::BindTrace(RDGPassDescBase&           pass,
 {
     Bind(pass, receiver, sampler);
     cache.Bind(pass);
-    pass.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
+    // The Lumen variants of the hit passes draw no anchored proposals (lumen_probe_generate_rays.glsl).
+    if (!m_lumen)
+    {
+        pass.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
+    }
     pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     if (voxelGI.UsesRayTracingPipeline())
     {
@@ -581,7 +596,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
 {
     if (m_lumen)
     {
-        RecordLumen(scene, receiver, projectionView, sampler);
+        RecordLumen(voxelGI, scene, cache, receiver, projectionView, sampler, reset, skyLight);
     }
     else
     {
@@ -589,19 +604,40 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     }
 }
 
-// Lumen's placement (ScreenProbeDownsampleDepthUniformCS, ScreenProbeAdaptivePlacementMarkCS and SpawnCS). The
-// stages after it (Doc/HybridGI/LumenProbeModePlan.md L2-L6) are not recorded yet: the gathered images stay black.
-void ScreenProbeGI::RecordLumen(RenderScene&               scene,
+// Lumen's screen probe gather up to the composite (Doc/HybridGI/LumenProbeModePlan.md L1-L2): placement
+// (ScreenProbeDownsampleDepthUniformCS, ScreenProbeAdaptivePlacementMarkCS and SpawnCS), ray directions from the BRDF
+// and last frame's lighting, 64 rays per probe through the shared hit passes, and the composite. The stages after it
+// (L3-L6) are not recorded yet: the gathered images stay black.
+void ScreenProbeGI::RecordLumen(VoxelGIRenderer&           voxelGI,
+                                RenderScene&               scene,
+                                WorldRadianceCache&        cache,
                                 const HybridGIUniformData& receiver,
                                 const Mat4&                projectionView,
-                                RHISampler*                sampler)
+                                RHISampler*                sampler,
+                                bool                       reset,
+                                bool                       skyLight)
 {
-    RenderGraph&        graph     = *m_device->GetCurrentFrameRDG();
-    RDGResourceManager& resources = *graph.GetResourceManager();
-    const uint32_t      uniform   = m_uniforms.grid.z;
-    m_uniforms.projectionView     = projectionView;
-    m_uniforms.control            = Vec4(scene.GetVoxelSceneBounds().GetMaxExtent(), 0, 0, 0);
-    m_uniforms.placement          = m_lumenFrame;
+    RenderGraph&        graph             = *m_device->GetCurrentFrameRDG();
+    RDGResourceManager& resources         = *graph.GetResourceManager();
+    const uint32_t      uniform           = m_uniforms.grid.z;
+    const uint32_t      count             = GetProbeCount();
+    const uint32_t      current           = m_lumenFrame % std::size(m_lumenProbes);
+    const uint32_t      previous          = (m_lumenFrame + 1u) % std::size(m_lumenProbes);
+    m_uniforms.projectionView             = projectionView;
+    m_uniforms.previousProjectionViews[0] = m_lumenPreviousView;
+    // Last frame's probes guide the rays only when a submitted Lumen frame wrote them and nothing reset the history
+    // since (lumen_probe_generate_rays.glsl). They are never cleared.
+    const bool history = m_lumenHistory && !reset;
+    m_uniforms.control =
+        Vec4(scene.GetVoxelSceneBounds().GetMaxExtent(), history ? 1 : 0, voxelGI.GetSettings().lumenMaxRayIntensity, 0);
+    m_uniforms.placement = m_lumenFrame;
+    // As for the anchored probes, per-pixel rays light the environment's compact sources, so the probes' misses see
+    // only the residual environment (ProbeMissRadiance).
+    m_uniforms.residualEnvironment   = skyLight ? 1u : 0u;
+    const SceneUniformData& lighting = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
+    m_uniforms.environment[0] =
+        Vec4(lighting.environment.x * lighting.environment.z, lighting.environment.y, float(m_uniforms.residualEnvironment), 0);
+    m_uniforms.orientation[0] = lighting.environmentOrientation;
     RDGBufferDesc buffer;
     buffer.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
     buffer.name                 = "lumen_probe_adaptive";
@@ -628,6 +664,54 @@ void ScreenProbeGI::RecordLumen(RenderScene&               scene,
     Bind(spawn, receiver, sampler);
     spawn.BindStorageBuffer("LumenProbeAdaptive", adaptive);
     Dispatch(graph, std::move(spawn), groups);
+
+    const uint32_t bits     = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
+    const uint32_t slots    = count * ZEN_LUMEN_PROBE_RAYS;
+    buffer.name             = "lumen_probe_hits";
+    buffer.size             = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
+    const RDGBuffer hits    = resources.CreateBuffer(buffer);
+    buffer.name             = "lumen_probe_rays";
+    buffer.size             = uint64_t(count) * ZEN_LUMEN_PROBE_RAY_WORDS * sizeof(uint32_t);
+    const RDGBuffer    rays = resources.CreateBuffer(buffer);
+    RDGComputePassDesc generate;
+    generate.SetShaderProgramName(NameID(fmt::format("LumenProbeGenerateRays{}SP", bits)));
+    generate.SetPassTag("LumenProbeGenerateRays");
+    Bind(generate, receiver, sampler);
+    cache.Bind(generate);
+    // Without last frame's probes the shader reads neither previous binding, and the buffers may never have been
+    // written. This frame's records, which the place pass has written, stand in for both so the graph sees no read of
+    // unwritten contents.
+    generate.BindStorageBuffer("PreviousLumenProbes", m_lumenProbes[history ? previous : current]);
+    generate.BindStorageBuffer("PreviousLumenProbeLuminance", history ? m_lumenLuminance[previous] : m_lumenProbes[current]);
+    generate.BindStorageBuffer("ScreenProbeHits", hits, RDGContentGuarantee::eFullWrite);
+    generate.BindStorageBuffer("LumenProbeRays", rays, RDGContentGuarantee::eFullWrite);
+    Dispatch(graph, std::move(generate), count);
+    RDGRayTracingPassDesc trace;
+    trace.SetShaderProgramName(NameID(fmt::format("LumenProbeTraceHits{}SP", bits)));
+    trace.SetPassTag("LumenProbeTraceHits");
+    BindTrace(trace, voxelGI, scene, cache, receiver, sampler);
+    trace.BindStorageBuffer("ScreenProbeHits", hits);
+    AddTracePass(std::move(trace), ZEN_SCREEN_PROBE_RAYS, count * ZEN_LUMEN_PROBE_BATCHES);
+    RDGComputePassDesc shade;
+    shade.SetShaderProgramName(NameID(fmt::format("LumenProbeShadeHits{}SP", bits)));
+    shade.SetPassTag("LumenProbeShadeHits");
+    BindTrace(shade, voxelGI, scene, cache, receiver, sampler);
+    voxelGI.BindSecondaryBRDF(shade);
+    shade.BindStorageBuffer("ScreenProbeHits", hits);
+    Dispatch(graph, std::move(shade), (slots + 63u) / 64u);
+    // This frame's composited radiance feeds the spatial filter (L3); its luminance guides the next frame's rays.
+    buffer.name                 = "lumen_probe_radiance";
+    buffer.size                 = uint64_t(slots) * ZEN_LUMEN_PROBE_RADIANCE_WORDS * sizeof(uint32_t);
+    const RDGBuffer    radiance = resources.CreateBuffer(buffer);
+    RDGComputePassDesc composite;
+    composite.SetShaderProgramName("LumenProbeCompositeSP");
+    composite.SetPassTag("LumenProbeComposite");
+    Bind(composite, receiver, sampler);
+    composite.BindStorageBuffer("ScreenProbeHits", hits);
+    composite.BindStorageBuffer("LumenProbeRays", rays);
+    composite.BindStorageBuffer("LumenProbeRadiance", radiance, RDGContentGuarantee::eFullWrite);
+    composite.BindStorageBuffer("LumenProbeLuminance", m_lumenLuminance[current], RDGContentGuarantee::eFullWrite);
+    Dispatch(graph, std::move(composite), count);
     CreateProbeOutputs(resources, m_extent, true, m_output);
     graph.AddTransferPass("LumenProbeOutputs")
         .ClearTexture(m_output[0], Color(0.0f))
@@ -901,6 +985,8 @@ void ScreenProbeGI::OnRenderGraphExecuted(RenderFrameResult result)
     if (m_recorded && result == RenderFrameResult::eSubmitted && m_lumen)
     {
         ++m_lumenFrame;
+        m_lumenHistory      = true;
+        m_lumenPreviousView = m_uniforms.projectionView;
     }
     else if (m_recorded && result == RenderFrameResult::eSubmitted)
     {

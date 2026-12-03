@@ -74,6 +74,7 @@ constexpr GIConfigOption kOptions[] = {
     ZEN_PIXEL_OPTION("footprint_receivers", "true|false"),
     {"voxel_gi_probe_radiance_cache", "off|guide|farField", false},
     {"voxel_gi_probe_mode", "anchored|lumen", false},
+    {"voxel_gi_lumen_max_ray_intensity", "0..65504", false},
     ZEN_PIXEL_OPTION("world_cache_secondary_specular", "true|false"),
     ZEN_PIXEL_OPTION("world_cache_feedback", "true|false"),
     ZEN_PIXEL_OPTION("restir_specular", "true|false"),
@@ -159,13 +160,14 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
     optimal.cone.samplingPhase = settings.cone.samplingPhase;
     // Setup-only probe experiments survive the optimal configuration. The world-cache seed is a configuration key:
     // enabling it makes the settings custom, so a saved engine.cfg keeps it.
-    optimal.cone.probeCacheRefine    = settings.cone.probeCacheRefine;
-    optimal.cone.probeCachePrefetch  = settings.cone.probeCachePrefetch;
-    optimal.cone.probeCacheMatureMix = settings.cone.probeCacheMatureMix;
-    optimal.cone.probeRadianceCache  = settings.cone.probeRadianceCache;
-    optimal.cone.probeMode           = settings.cone.probeMode;
-    optimal.optimal                  = true;
-    optimal.resolution               = 128;
+    optimal.cone.probeCacheRefine     = settings.cone.probeCacheRefine;
+    optimal.cone.probeCachePrefetch   = settings.cone.probeCachePrefetch;
+    optimal.cone.probeCacheMatureMix  = settings.cone.probeCacheMatureMix;
+    optimal.cone.probeRadianceCache   = settings.cone.probeRadianceCache;
+    optimal.cone.probeMode            = settings.cone.probeMode;
+    optimal.cone.lumenMaxRayIntensity = settings.cone.lumenMaxRayIntensity;
+    optimal.optimal                   = true;
+    optimal.resolution                = 128;
     SetGITracing(optimal.cone, GITracing::Automatic);
     SetGIMethod(optimal.cone, kOptimalMethod);
     optimal.cone.pixelResolutionDivisor = 1;
@@ -377,6 +379,10 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     else if (key == "voxel_gi_probe_mode")
     {
         value = kProbeModeNames[static_cast<uint32_t>(cone.probeMode)];
+    }
+    else if (key == "voxel_gi_lumen_max_ray_intensity")
+    {
+        value = fmt::format("{}", cone.lumenMaxRayIntensity);
     }
     else if (key == "voxel_gi_world_cache_secondary_specular")
     {
