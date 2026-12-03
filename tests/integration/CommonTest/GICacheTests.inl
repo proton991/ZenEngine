@@ -1,3 +1,68 @@
+TEST_P(RayQueryIntegrationTest, ProbeRadianceClipmapPreservesWorldPositionsAcrossScroll)
+{
+    constexpr uint32_t     slots = 64u;
+    HeapVector<glm::uvec4> metadata(slots, glm::uvec4(~0u, 0u, 0u, 0u));
+    // Previous clipmap origin is (-25,-28,-24). Slot 5 holds cell (-1,-2,0), slot 9 is at the old lower X edge.
+    metadata[5] = glm::uvec4(24u + 48u * (26u + 48u * 24u), 1u, 1u, 1u);
+    metadata[9] = glm::uvec4(0u + 48u * (26u + 48u * 24u), 1u, 1u, 1u);
+    HeapVector<uint32_t> work(ZEN_PROBE_CACHE_WORK_WORDS(slots), 0u);
+    for (uint32_t slot = 0; slot < slots; ++slot)
+    {
+        work[ZEN_PROBE_CACHE_WORK_HEADER + slots + slot] = slot;
+    }
+    const HeapVector<uint32_t> emptyMap(ZEN_PROBE_CACHE_GRID_CELLS, 0u);
+    const struct Uniforms
+    {
+        Vec4       cameraCell;
+        Vec4       previousCamera;
+        glm::uvec4 control;
+    } uniforms{Vec4(1.1f, -2.6f, 0, 1), Vec4(-.25f, -3.5f, 0, 1), glm::uvec4(2, slots, 0, 1)};
+    RHIFlags<RHIBufferUsageFlagBits> storage(RHIBufferUsageFlagBits::eStorageBuffer);
+    RHIBuffer*                       grid    = Buffer(ZEN_PROBE_CACHE_GRID_CELLS * 4u, storage, emptyMap.data());
+    RHIBuffer*                       probes  = Buffer(slots * sizeof(glm::uvec4), storage, metadata.data());
+    RHIBuffer*                       scratch = Buffer(ZEN_PROBE_CACHE_WORK_WORDS(slots) * 4u, storage, work.data());
+    storage.SetFlag(RHIBufferUsageFlagBits::eTransferSrcBuffer);
+    RHIBuffer* output = Buffer(3u * sizeof(Vec4), storage, nullptr, RHIBufferAllocateType::eGPU);
+    RHIBuffer* readback =
+        Buffer(3u * sizeof(Vec4), RHIFlags<RHIBufferUsageFlagBits>(RHIBufferUsageFlagBits::eTransferDstBuffer), nullptr,
+               RHIBufferAllocateType::eCPURead);
+    ASSERT_TRUE(grid && probes && scratch && output && readback);
+    ShaderProgramManager& programs = ShaderProgramManager::GetInstance();
+    programs.StoreProgram(ZEN_NEW() ComputeFileSP(device, "ProbeRemapCheckSP", "VoxelGI/probe_cache_remap.comp.spv"));
+    programs.StoreProgram(
+        ZEN_NEW() ComputeFileSP(device, "ProbeScrollCheckSP", "VoxelGI/Calibration/probe_cache_scroll_check.comp.spv"));
+    RenderGraph& graph = *device->GetCurrentFrameRDG();
+    ASSERT_TRUE(graph.Begin());
+    for (RHIBuffer* input : {grid, probes, scratch})
+    {
+        graph.GetResourceManager()->ImportHostWrittenBuffer(input);
+    }
+    for (uint32_t step = 0; step < 2; ++step)
+    {
+        RDGComputePassDesc pass;
+        pass.SetShaderProgramName(step == 0 ? "ProbeRemapCheckSP" : "ProbeScrollCheckSP");
+        pass.BindValue("uProbeCacheData", uniforms);
+        pass.BindStorageBuffer("ProbeCacheGrid", grid);
+        pass.BindStorageBuffer("ProbeCacheSlots", probes);
+        pass.BindStorageBuffer("ProbeCacheWork", scratch);
+        if (step == 1u)
+        {
+            pass.BindStorageBuffer("Results", output, RDGContentGuarantee::eFullWrite);
+        }
+        graph.AddComputePass(std::move(pass)).RecordPassCommands([](RDGPassCmdEncoder& encoder) { encoder.Dispatch(1, 1, 1); });
+    }
+    graph.AddTransferPass("ReadClipmapScroll").CopyBuffer(output, readback, {0, 0, 3u * sizeof(Vec4)});
+    ASSERT_TRUE(graph.End()) << graph.GetResult().message;
+    ASSERT_TRUE(device->ExecuteRenderGraph(graph));
+    device->WaitForIdle();
+    const Vec4* result = reinterpret_cast<const Vec4*>(readback->Map());
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result[0], Vec4(-.5f, -1.5f, .5f, 1));
+    EXPECT_EQ(result[1], Vec4(.25f, .25f, .25f, 0));
+    EXPECT_EQ(result[2], Vec4(1, 11, .875f, 1));
+    readback->Unmap();
+}
+
 TEST_P(RayQueryIntegrationTest, RadianceCacheKeysCollisionsResolveAndEviction)
 {
     for (uint32_t bits : {32u, 64u})
@@ -87,11 +152,11 @@ TEST_P(RayQueryIntegrationTest, WorldCacheDirectionalSamplesInheritResolveAndExp
                 device, checkName, fmt::format("VoxelGI/Calibration/world_cache_check{}.comp.spv", bits).c_str()));
             RHIFlags<RHIBufferUsageFlagBits> storage;
             storage.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eTransferSrcBuffer);
-            // Sixteen slots of thirteen records: six indirect, six direct and the seed record.
-            const uint32_t       sizes[] = {16 * 8, 16 * 13 * 16, 16 * 13 * 16, 16 * 12, WorldCacheLightingBytes};
+            // Six indirect, six direct, the pixel seed, and its observed shading normal.
+            const uint32_t       sizes[] = {16 * 8, 16 * 14 * 16, 16 * 14 * 16, 16 * 12, WorldCacheLightingBytes};
             const char*          names[] = {"GICacheKeys", "GICacheAccumulation", "GICacheResolved", "WorldCacheCells",
                                             "WorldCacheLighting"};
-            HeapVector<uint32_t> zero(std::max(16u * 13u * 16u, WorldCacheLightingBytes) / sizeof(uint32_t), 0u);
+            HeapVector<uint32_t> zero(std::max(16u * 14u * 16u, WorldCacheLightingBytes) / sizeof(uint32_t), 0u);
             RHIBuffer*           cache[5]{};
             for (uint32_t index = 0; index < std::size(cache); ++index)
             {
@@ -111,7 +176,7 @@ TEST_P(RayQueryIntegrationTest, WorldCacheDirectionalSamplesInheritResolveAndExp
             {
                 const bool          check = step % 2u == 0u;
                 WorldCacheFrameData world;
-                world.lightCount.y = 13u;
+                world.lightCount.y = 14u;
                 world.schedule.x   = step < 2 ? 1u : step == 2 ? 2u : 241u;
                 RDGComputePassDesc pass;
                 pass.SetShaderProgramName(check ? checkName : resolveName);
@@ -158,11 +223,9 @@ TEST_P(RayQueryIntegrationTest, WorldCacheDirectionalSamplesInheritResolveAndExp
             EXPECT_EQ(Vec3(captured[5].y, captured[5].z, captured[5].w), Vec3(1, 1, 0));
             EXPECT_EQ(captured[9], Vec4(0));
             EXPECT_EQ(captured[12], Vec4(0));
-            // Half of a (1000, 500, 250) sample over the cell's (0, .5, .5): bright light is not clipped to the fine bound.
-            EXPECT_EQ(captured[14].w, 1.0f);
-            EXPECT_NEAR(captured[14].x, 500.0f, 2.0f);
-            EXPECT_NEAR(captured[14].y, 250.25f, 1.0f);
-            EXPECT_NEAR(captured[14].z, 125.25f, .5f);
+            // Two matching observations give a fractional prior. Perpendicular shading gets no seed.
+            EXPECT_NEAR(captured[6].x, 2.0f / 32.0f, .001f);
+            EXPECT_EQ(captured[6].y, 0.0f);
             readback->Unmap();
         }
     }

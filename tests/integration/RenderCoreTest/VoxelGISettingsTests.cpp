@@ -24,6 +24,7 @@ TEST(VoxelGIRuntimeSettings, ReloadRejectsInvalidValuesWithoutPartiallyApplying)
                               "voxel_gi_filter=invalid",
                               "voxel_gi_ray_provider=invalid",
                               "voxel_gi_ray_provider=legacy",
+                              "voxel_gi_probe_radiance_cache=invalid",
                               "voxel_gi_rt_shadows=invalid",
                               "voxel_gi_backend=invalid",
                               "voxel_gi_restir_spatial_samples=0",
@@ -495,10 +496,26 @@ TEST(VoxelGIRuntimeSettings, AutomaticTierRequiresTheConfiguredHardwarePipeline)
 TEST(VoxelGIRuntimeSettings, OptimalConfigurationFollowsCapabilityAndKeepsContent)
 {
     VoxelGIRuntimeSettings requested;
-    requested.cone.samplingPhase     = 3;
-    requested.cone.indirectIntensity = 2.0f;
-    requested.cone.reflections       = VoxelGISettings::Reflections::Off;
-    requested.cone.shadows           = false;
+    requested.cone.samplingPhase         = 3;
+    requested.cone.probeNearField        = VoxelGISettings::ProbeNearField::FarNormalized;
+    requested.cone.nearFieldSpacing      = 4;
+    requested.cone.probeSpatialFilter    = false;
+    requested.cone.probeGatherDiagnostic = 3;
+    requested.cone.probeAnchorOwnership  = VoxelGISettings::ProbeAnchorOwnership::Surface;
+    requested.cone.probeFilterAnchors    = true;
+    requested.cone.probeStillRecenter    = false;
+    requested.cone.probeGatherSlope      = VoxelGISettings::ProbeGatherSlope::Off;
+    requested.cone.probeAnchorPersist    = true;
+    requested.cone.probeGatherDedupe     = true;
+    requested.cone.probeAdaptive         = VoxelGISettings::ProbeAdaptive::Stable;
+    requested.cone.probeStableAnchors    = true;
+    requested.cone.probeFilterDirect     = true;
+    requested.cone.probeAnchorRamp       = 4;
+    requested.cone.probeFilterFast       = true;
+    requested.cone.probeStableGather     = true;
+    requested.cone.indirectIntensity     = 2.0f;
+    requested.cone.reflections           = VoxelGISettings::Reflections::Off;
+    requested.cone.shadows               = false;
     ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, requested));
     EXPECT_TRUE(requested.optimal);
     EXPECT_EQ(requested.cone.indirectIntensity, 2.0f);
@@ -532,6 +549,23 @@ TEST(VoxelGIRuntimeSettings, OptimalConfigurationFollowsCapabilityAndKeepsConten
         EXPECT_EQ(GetGIShadows(settings.cone), GIShadows::RayTracedReuse);
         EXPECT_EQ(settings.cone.indirectIntensity, 2.0f);
         EXPECT_EQ(settings.cone.samplingPhase, 3u);
+        // Setup-only probe diagnostics survive the preset; a silently reset one measured the default instead.
+        EXPECT_EQ(settings.cone.probeNearField, VoxelGISettings::ProbeNearField::FarNormalized);
+        EXPECT_EQ(settings.cone.nearFieldSpacing, 4u);
+        EXPECT_FALSE(settings.cone.probeSpatialFilter);
+        EXPECT_EQ(settings.cone.probeGatherDiagnostic, 3u);
+        EXPECT_EQ(settings.cone.probeAnchorOwnership, VoxelGISettings::ProbeAnchorOwnership::Surface);
+        EXPECT_TRUE(settings.cone.probeFilterAnchors);
+        EXPECT_FALSE(settings.cone.probeStillRecenter);
+        EXPECT_EQ(settings.cone.probeGatherSlope, VoxelGISettings::ProbeGatherSlope::Off);
+        EXPECT_TRUE(settings.cone.probeAnchorPersist);
+        EXPECT_TRUE(settings.cone.probeGatherDedupe);
+        EXPECT_EQ(settings.cone.probeAdaptive, VoxelGISettings::ProbeAdaptive::Stable);
+        EXPECT_TRUE(settings.cone.probeStableAnchors);
+        EXPECT_TRUE(settings.cone.probeFilterDirect);
+        EXPECT_EQ(settings.cone.probeAnchorRamp, 4u);
+        EXPECT_TRUE(settings.cone.probeFilterFast);
+        EXPECT_TRUE(settings.cone.probeStableGather);
         EXPECT_EQ(settings.cone.reflections, VoxelGISettings::Reflections::Off);
         EXPECT_FALSE(settings.cone.shadows);
         EXPECT_TRUE(ValidateVoxelGIRuntimeSettings(settings));
@@ -586,6 +620,63 @@ TEST(VoxelGIRuntimeSettings, ConfigurationKeysTurnTheOptimalConfigurationOff)
     EXPECT_EQ(settings.cone.pixelResolutionDivisor, 0u);
 }
 
+TEST(VoxelGIRuntimeSettings, PixelGatherRunsOnlyOnThePipelineAndRestoresAuthoredFallback)
+{
+    VoxelGIRuntimeSettings authored;
+    authored.cone.pixelResolutionDivisor = 4;
+    authored.cone.historyFrames          = 23;
+    authored.cone.worldCacheFeedback     = false;
+    VoxelGIRuntimeSettings legacy        = authored;
+    SetGIMethod(legacy.cone, GIMethod::PixelReSTIRCache);
+    legacy.cone.atrousPasses = 1;
+    SetGIDenoiser(legacy.cone, GIDenoiser::Temporal);
+    SetGIShadows(legacy.cone, GIShadows::ShadowMaps);
+
+    std::istringstream stream(
+        "voxel_gi_method=pixel-gather\nvoxel_gi_restir=false\nvoxel_gi_atrous_passes=1\nvoxel_gi_denoiser=temporal\nvoxel_gi_shadows=maps\n");
+    platform::ConfigLoader config(stream);
+    VoxelGIRuntimeSettings gather;
+    ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, gather, &authored));
+    EXPECT_EQ(GetGIMethod(gather.cone), GIMethod::PixelGather);
+    EXPECT_EQ(GetGIShadows(gather.cone), GIShadows::ShadowMaps);
+    EXPECT_TRUE(gather.cone.restirSpatialVisibility);
+    EXPECT_TRUE(gather.cone.worldCacheFeedback);
+    EXPECT_TRUE(gather.cone.worldCacheSeed);
+    EXPECT_FALSE(gather.cone.dataDrivenAntiLag);
+    EXPECT_EQ(gather.cone.historyFrames, 60u);
+    EXPECT_EQ(gather.cone.atrousPasses, 1u);
+    EXPECT_EQ(gather.cone.pixelResolutionDivisor, 4u);
+
+    RHIGPUInfo pipeline;
+    pipeline.rayQuery               = {true, true, true, true, true, 256};
+    pipeline.rayTracing             = {true, false, RHIShaderInvocationReorder::eNone, 32, 32, 64, 4096, 2, 1048576, 32};
+    VoxelGIRuntimeSettings resolved = gather;
+    ResolveVoxelGIAutomaticProvider(resolved, pipeline);
+    EXPECT_EQ(GetGIMethod(resolved.cone), GIMethod::PixelGather);
+    EXPECT_EQ(GetGITracing(resolved.cone), GITracing::RayTracingPipeline);
+
+    RHIGPUInfo queries;
+    queries.rayQuery = pipeline.rayQuery;
+    const RHIGPUInfo        compute{};
+    const RHIGPUInfo* const fallbackDevices[] = {&queries, &compute};
+    for (const RHIGPUInfo* gpu : fallbackDevices)
+    {
+        resolved                        = gather;
+        VoxelGIRuntimeSettings expected = legacy;
+        ResolveVoxelGIAutomaticProvider(resolved, *gpu);
+        ResolveVoxelGIAutomaticProvider(expected, *gpu);
+        EXPECT_EQ(resolved, expected);
+    }
+    const std::string      exported = FormatGIConfig(gather, true);
+    std::istringstream     standalone(exported);
+    platform::ConfigLoader savedConfig(standalone);
+    VoxelGIRuntimeSettings restored;
+    ASSERT_TRUE(LoadVoxelGIRuntimeSettings(savedConfig, restored));
+    EXPECT_EQ(restored, gather);
+    SetGIMethod(gather.cone, GIMethod::PixelReSTIRCache);
+    EXPECT_EQ(gather, legacy);
+}
+
 // The panel's export, engine.cfg and ZenApp's --gi-* arguments describe the same settings.
 TEST(VoxelGIRuntimeSettings, EveryCombinationRoundTripsThroughEngineConfigAndZenAppArguments)
 {
@@ -607,6 +698,8 @@ TEST(VoxelGIRuntimeSettings, EveryCombinationRoundTripsThroughEngineConfigAndZen
                     settings.cone.pixelResolutionDivisor = (method + shadows) % 2 == 0 ? 0u : 2u;
                     settings.cone.indirectIntensity      = 0.75f;
                     settings.cone.antiFirefly            = denoiser != 0;
+                    settings.cone.probeRadianceCache =
+                        static_cast<VoxelGISettings::ProbeRadianceCache>((method + tracing) % 3u);
                     EXPECT_EQ(GetGIMethod(settings.cone), static_cast<GIMethod>(method));
                     EXPECT_EQ(GetGITracing(settings.cone), static_cast<GITracing>(tracing));
                     EXPECT_EQ(GetGIDenoiser(settings.cone), static_cast<GIDenoiser>(denoiser));

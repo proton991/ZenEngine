@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define PROBE_CACHE_SLOT_ACCESS
+#define PROBE_CACHE_WORK_ACCESS
+#include "probe_cache.glsl"
+#include "probe_cache_schedule_layout.glsl"
+layout(local_size_x = 64) in;
+void main()
+{
+    uint slot   = gl_GlobalInvocationID.x;
+    uint ticket = cacheWork[ProbeCacheTickets() + slot];
+    uint bucket = ticket >> 16u;
+    uint rank   = ticket & 0xffffu;
+    if (bucket < kCacheBuckets && rank < cacheWork[kCacheAccepted + bucket])
+    {
+        uint blocks = bucket == 0u ? cacheWork[kCacheNewBlocks] : 4u;
+        uint first  = cacheWork[kCacheBlockBase + bucket] + rank * blocks;
+        for (uint block = 0u; block < blocks; ++block)
+        {
+            cacheWork[ProbeCacheJobBase() + first + block] = (slot << 3u) | (blocks == 1u ? 4u : block);
+        }
+        cacheSlots[slot].z = probeCache.control.x;
+        cacheSlots[slot].w = min(cacheSlots[slot].w + 1u, 4u);
+    }
+}

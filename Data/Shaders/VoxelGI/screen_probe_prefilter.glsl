@@ -15,45 +15,9 @@ shared uint  sampleCells[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 shared float sampleWeights[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 shared vec4  radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 shared float densities[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-// A non-negative value rounded to one of its two neighbouring halves, choosing the farther one with
-// probability proportional to its closeness. The stored value is exact on average: a long running
-// mean in round-to-nearest halves drops every update below about 1/2048 of the value, so it stops
-// converging near any value it once held.
-uint StochasticHalf(float value, float random)
-{
-    uint  nearest  = packHalf2x16(vec2(value, 0)) & 0xffffu;
-    float rounded  = unpackHalf2x16(nearest).x;
-    uint  neighbor = rounded < value ? nearest + 1u : max(nearest, 1u) - 1u;
-    float other    = unpackHalf2x16(neighbor).x;
-    float fraction = other != rounded ? (value - rounded) / (other - rounded) : 0.0;
-    return random < fraction ? neighbor : nearest;
-}
-uvec2 StochasticPackHalf(vec4 value, uint seed)
-{
-    uint first = HybridHash(seed), second = HybridHash(first);
-    vec4 random = vec4(first & 0xffffu, first >> 16u, second & 0xffffu, second >> 16u) / 65536.0;
-    return uvec2(StochasticHalf(value.r, random.x) | (StochasticHalf(value.g, random.y) << 16u),
-                 StochasticHalf(value.b, random.z) | (StochasticHalf(value.a, random.w) << 16u));
-}
+#include "stochastic_half.glsl"
 #ifdef PROBE_ROUGH_FOOTPRINT
-// The footprint's mean of one atlas cell over the taps that observe it above their horizon. support is the
-// share of the footprint's weight those taps carry.
-vec4 ProbeRelocatedRoughHistory(uint cell, vec3 axis, out float support)
-{
-    vec4  history = vec4(0);
-    float total   = 0.0;
-    for (uint tap = 0u; tap < 18u; ++tap)
-    {
-        if (pastWeights[tap] > 0.0 && dot(axis, PreviousProbe(pastIndices[tap]).normal.xyz) > 0.0)
-        {
-            uvec2 packed  = PreviousProbeSpecular(pastIndices[tap], cell);
-            history      += pastWeights[tap] * vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
-            total        += pastWeights[tap];
-        }
-    }
-    support = total / max(pastWeightSum, 1e-20);
-    return history / max(total, 1e-20);
-}
+#    include "screen_probe_atlas_history.glsl"
 #endif
 void main()
 {
@@ -151,7 +115,7 @@ void main()
 #ifdef PROBE_ROUGH_FOOTPRINT
                 if (relocated)
                 {
-                    history = ProbeRelocatedRoughHistory(cell, axis, supported);
+                    history = ProbeAtlasHistory(cell, axis, 18u, pastWeightSum, supported);
                 }
 #endif
                 // The atlas keeps the probe's constant window (kProbeHistoryFrames) of its observed frames.

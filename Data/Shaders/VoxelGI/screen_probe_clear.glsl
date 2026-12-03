@@ -19,9 +19,9 @@ void main()
             previousProbes[1].values[index] = empty;
             previousProbes[2].values[index] = empty;
         }
-        for (uint item = lane; item < ZEN_SCREEN_PROBE_PROPOSAL_WORDS; item += gl_WorkGroupSize.x)
+        for (uint item = lane; item < screenProbe.layoutInfo.z; item += gl_WorkGroupSize.x)
         {
-            uint address                        = index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + item;
+            uint address                        = index * screenProbe.layoutInfo.z + item;
             uint word                           = item < 32u ? packUnorm2x16((vec2(1.0, 2.0) + float(2u * item)) / 64.0) : 0u;
             probeCDF[address]                   = word;
             previousProbeCDF[0].values[address] = word;

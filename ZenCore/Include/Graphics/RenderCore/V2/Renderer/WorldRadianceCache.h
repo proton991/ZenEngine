@@ -1,6 +1,7 @@
 #pragma once
 #include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderCore/V2/RenderCoreDefs.h"
+#include "Graphics/RenderCore/V2/RenderGraph/RDGResourceManager.h"
 #include "Math/Math.h"
 #include "Graphics/RenderCore/V2/SceneLighting.h"
 
@@ -10,6 +11,7 @@ class RenderDevice;
 class RenderScene;
 class VoxelGIRenderer;
 struct HybridGIUniformData;
+struct VoxelGISettings;
 
 struct WorldCacheFrameData
 {
@@ -28,9 +30,19 @@ class WorldRadianceCache
 public:
     explicit WorldRadianceCache(RenderDevice* device);
     ~WorldRadianceCache();
-    bool Prepare(VoxelGIRenderer& voxelGI, RenderScene& scene, glm::uvec2 extent, bool reset);
-    void Record(VoxelGIRenderer& voxelGI, RenderScene& scene, const HybridGIUniformData& receiver, RHISampler* sampler);
+    bool Prepare(VoxelGIRenderer&       voxelGI,
+                 const VoxelGISettings& settings,
+                 RenderScene&           scene,
+                 glm::uvec2             extent,
+                 bool                   reset,
+                 uint64_t               probeCacheBytes);
+    void Record(VoxelGIRenderer&           voxelGI,
+                const VoxelGISettings&     settings,
+                RenderScene&               scene,
+                const HybridGIUniformData& receiver,
+                RHISampler*                sampler);
     void Bind(RDGPassDescBase& pass) const;
+    void BindRecordedPaths(RDGPassDescBase& pass) const;
     // The next recorded frame copies the new-probe seed counts for ReadSeedCounts after it is submitted.
     void RequestSeedCounts()
     {
@@ -54,7 +66,13 @@ public:
     RDGTexture RecordDebug(const HybridGIUniformData& receiver, RHISampler* sampler, glm::uvec2 extent) const;
 
 private:
-    bool          Allocate(RenderScene& scene, bool reset, uint32_t records, uint64_t pathBytes, uint32_t unusedFrames);
+    bool          Allocate(RenderScene& scene,
+                           bool         reset,
+                           uint32_t     records,
+                           uint64_t     pathBytes,
+                           uint32_t     unusedFrames,
+                           uint64_t     probeCacheBytes);
+    RDGBuffer     m_paths; // Only valid in the current recording graph.
     RenderDevice* m_device;
     RHIBuffer*    m_seedReadback{nullptr};
     RHIBuffer*    m_buffers[5]{};

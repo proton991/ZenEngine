@@ -273,7 +273,7 @@ void SpatialMain(ivec2 p)
                  GIRandom(seed ^ 0x51bed19u));
         // Pair weights already normalize the estimator; M is retained only for future reuse.
         result.count = 1u;
-        GIFinalize(result, GIReceiverTarget(result, q, specular));
+        GIFinalize(result, GIReceiverTarget(result, q, specular), restirWeightLimit);
         result.count       = min(totalCount, 127u);
         bool freshSelected = fresh.weight > 0.0 && all(equal(result.position, fresh.position));
         finalRay           = result.weight > 0.0 && neighborCount > 0u && !freshSelected;
@@ -455,7 +455,7 @@ void main()
                          GIRandom(seed ^ 0x51bed19u));
                 // Pair weights already normalize the estimator; M is retained only for future reuse.
                 result.count = 1u;
-                GIFinalize(result, GIReceiverTarget(result, q, specular));
+                GIFinalize(result, GIReceiverTarget(result, q, specular), restirWeightLimit);
                 result.count       = min(totalCount, 127u);
                 bool freshSelected = fresh.weight > 0.0 && all(equal(result.position, fresh.position));
                 if (result.weight > 0.0 && visibilityRequired && !freshSelected && !GIVisible(result, position, q.geometric))

@@ -517,6 +517,12 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "HybridDownsampleFootprintSP", "VoxelGI/hybrid_downsample.comp.spv",
                                          HashMap<uint32_t, RHIShaderSpecializationValue>{{1u, true}}));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "HybridReconstructSP", "VoxelGI/hybrid_reconstruct.comp.spv"));
+    // Pixel gather's traced reflection sky: the preblur adds it to the hit radiance, and the output keeps the
+    // signed difference from the material's environment term. Both need sky light.
+    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GIDenoisePreblurSpecularSkySP", "VoxelGI/gi_denoise_preblur.comp.spv",
+                                         HashMap<uint32_t, RHIShaderSpecializationValue>{{1u, true}, {2u, true}}));
+    StoreProgram(ZEN_NEW()
+                     ComputeFileSP(pRenderDevice, "HybridSpecularDifferenceSP", "VoxelGI/hybrid_specular_difference.comp.spv"));
     for (bool skyLight : {true, false})
     {
         const char*                                           suffix = skyLight ? "" : "NoSky";
@@ -531,11 +537,30 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         {
             if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)
             {
+                for (bool validation : {false, true})
+                {
+                    for (bool antiLag : {false, true})
+                    {
+                        for (bool bicubic : {false, true})
+                        {
+                            StoreProgram(ZEN_NEW() ComputeFileSP(
+                                pRenderDevice,
+                                NameID(fmt::format("GIDenoiseTemporal{}{}{}YoungSeed{}{}SP", validation ? "Validation" : "",
+                                                   antiLag ? "AntiLag" : "", bicubic ? "Bicubic" : "", bits, suffix)),
+                                fmt::format("VoxelGI/gi_denoise_temporal{}{}{}.comp.seed{}.spv",
+                                            validation ? "_validation" : "", antiLag ? "_antilag" : "",
+                                            bicubic ? "_bicubic" : "", bits),
+                                constants));
+                        }
+                    }
+                }
                 StoreProgram(ZEN_NEW() ComputeFileSP(
                     pRenderDevice, NameID(fmt::format("GIDenoiseTemporalAntiLagBicubicSeed{}{}SP", bits, suffix)),
                     fmt::format("VoxelGI/gi_denoise_temporal_antilag_bicubic_seed{}.comp.spv", bits), constants));
             }
         }
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GIDenoiseAntiFirefly{}SP", suffix)),
+                                             "VoxelGI/gi_denoise_anti_firefly.comp.spv", constants));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GIDenoiseHistoryFix{}SP", suffix)),
                                              "VoxelGI/gi_denoise_history_fix.comp.spv", constants));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GIDenoiseTemporalValidation{}SP", suffix)),
@@ -624,6 +649,17 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     }
     StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeAdaptiveSP", "VoxelGI/screen_probe_place.comp.spv", {{0u, true}}));
+    StoreProgram(
+        ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeProposalAtlasSP", "VoxelGI/screen_probe_proposal.comp.atlas.spv"));
+    const char* cacheStages[] = {"Initialize", "Clear",    "Mark",   "Remap",    "Requests",
+                                 "Partition",  "Allocate", "Budget", "Schedule", "Integrate"};
+    const char* cacheFiles[]  = {"initialize", "clear",    "mark",   "remap",    "requests",
+                                 "partition",  "allocate", "budget", "schedule", "integrate"};
+    for (uint32_t stage = 0; stage < std::size(cacheStages); ++stage)
+    {
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCache{}SP", cacheStages[stage])),
+                                             fmt::format("VoxelGI/probe_cache_{}.comp.spv", cacheFiles[stage]).c_str()));
+    }
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "WorldCacheInitializeSP", "VoxelGI/world_cache_initialize.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "WorldCacheLightingSP", "VoxelGI/world_cache_lighting.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClearSP", "VoxelGI/glossy_reflection_clear.comp.spv"));
@@ -725,6 +761,16 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path                              = "VoxelGI/screen_probe_trace_hits.rgen.spv";
                 StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeTraceHits{}SP", bits)),
                                                         screenModules));
+                screenModules[0].path = "VoxelGI/screen_probe_trace_far.rgen.spv";
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeTraceFar{}SP", bits)),
+                                                        screenModules));
+                screenModules[0].path = "VoxelGI/probe_cache_trace.rgen.spv";
+                StoreProgram(
+                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheTrace{}SP", bits)), screenModules));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCachePrefetch{}SP", bits)),
+                                                     fmt::format("VoxelGI/probe_cache_prefetch{}.comp.spv", bits).c_str()));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ProbeCacheShade{}SP", bits)),
+                                                     fmt::format("VoxelGI/probe_cache_shade{}.comp.spv", bits).c_str()));
                 const char* splitStages[] = {"SampleHits", "SampleTileHits", "ShadeHits"};
                 const char* splitFiles[]  = {"sample_hits", "sample_tile_hits", "shade_hits"};
                 for (uint32_t stage = 0; stage < std::size(splitStages); ++stage)

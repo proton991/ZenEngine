@@ -170,7 +170,7 @@ void main()
                 * cacheNormal.w;
             if (extend)
             {
-                nextSlot = WorldBeginSample(hit.position, hit.normal, ordinal);
+                nextSlot = WorldBeginSample(hit.position, hit.normal, normal, ordinal);
             }
             // A terminal vertex can still reflect direct light when neither cache level has a usable record.
             bool localMiss = !usable && giCache.grid.z > 0.0;

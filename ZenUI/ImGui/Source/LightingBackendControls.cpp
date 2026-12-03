@@ -12,8 +12,12 @@ using rc::GIMethod;
 using rc::GIShadows;
 using rc::GITracing;
 
-const char* const kMethodLabels[]   = {"Per-pixel", "Per-pixel ReSTIR", "Per-pixel + world cache",
-                                       "Per-pixel ReSTIR + world cache", "Screen probes + world cache"};
+const char* const kMethodLabels[]   = {"Per-pixel",
+                                       "Per-pixel ReSTIR",
+                                       "Per-pixel + world cache",
+                                       "Per-pixel ReSTIR + world cache",
+                                       "Screen probes + world cache",
+                                       "Pixel gather"};
 const char* const kTracingLabels[]  = {"Automatic", "Compute (distance field)", "Hardware ray queries", "Hardware RT pipeline"};
 const char* const kDenoiserLabels[] = {"Spatiotemporal", "Temporal only", "Spatial only", "Off"};
 const char* const kShadowLabels[]   = {"Shadow maps", "Ray traced", "Ray traced with reuse"};
@@ -33,7 +37,7 @@ bool IsPixelMethod(GIMethod method)
 
 bool UsesReSTIR(GIMethod method)
 {
-    return method == GIMethod::PixelReSTIR || method == GIMethod::PixelReSTIRCache;
+    return method == GIMethod::PixelReSTIR || method == GIMethod::PixelReSTIRCache || method == GIMethod::PixelGather;
 }
 
 bool SupportsTier(GITracing tracing, const GIControlsContext& context)
@@ -297,7 +301,7 @@ void DrawDenoiser(rc::VoxelGISettings& cone, GIChanges& changes)
         changes.configuration = true;
     }
     Hint(IsPixelMethod(method)
-             ? "Pixel denoiser: temporal accumulation, history repair, three a-trous passes and an output stabilizer."
+             ? "Pixel denoiser: temporal accumulation, history repair, edge-aware a-trous passes and an output stabilizer."
              : "Probe filter: world-anchored temporal accumulation and two spatial passes across probes.");
     if (static_cast<GIDenoiser>(denoiser) != GIDenoiser::Spatiotemporal)
     {
@@ -313,7 +317,7 @@ void DrawDenoiser(rc::VoxelGISettings& cone, GIChanges& changes)
         {
             changes.configuration |= ImGui::Checkbox("Footprint receivers", &cone.footprintReceivers);
         }
-        if (method == GIMethod::PixelCache || method == GIMethod::PixelReSTIRCache)
+        if (method == GIMethod::PixelCache || method == GIMethod::PixelReSTIRCache || method == GIMethod::PixelGather)
         {
             changes.configuration |= ImGui::Checkbox("Seed new pixels from the world cache", &cone.worldCacheSeed);
             ImGui::SetItemTooltip("Experimental: disoccluded pixels start from their cache cell's indirect light.");

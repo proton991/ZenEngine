@@ -101,6 +101,27 @@ protected:
         }
     }
 
+    void DenoiseInputs(RDGComputePassDesc& pass)
+    {
+        Inputs(pass);
+        pass.BindValue("uDenoiseSettings", Vec4(8, 1, 0, 1));
+    }
+
+    RHITexture* BindTemporalHistory(RDGComputePassDesc& pass, uint32_t signal, RHITexture* history)
+    {
+        const char* const names[] = {"Sky",    "Bounce",  "Specular",   "FastSky",  "FastBounce", "FastSpecular",
+                                     "Length", "Moments", "Reflection", "Position", "Normal",     "Receiver"};
+        const DataFormat  format  = signal == 2  ? DataFormat::eR16G16B16A16SFloat
+                                  : signal == 10 ? DataFormat::eR16G16SFloat
+                                  : signal == 11 ? DataFormat::eR32G32UInt
+                                                 : DataFormat::eR32G32B32A32SFloat;
+        RHITexture*       output  = Texture(format);
+        pass.BindSampledTexture(NameID(fmt::format("previous{}", names[signal])), sampler, history->GetDefaultView());
+        pass.BindStorageImage(NameID(fmt::format("next{}", names[signal])), output->GetDefaultView(),
+                              RDGContentGuarantee::eFullWrite);
+        return output;
+    }
+
     void Dispatch(RenderGraph& graph, RDGComputePassDesc&& pass, uint32_t width, uint32_t height)
     {
         const glm::uvec2 groups((width + 7) / 8, (height + 7) / 8);
@@ -276,7 +297,7 @@ TEST_P(HybridDenoiseIntegrationTest, OutputStabilizationClampsAndRejectsUnrelate
         RHITexture*        outputs[7]{};
         RDGComputePassDesc pass;
         pass.SetShaderProgramName(skyLight ? "GIDenoiseStabilizeSP" : "GIDenoiseStabilizeNoSkySP");
-        Inputs(pass);
+        DenoiseInputs(pass);
         pass.BindSampledTexture("inputSky", sampler, skyInput->GetDefaultView());
         pass.BindSampledTexture("inputSpecular", sampler, input->GetDefaultView());
         pass.BindSampledTexture("inputBounce", sampler, input->GetDefaultView());
@@ -791,7 +812,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxPyramidRepairsMissingSamplesWithoutCro
             RDGComputePassDesc pass;
             pass.SetShaderProgramName(stage == 0 ? NameID("GIDenoiseHistoryFixSP")
                                                  : NameID(fmt::format("GIDenoiseAtrous{}SP", stage - 1)));
-            Inputs(pass);
+            DenoiseInputs(pass);
             pass.BindSampledTexture("historyLength", sampler, age->GetDefaultView());
             pass.BindSampledTexture("reflectionHistory", sampler, age->GetDefaultView());
             if (stage == 0)
@@ -902,7 +923,7 @@ TEST_P(HybridDenoiseIntegrationTest, SkyRepairPreservesObservedShadowAndUsesInde
             RDGComputePassDesc pass;
             pass.SetShaderProgramName(
                 NameID(fmt::format("GIDenoiseHistoryFix{}{}SP", validation ? "Validation" : "", antiLag ? "AntiLag" : "")));
-            Inputs(pass);
+            DenoiseInputs(pass);
             pass.BindSampledTexture("preblurSignals", sampler, pyramids[0]->GetDefaultView());
             pass.BindSampledTexture("preblurGuides", sampler, pyramids[1]->GetDefaultView());
             pass.BindSampledTexture("historyLength", sampler, age->GetDefaultView());
@@ -1094,7 +1115,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxAtrousRetainsCoarseSupportAsHistoryMat
         RHITexture* outputs[3]{};
         RDGComputePassDesc pass;
         pass.SetShaderProgramName("GIDenoiseAtrous2SP");
-        Inputs(pass);
+        DenoiseInputs(pass);
         pass.BindSampledTexture("historyLength", sampler, length->GetDefaultView());
         pass.BindSampledTexture("fastMoments", sampler, moments->GetDefaultView());
         pass.BindSampledTexture("reflectionHistory", sampler, reflection->GetDefaultView());
@@ -1132,17 +1153,76 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxAtrousRetainsCoarseSupportAsHistoryMat
     }
 }
 
+TEST_P(HybridDenoiseIntegrationTest, WeightedSeedUsesCompletedBounceFromMatchingReceivers)
+{
+    RenderGraph graph("YoungReceiverSeed");
+    ASSERT_TRUE(graph.Begin());
+    Receivers(graph);
+    hybrid.resolution = glm::uvec4(Width, Height, 1, 0);
+    hybrid.sampling.w = 0;
+
+    // One mature cache entry at the fixture's receiver, CacheSpatialKey((0,0,0), +Z, level 0).
+    const glm::uvec2 key(0x8721f98bu, 0);
+    glm::uvec4       records[14]{};
+    records[12]         = glm::uvec4(glm::packHalf2x16(Vec2(.5f, .25f)), glm::floatBitsToUint(.5f), 32, 1);
+    records[13]         = glm::uvec4(glm::packHalf2x16(Vec2(.25f, .25f)), glm::floatBitsToUint(2.0f), 32, 1);
+    RHIBuffer* keys     = Buffer(sizeof(key), RHIBufferAllocateType::eCPUWrite, &key);
+    RHIBuffer* resolved = Buffer(sizeof(records), RHIBufferAllocateType::eCPUWrite, records);
+    graph.GetResourceManager()->ImportHostWrittenBuffer(keys);
+    graph.GetResourceManager()->ImportHostWrittenBuffer(resolved);
+    GICacheUniformData cache;
+    cache.limits = glm::uvec4(1, 32, 0, 0);
+    cache.grid   = Vec4(1, 1, 0, 0);
+    WorldCacheFrameData world;
+    world.lightCount             = glm::uvec4(0, 14, glm::floatBitsToUint(1.0f), 0);
+
+    constexpr uint32_t dark      = Pixels - 2;
+    constexpr uint32_t supported = 4 * Width + 4;
+    HeapVector<Vec4>   current(Pixels * 3, Vec4(0, 0, 0, 1));
+    current[Pixels + dark + 1]      = Vec4(1);           // Other receiver
+    current[Pixels + dark - 1]      = Vec4(3, 3, 3, -1); // Incomplete trace
+    current[Pixels + supported]     = Vec4(Vec3(.03125f), 1);
+    current[Pixels + supported + 1] = Vec4(1);
+    RHITexture*        signals      = Upload(graph, DataFormat::eR32G32B32A32SFloat, current, Width, Height, 3);
+    RHITexture*        zero         = Upload(graph, DataFormat::eR32G32B32A32SFloat, HeapVector<Vec4>(Pixels, Vec4(0)));
+    RDGComputePassDesc pass;
+    pass.SetShaderProgramName("GIDenoiseTemporalYoungSeed32SP");
+    Inputs(pass);
+    pass.BindValue("uDenoiseSettings", Vec4(4, 2, 4, 0));
+    pass.BindValue("uGICacheData", cache);
+    pass.BindValue("uWorldCacheData", world);
+    pass.BindStorageBuffer("GICacheKeys", keys);
+    pass.BindStorageBuffer("GICacheResolved", resolved);
+    pass.BindStorageBuffer("GICacheAccumulation", resolved);
+    pass.BindStorageBuffer("WorldCacheCells", resolved);
+    pass.BindStorageBuffer("WorldCacheLighting", resolved);
+    pass.BindSampledTexture("preblurSignals", sampler, signals->GetDefaultView());
+    pass.BindSampledTexture("rawReflection", sampler, zero->GetDefaultView());
+    RHITexture* outputs[12]{};
+    for (uint32_t signal = 0; signal < std::size(outputs); ++signal)
+    {
+        outputs[signal] = BindTemporalHistory(pass, signal, signal == 11 ? receiver[3] : zero);
+    }
+    Dispatch(graph, std::move(pass), Width, Height);
+    RHIBuffer* readback = ReadColor(graph, outputs[1]);
+    Execute(graph);
+    ASSERT_FALSE(HasFatalFailure());
+    const HeapVector<Vec4> bounce = ReadStaticBuffer<Vec4>(readback);
+    ExpectColor(bounce[dark], Vec4(0, 0, 0, 1));
+    // Full confidence gives the supported seed (.25,.125,.125) one observation's weight.
+    ExpectColor(bounce[supported], Vec4(.140625f, .078125f, .078125f, 1));
+}
+
 TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndependentSignalHistories)
 {
-    const char* const            names[] = {"Sky",    "Bounce",  "Specular",   "FastSky",  "FastBounce", "FastSpecular",
-                                            "Length", "Moments", "Reflection", "Position", "Normal",     "Receiver"};
-    HeapVector<HeapVector<Vec4>> baseline(13 * 9);
-    for (uint32_t iteration = 0; iteration < 52; ++iteration)
+    constexpr uint32_t           scenarios = 19;
+    HeapVector<HeapVector<Vec4>> baseline(scenarios * 9);
+    for (uint32_t iteration = 0; iteration < 4 * scenarios; ++iteration)
     {
-        const uint32_t scenario   = iteration % 13;
-        const bool     validation = iteration >= 13;
-        const bool     cubic      = iteration >= 26 && iteration < 39;
-        const bool     antiLag    = iteration >= 39;
+        const uint32_t scenario   = iteration % scenarios;
+        const bool     validation = iteration >= scenarios;
+        const bool     cubic      = iteration >= 2 * scenarios && iteration < 3 * scenarios;
+        const bool     antiLag    = iteration >= 3 * scenarios;
         SCOPED_TRACE(iteration);
         RenderGraph graph("RelaxTemporalSignals");
         ASSERT_TRUE(graph.Begin());
@@ -1151,22 +1231,38 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
         hybrid.sampling              = glm::uvec4(0, 1, 256, scenario == 10 ? 0u : 1u);
         hybrid.resolution            = glm::uvec4(Width * 4, Height * 4, 4, 0);
         hybrid.reflection.x          = scenario == 7 ? 0u : 1u;
+        hybrid.reflection.z          = scenario >= 14 ? 1u : 0u;
         hybrid.previousViewDirection = scenario == 9 ? Vec4(1, 0, 0, 0) : Vec4(0, 0, 1, 0);
         hybrid.previousViewPosition  = scene.viewPos;
         if (scenario == 12)
         {
             hybrid.previousViewPosition.x = .01f;
         }
+        hybrid.previousProjectionView = Mat4(1);
+        const float disparity         = scenario == 15                   ? .00001f
+                                      : scenario == 16                   ? .5f
+                                      : scenario == 17 || scenario == 18 ? 1.8f
+                                                                         : 0.0f;
+        if (scenario >= 13)
+        {
+            // A horizontal camera translation moves the receiver by this many GI texels relative to a hit at infinity.
+            const float fov               = glm::radians(20.0f);
+            hybrid.previousViewPosition.x = disparity * 2.0f * scene.viewPos.z * std::tan(fov * .5f) / float(Height);
+            const Vec3 eye(hybrid.previousViewPosition);
+            hybrid.previousProjectionView = glm::perspective(fov, float(Width) / float(Height), .1f, 100.0f)
+                                          * glm::lookAt(eye, eye - Vec3(0, 0, 1), Vec3(0, 1, 0));
+            hybrid.resolution.w           = disparity == 0.0f ? 1u : 0u;
+        }
         if (scenario >= 11)
         {
             // Rotating a perspective camera at a fixed eye creates no reflection parallax.
-            // A current miss must keep accepted surface history; translation still needs hit distance.
+            // The original translated-view path requires a hit, even for subpixel motion.
             receiver[2] = Upload(graph, DataFormat::eR32G32B32A32SFloat, HeapVector<Vec4>(Pixels, Vec4(0, .2f, 0, 0)));
         }
         if (scenario == 1 || scenario == 3 || scenario >= 11)
         {
-            receiver[4] = Upload(graph, DataFormat::eR32G32SFloat,
-                                 HeapVector<Vec2>(Pixels, Vec2((scenario == 3 ? .995f : .4f) * 2 / Width, 0)));
+            const float motion = scenario >= 13 ? -disparity : scenario == 3 ? .995f : .4f;
+            receiver[4] = Upload(graph, DataFormat::eR32G32SFloat, HeapVector<Vec2>(Pixels, Vec2(motion * 2 / Width, 0)));
         }
         const float        oldAge     = scenario == 6 ? 4095.0f : 64.0f;
         const Vec4         previous[] = {Vec4(.4f, .4f, .4f, 1),        Vec4(.2f, .2f, .2f, oldAge),
@@ -1191,7 +1287,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
             RHITexture* response = Upload(graph, DataFormat::eR32G32B32A32SFloat, HeapVector<Vec4>(Pixels, Vec4(oldAge)));
             pass.BindSampledTexture("previousResponseAge", sampler, response->GetDefaultView());
         }
-        Inputs(pass);
+        DenoiseInputs(pass);
         RHITexture* output[12]{};
         for (uint32_t signal = 0; signal < 12; ++signal)
         {
@@ -1212,6 +1308,10 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
                 {
                     value.w = .2f;
                 }
+                if (scenario == 18 && signal == 8)
+                {
+                    value.x = 6.0f;
+                }
                 if (scenario == 5 && signal < 9)
                 {
                     value = signal < 3  ? Vec4(10)
@@ -1221,14 +1321,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
                 }
                 history = Upload(graph, DataFormat::eR32G32B32A32SFloat, HeapVector<Vec4>(Pixels, value));
             }
-            const DataFormat format = signal == 2  ? DataFormat::eR16G16B16A16SFloat
-                                    : signal == 10 ? DataFormat::eR16G16SFloat
-                                    : signal == 11 ? DataFormat::eR32G32UInt
-                                                   : DataFormat::eR32G32B32A32SFloat;
-            output[signal]          = Texture(format);
-            pass.BindSampledTexture(NameID(fmt::format("previous{}", names[signal])), sampler, history->GetDefaultView());
-            pass.BindStorageImage(NameID(fmt::format("next{}", names[signal])), output[signal]->GetDefaultView(),
-                                  RDGContentGuarantee::eFullWrite);
+            output[signal] = BindTemporalHistory(pass, signal, history);
         }
         HeapVector<Vec4> current(Pixels * 3);
         for (uint32_t signal = 0; signal < 3; ++signal)
@@ -1242,10 +1335,12 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
                 current[signal * Pixels + pixel] = color;
             }
         }
-        RHITexture* signals = Upload(graph, DataFormat::eR32G32B32A32SFloat, current, Width, Height, 3);
-        RHITexture* reflection =
-            Upload(graph, DataFormat::eR32G32SFloat,
-                   HeapVector<Vec2>(Pixels, Vec2(scenario >= 11 ? 0.0f : .25f, scenario == 4 ? -1.0f : 1.0f)));
+        RHITexture* signals    = Upload(graph, DataFormat::eR32G32B32A32SFloat, current, Width, Height, 3);
+        RHITexture* reflection = Upload(graph, DataFormat::eR32G32SFloat,
+                                        HeapVector<Vec2>(Pixels, Vec2(scenario == 18   ? 6.0f
+                                                                      : scenario >= 11 ? 0.0f
+                                                                                       : .25f,
+                                                                      scenario == 4 ? -1.0f : 1.0f)));
         pass.BindSampledTexture("preblurSignals", sampler, signals->GetDefaultView());
         pass.BindSampledTexture("rawReflection", sampler, reflection->GetDefaultView());
         Dispatch(graph, std::move(pass), Width, Height);
@@ -1257,9 +1352,12 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
         RHIBuffer* diagnosticReadback = validation ? ReadValidation(graph, diagnostics) : nullptr;
         Execute(graph);
         ASSERT_FALSE(HasFatalFailure());
-        const bool  rejected = scenario == 2 || scenario == 3 || scenario == 8 || scenario == 10;
-        const bool  observed = scenario != 4;
-        const float age      = rejected ? 1.0f : oldAge + (observed ? 1.0f : 0.0f);
+        const bool  rejected  = scenario == 2 || scenario == 3 || scenario == 8 || scenario == 10;
+        const bool  observed  = scenario != 4;
+        const float age       = rejected ? 1.0f : oldAge + (observed ? 1.0f : 0.0f);
+        const float glossyAge = scenario == 9 || scenario == 12 || scenario == 17 ? 1.0f
+                              : scenario == 16                                    ? oldAge * .5f + 1.0f
+                                                                                  : age;
         if (validation)
         {
             const HeapVector<Vec4> diagnosticValues = ReadStaticBuffer<Vec4>(diagnosticReadback);
@@ -1271,6 +1369,11 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
         {
             const HeapVector<Vec4> values = ReadStaticBuffer<Vec4>(readback[signal]);
             ASSERT_EQ(values.size(), Pixels);
+            if (scenario == 14)
+            {
+                // Both settings produce exactly the same histories when the camera is stationary.
+                EXPECT_EQ(std::memcmp(values.data(), baseline[13 * 9 + signal].data(), Pixels * sizeof(Vec4)), 0);
+            }
             if (validation && !cubic && !antiLag)
             {
                 EXPECT_EQ(std::memcmp(values.data(), baseline[scenario * 9 + signal].data(), Pixels * sizeof(Vec4)), 0);
@@ -1288,8 +1391,8 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
                 const float newValue = signal == 0 ? .8f : signal == 1 ? .6f : .7f;
                 const float expected = scenario == 5                  ? 10.0f * (1.0f - 1.0f / age)
                                      : (scenario == 7 && signal == 2) ? 0.0f
-                                     : rejected || ((scenario == 9 || scenario == 12) && signal == 2) ? newValue
-                                     : observed ? oldValue + (newValue - oldValue) / age
+                                     : rejected                       ? newValue
+                                     : observed ? oldValue + (newValue - oldValue) / (signal == 2 ? glossyAge : age)
                                                 : oldValue;
                 for (uint32_t component = 0; component < 3; ++component)
                 {
@@ -1313,7 +1416,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalRejectsSliversAndKeepsIndepend
             }
             if (signal == 8)
             {
-                EXPECT_FLOAT_EQ(value.w, scenario == 7 ? 0.0f : scenario == 9 || scenario == 12 ? 1.0f : age);
+                EXPECT_NEAR(value.w, scenario == 7 ? 0.0f : glossyAge, .001f);
             }
         }
     }
@@ -1326,8 +1429,6 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalSearchesNeighboursWhenOnlyNorm
     // texel (3,3), inside its 3x3 but outside the bilinear footprint, matches. Texel (8,4) has no
     // matching neighbour. A foreign identity among the bilinear taps marks a disocclusion and keeps
     // the reset.
-    const char* const  names[]    = {"Sky",    "Bounce",  "Specular",   "FastSky",  "FastBounce", "FastSpecular",
-                                     "Length", "Moments", "Reflection", "Position", "Normal",     "Receiver"};
     const char* const  programs[] = {"GIDenoiseTemporalSP", "GIDenoiseTemporalValidationSP",
                                      "GIDenoiseTemporalValidationBicubicSP", "GIDenoiseTemporalValidationAntiLagSP"};
     constexpr float    oldAge     = 64.0f;
@@ -1368,7 +1469,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalSearchesNeighboursWhenOnlyNorm
             RHITexture* response = Upload(graph, DataFormat::eR32G32B32A32SFloat, HeapVector<Vec4>(Pixels, Vec4(oldAge)));
             pass.BindSampledTexture("previousResponseAge", sampler, response->GetDefaultView());
         }
-        Inputs(pass);
+        DenoiseInputs(pass);
         RHITexture* output[12]{};
         for (uint32_t signal = 0; signal < 12; ++signal)
         {
@@ -1393,14 +1494,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxTemporalSearchesNeighboursWhenOnlyNorm
                 }
                 history = Upload(graph, DataFormat::eR32G32B32A32SFloat, values);
             }
-            const DataFormat format = signal == 2  ? DataFormat::eR16G16B16A16SFloat
-                                    : signal == 10 ? DataFormat::eR16G16SFloat
-                                    : signal == 11 ? DataFormat::eR32G32UInt
-                                                   : DataFormat::eR32G32B32A32SFloat;
-            output[signal]          = Texture(format);
-            pass.BindSampledTexture(NameID(fmt::format("previous{}", names[signal])), sampler, history->GetDefaultView());
-            pass.BindStorageImage(NameID(fmt::format("next{}", names[signal])), output[signal]->GetDefaultView(),
-                                  RDGContentGuarantee::eFullWrite);
+            output[signal] = BindTemporalHistory(pass, signal, history);
         }
         HeapVector<Vec4> current(Pixels * 3);
         for (uint32_t signal = 0; signal < 3; ++signal)
@@ -1517,7 +1611,7 @@ TEST_P(HybridDenoiseIntegrationTest, RelaxSpatialFastClampPreservesColorVariance
             response = Texture(DataFormat::eR32G32B32A32SFloat);
             pass.BindStorageImage("outputResponseAge", response->GetDefaultView(), RDGContentGuarantee::eFullWrite);
         }
-        Inputs(pass);
+        DenoiseInputs(pass);
         pass.BindSampledTexture("preblurSignals", sampler, pyramid->GetDefaultView());
         pass.BindSampledTexture("preblurGuides", sampler, guides->GetDefaultView());
         pass.BindSampledTexture("historyLength", sampler, age->GetDefaultView());
@@ -1596,11 +1690,12 @@ TEST_P(HybridDenoiseIntegrationTest, AntiFireflyLimitsYoungOutliersToMatchingNei
     const float        hotLuma  = .25f * hot.r + .5f * hot.g + .25f * hot.b;
     const Vec4         limited  = hot * (1.5f / hotLuma);
     const float        ages[]   = {2.0f, 64.0f};
-    for (uint32_t variant = 0; variant < 8; ++variant)
+    for (uint32_t variant = 0; variant < 9; ++variant)
     {
-        const bool validation  = (variant & 1u) != 0;
-        const bool antiLag     = (variant & 2u) != 0;
-        const bool antiFirefly = (variant & 4u) != 0;
+        const bool validation   = (variant & 1u) != 0;
+        const bool antiLag      = (variant & 2u) != 0;
+        const bool fixedFirefly = variant == 8;
+        const bool antiFirefly  = (variant & 4u) != 0;
         for (float age : ages)
         {
             SCOPED_TRACE(variant);
@@ -1633,8 +1728,10 @@ TEST_P(HybridDenoiseIntegrationTest, AntiFireflyLimitsYoungOutliersToMatchingNei
                 const float luma  = .25f * color.r + .5f * color.g + .25f * color.b;
                 slow[pixel]       = Vec4(Vec3(color), .6f);
                 // Anti-lag reads sky's own age from its alpha.
-                sky[pixel]  = Vec4(Vec3(color), antiLag ? age : 1.0f);
-                fast[pixel] = Vec4(Vec3(color), luma * luma);
+                sky[pixel] = Vec4(Vec3(color), antiLag ? age : 1.0f);
+                // Confirm the post-repair limiter uses the repaired 1.5 neighbour, even when
+                // the fast histories at that receiver and its neighbours are all dark.
+                fast[pixel] = fixedFirefly && age < 4.0f ? Vec4(0) : Vec4(Vec3(color), luma * luma);
             }
             RHITexture* slowTexture = Upload(graph, DataFormat::eR32G32B32A32SFloat, slow);
             RHITexture* skyTexture  = Upload(graph, DataFormat::eR32G32B32A32SFloat, sky);
@@ -1650,7 +1747,7 @@ TEST_P(HybridDenoiseIntegrationTest, AntiFireflyLimitsYoungOutliersToMatchingNei
             RDGComputePassDesc pass;
             pass.SetShaderProgramName(NameID(fmt::format("GIDenoiseHistoryFix{}{}{}SP", validation ? "Validation" : "",
                                                          antiLag ? "AntiLag" : "", antiFirefly ? "AntiFirefly" : "")));
-            Inputs(pass);
+            DenoiseInputs(pass);
             pass.BindSampledTexture("preblurSignals", sampler, pyramids[0]->GetDefaultView());
             pass.BindSampledTexture("preblurGuides", sampler, pyramids[1]->GetDefaultView());
             pass.BindSampledTexture("historyLength", sampler, ageTexture->GetDefaultView());
@@ -1678,18 +1775,37 @@ TEST_P(HybridDenoiseIntegrationTest, AntiFireflyLimitsYoungOutliersToMatchingNei
                                       RDGContentGuarantee::eFullWrite);
             }
             Dispatch(graph, std::move(pass), Width, Height);
+            if (fixedFirefly)
+            {
+                RDGComputePassDesc bound;
+                bound.SetShaderProgramName("GIDenoiseAntiFireflySP");
+                Inputs(bound);
+                bound.BindSampledTexture("historyLength", sampler, ageTexture->GetDefaultView());
+                bound.BindSampledTexture("reflectionHistory", sampler, ageTexture->GetDefaultView());
+                for (uint32_t signal = 0; signal < 3; ++signal)
+                {
+                    bound.BindSampledTexture(NameID(fmt::format("input{}", names[signal])), sampler,
+                                             outputs[signal]->GetDefaultView());
+                    outputs[signal] = Texture(signal == 2 ? DataFormat::eR16G16B16A16SFloat : DataFormat::eR32G32B32A32SFloat);
+                    bound.BindStorageImage(NameID(fmt::format("output{}", names[signal])), outputs[signal]->GetDefaultView(),
+                                           RDGContentGuarantee::eFullWrite);
+                }
+                Dispatch(graph, std::move(bound), Width, Height);
+            }
             RHIBuffer* readbacks[3] = {ReadColor(graph, outputs[0]), ReadColor(graph, outputs[1]),
                                        ReadColor(graph, outputs[2])};
             Execute(graph);
             ASSERT_FALSE(HasFatalFailure());
-            const bool limit = antiFirefly && age < 4.0f;
+            const bool limit = (antiFirefly || fixedFirefly) && age < 4.0f;
+            const Vec4 expectedLimit =
+                fixedFirefly ? hot * (1.5f / glm::dot(Vec3(hot), Vec3(.2126f, .7152f, .0722f))) : limited;
             for (uint32_t signal = 0; signal < 3; ++signal)
             {
                 SCOPED_TRACE(signal);
                 const HeapVector<Vec4> values = ReadStaticBuffer<Vec4>(readbacks[signal]);
                 // Young outliers fall to the brightest matching neighbour with their hue; the foreign
                 // surface does not widen the bound. Mature texels keep the slow-history clamp.
-                const Vec4 expected[][2] = {{values[outlier], limit ? limited : hot},
+                const Vec4 expected[][2] = {{values[outlier], limit ? expectedLimit : hot},
                                             {values[brighter], Vec4(1.5f, 1.5f, 1.5f, 0)},
                                             {values[ordinary], Vec4(1, 1, 1, 0)},
                                             {values[foreign], Vec4(100, 100, 100, 0)},

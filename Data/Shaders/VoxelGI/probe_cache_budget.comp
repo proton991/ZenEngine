@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define PROBE_CACHE_WORK_ACCESS
+#include "probe_cache.glsl"
+#include "probe_cache_schedule_layout.glsl"
+#include "probe_cache_dispatch.glsl"
+layout(local_size_x = 1) in;
+void main()
+{
+    uint budgetBlocks = ZEN_PROBE_CACHE_RAYS_PER_CHUNK / 64u;
+    uint newProbes    = cacheWork[1];
+    uint newBlocks    = newProbes > budgetBlocks / 4u ? 1u : 4u;
+    uint blocks       = 0u;
+    uint updated      = 0u;
+    for (uint bucket = 0u; bucket < kCacheBuckets; ++bucket)
+    {
+        uint count                         = cacheWork[kCacheHistogram + bucket];
+        uint take                          = bucket == 0u ? count : min(count, (budgetBlocks - min(blocks, budgetBlocks)) / 4u);
+        cacheWork[kCacheAccepted + bucket] = take;
+        cacheWork[kCacheBlockBase + bucket]  = blocks;
+        blocks                              += take * (bucket == 0u ? newBlocks : 4u);
+        updated                             += take;
+    }
+    cacheWork[kCacheNewBlocks] = newBlocks;
+    cacheWork[2]               = updated;
+    cacheWork[3]               = blocks * 64u;
+    ProbeCacheWriteDispatch(blocks);
+}

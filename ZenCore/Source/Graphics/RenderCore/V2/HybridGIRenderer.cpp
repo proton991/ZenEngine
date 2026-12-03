@@ -4,6 +4,7 @@
 #include "Graphics/RenderCore/V2/RenderDevice.h"
 #include "Graphics/RenderCore/V2/RenderScene.h"
 #include "Graphics/RenderCore/V2/RenderConfig.h"
+#include "Graphics/RenderCore/V2/VoxelGISettings.h"
 #include "SceneGraph/Camera.h"
 #include "Graphics/Shared/EnvironmentSampling.h"
 #include "Graphics/Shared/HybridGI.h"
@@ -33,6 +34,12 @@ NameID TraceProgram(const char* base, bool counts, bool field, bool exactGuide =
 {
     return NameID(fmt::format("{}{}{}{}{}SP", base, counts ? "Counts" : "", field ? "Field" : "", young ? "Young" : "",
                               exactGuide ? "Exact" : ""));
+}
+
+Vec4 DenoiseSettings(const VoxelGISettings& settings)
+{
+    return Vec4(float(settings.historyFixFrames), settings.atrousEdgeStrength, float(settings.worldCacheSeedYoungFrames),
+                settings.resolutionScaledHistory ? 1.0f : 0.0f);
 }
 
 RDGTexture DenoiseSignalTexture(RDGResourceManager& resources, NameID name, glm::uvec2 extent, DataFormat format)
@@ -313,14 +320,14 @@ void HybridGIRenderer::BindGuides(RDGPassDescBase& pass) const
     }
 }
 
-void HybridGIRenderer::BindTraceInputs(RDGDispatchPassDesc& pass,
-                                       VoxelGIRenderer&     voxelGI,
-                                       const glm::uvec4&    reuseData,
-                                       bool                 worldField) const
+void HybridGIRenderer::BindTraceInputs(RDGDispatchPassDesc&         pass,
+                                       VoxelGIRenderer&             voxelGI,
+                                       const HybridTraceParameters& reuseData,
+                                       bool                         worldField) const
 {
     BindGuides(pass);
     pass.BindValue("uHybridReuseData", reuseData);
-    if (reuseData.w != 0u)
+    if (reuseData.youngReceiver.y != 0u)
     {
         for (uint32_t texture : {Length, Position, Normal, Receiver, Reflection})
         {
@@ -554,7 +561,12 @@ void HybridGIRenderer::RecordReSTIRResample(VoxelGIRenderer&         voxelGI,
         const char* previousInput = type == 0 ? "GIReservoirPrevious" : "ReflectionReservoirPrevious";
         resample.BindStorageBuffer(input, m_reservoir[m_current][type]);
         resample.BindStorageBuffer(output, m_reservoir[m_current][type]);
-        resample.BindStorageBuffer(previousInput, m_reservoir[1 - m_current][type]);
+        // Temporal reuse is the only reader of the other side. When its shader gate is closed,
+        // bind the reservoir initialized by this frame's trace instead of importing unread history.
+        const bool readPrevious = stage == 0 && m_uniforms.rejection.z > 0.0f
+                               && (type == 0 ? m_uniforms.bounce.y : m_uniforms.reflection.y) != 0u
+                               && (m_uniforms.reservoir.x & (1u << type)) != 0u;
+        resample.BindStorageBuffer(previousInput, m_reservoir[readPrevious ? 1 - m_current : m_current][type]);
     }
     resample.BindSampledTexture("previousPosition", m_sampler, m_history[1 - m_current][Position]->GetDefaultView());
     resample.BindSampledTexture("previousNormal", m_sampler, m_history[1 - m_current][Normal]->GetDefaultView());
@@ -616,22 +628,28 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
                                       RDGTexture rawBounce,
                                       RDGTexture rawSpecular,
                                       RDGTexture rawReflection,
-                                      RDGTexture rawDiffuseDistance)
+                                      RDGTexture rawDiffuseDistance,
+                                      RDGTexture rawSpecularSky)
 {
     RenderGraph*        graph     = m_device->GetCurrentFrameRDG();
     RDGResourceManager* resources = graph->GetResourceManager();
     RDGTexture          pyramids[2];
     const bool          skyLight =
         HasSkyLight(m_recordedSettings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetIndirectSceneUniformData()));
-    const char*        skyVariant = skyLight ? "" : "NoSky";
+    const bool         specularSky = static_cast<bool>(rawSpecularSky);
+    const char*        skyVariant  = skyLight ? "" : "NoSky";
     RDGComputePassDesc preblur;
-    preblur.SetShaderProgramName(skyLight ? "GIDenoisePreblurSP" : "GIDenoisePreblurNoSkySP");
+    preblur.SetShaderProgramName(specularSky ? "GIDenoisePreblurSpecularSkySP"
+                                 : skyLight  ? "GIDenoisePreblurSP"
+                                             : "GIDenoisePreblurNoSkySP");
     preblur.SetPassTag("GIDenoisePreblur");
     BindGuides(preblur);
     preblur.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
     preblur.BindSampledTexture("rawSky", m_sampler, rawSky);
     preblur.BindSampledTexture("rawBounce", m_sampler, rawBounce);
     preblur.BindSampledTexture("rawSpecular", m_sampler, rawSpecular);
+    // Variants without the traced sky never read it, but the descriptor must name a written texture.
+    preblur.BindSampledTexture("rawSpecularSky", m_sampler, specularSky ? rawSpecularSky : rawSpecular);
     preblur.BindSampledTexture("rawReflection", m_sampler, rawReflection);
     preblur.BindSampledTexture("rawDiffuseDistance", m_sampler, rawDiffuseDistance);
     preblur.BindSampledTexture("previousLength", m_sampler, m_history[1 - m_current][Length]->GetDefaultView());
@@ -688,18 +706,21 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
         }
     }
     RDGComputePassDesc temporal;
-    temporal.SetShaderProgramName(NameID(fmt::format("GIDenoiseTemporal{}{}{}{}SP", validation ? "Validation" : "",
-                                                     m_recordedSettings.dataDrivenAntiLag ? "AntiLag" : "",
-                                                     m_recordedSettings.bicubicHistory ? "Bicubic" : "", skyVariant)));
-    // The world-cache seed exists for the default anti-lag, bicubic denoiser without validation images.
-    if (m_recordedSettings.worldCacheSeed && m_recordedSettings.worldRadianceCache && m_worldCache.IsRecorded()
-        && m_recordedSettings.dataDrivenAntiLag && m_recordedSettings.bicubicHistory && !validation)
+    const bool  seed = m_recordedSettings.worldCacheSeed && m_recordedSettings.worldRadianceCache && m_worldCache.IsRecorded();
+    const bool  youngSeed  = seed && m_recordedSettings.worldCacheSeedYoungFrames != 0;
+    const bool  legacySeed = seed && m_recordedSettings.dataDrivenAntiLag && m_recordedSettings.bicubicHistory && !validation;
+    std::string seedVariant;
+    if (youngSeed || legacySeed)
     {
-        temporal.SetShaderProgramName(
-            NameID(fmt::format("GIDenoiseTemporalAntiLagBicubicSeed{}{}SP",
-                               m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32, skyVariant)));
+        seedVariant =
+            fmt::format("{}Seed{}", youngSeed ? "Young" : "", m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32);
         m_worldCache.Bind(temporal);
     }
+    temporal.SetShaderProgramName(NameID(fmt::format(
+        "GIDenoiseTemporal{}{}{}{}{}SP", validation ? "Validation" : "", m_recordedSettings.dataDrivenAntiLag ? "AntiLag" : "",
+        m_recordedSettings.bicubicHistory ? "Bicubic" : "", seedVariant, skyVariant)));
+    const Vec4 tuning = DenoiseSettings(m_recordedSettings);
+    temporal.BindValue("uDenoiseSettings", tuning);
     if (validation)
     {
         temporal.BindStorageImage("temporalValidation", m_denoiserValidation[0], RDGContentGuarantee::eFullWrite);
@@ -738,18 +759,25 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
     }
     Dispatch(std::move(temporal));
 
-    // History fix, then three spatial iterations unless the filter is off. Their inputs and outputs
-    // have the same signal layout.
-    const uint32_t stages = m_recordedSettings.filter ? 4u : 1u;
+    const bool     fixedFirefly = m_recordedSettings.antiFirefly && m_recordedSettings.historyFixedFirefly;
+    const uint32_t historyStage = fixedFirefly ? 1u : 0u;
+    const uint32_t stages       = historyStage + 1u + (m_recordedSettings.filter ? m_recordedSettings.atrousPasses : 0u);
     for (uint32_t stage = 0; stage < stages; ++stage)
     {
         RDGComputePassDesc pass;
-        const NameID tag = stage == 0 ? NameID("GIDenoiseHistoryFix") : NameID(fmt::format("GIDenoiseAtrous{}", stage - 1));
-        pass.SetShaderProgramName(
-            NameID(fmt::format("{}{}{}{}{}SP", tag.CStr(), stage == 0 && validation ? "Validation" : "",
-                               stage == 0 && m_recordedSettings.dataDrivenAntiLag ? "AntiLag" : "",
-                               stage == 0 && m_recordedSettings.antiFirefly ? "AntiFirefly" : "", skyVariant)));
+        const bool         fireflyStage = fixedFirefly && stage == historyStage;
+        const NameID       tag          = stage == 0   ? NameID("GIDenoiseHistoryFix")
+                                        : fireflyStage ? NameID("GIDenoiseAntiFirefly")
+                                                       : NameID(fmt::format("GIDenoiseAtrous{}", stage - historyStage - 1u));
+        pass.SetShaderProgramName(NameID(
+            fmt::format("{}{}{}{}{}SP", tag.CStr(), stage == 0 && validation ? "Validation" : "",
+                        stage == 0 && m_recordedSettings.dataDrivenAntiLag ? "AntiLag" : "",
+                        stage == 0 && m_recordedSettings.antiFirefly && !fixedFirefly ? "AntiFirefly" : "", skyVariant)));
         pass.SetPassTag(tag);
+        if (!fireflyStage)
+        {
+            pass.BindValue("uDenoiseSettings", tuning);
+        }
         BindGuides(pass);
         pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         pass.BindSampledTexture("historyLength", m_sampler, m_history[m_current][Length]->GetDefaultView());
@@ -774,7 +802,7 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
                                         m_history[m_current][texture]->GetDefaultView());
             }
         }
-        else
+        else if (!fireflyStage)
         {
             pass.BindSampledTexture("fastMoments", m_sampler, m_history[m_current][Moments]->GetDefaultView());
         }
@@ -782,14 +810,17 @@ void HybridGIRenderer::RecordDenoiser(RDGTexture rawSky,
         {
             pass.BindSampledTexture(NameID(fmt::format("input{}", signals[signal])), m_sampler, *targets[signal]);
             // Clamp/repair is the slow history consumed next frame. Spatial filtering stays out of that feedback.
-            *targets[signal] =
-                stage == 0 ? resources->ImportTexture(m_history[m_current][signalHistory[signal]])
-                           : DenoiseSignalTexture(*resources, NameID(fmt::format("gi_denoise_{}_{}", stage, signals[signal])),
-                                                  signal == 0 ? skyExtent : m_extent, DataFormat::eR16G16B16A16SFloat);
+            *targets[signal] = stage == historyStage
+                                 ? resources->ImportTexture(m_history[m_current][signalHistory[signal]])
+                                 : DenoiseSignalTexture(
+                                       *resources, NameID(fmt::format("gi_denoise_{}_{}", stage, signals[signal])),
+                                       signal == 0 ? skyExtent : m_extent,
+                                       stage == 0 ? kHistoryFormats[signalHistory[signal]] : DataFormat::eR16G16B16A16SFloat);
             pass.BindStorageImage(NameID(fmt::format("output{}", signals[signal])), *targets[signal],
                                   RDGContentGuarantee::eFullWrite);
-            if (stage == 0)
+            if (stage == historyStage)
             {
+                pass.allowCulling      = false;
                 m_historyFixed[signal] = *targets[signal];
             }
         }
@@ -849,6 +880,29 @@ void HybridGIRenderer::ReconstructOutput(VoxelGIRenderer& voxelGI)
         pass.BindStorageImage("missingReceiver", missing, RDGContentGuarantee::eFullWrite);
         Dispatch(std::move(pass), true);
     }
+}
+
+void HybridGIRenderer::RecordSpecularDifference(VoxelGIRenderer& voxelGI)
+{
+    RDGResourceManager* resources = m_device->GetCurrentFrameRDG()->GetResourceManager();
+    RDGComputePassDesc  pass;
+    pass.SetShaderProgramName("HybridSpecularDifferenceSP");
+    pass.SetPassTag("HybridSpecularDifference");
+    BindHybridReceiverGuides(pass, m_sampler, m_uniforms);
+    pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
+    voxelGI.BindLightingInputs(pass, true);
+    pass.BindSampledTexture("inputSpecular", m_sampler, m_outputSpecular);
+    RDGTextureDesc desc;
+    desc.name                = "hybrid_specular_difference";
+    desc.texFormat.dimension = TextureDimension::e2D;
+    desc.texFormat.width     = m_outputExtent.x;
+    desc.texFormat.height    = m_outputExtent.y;
+    desc.texFormat.depth     = 1;
+    desc.texFormat.format    = DataFormat::eR16G16B16A16SFloat;
+    desc.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
+    m_outputSpecular = resources->CreateTexture(desc);
+    pass.BindStorageImage("outputSpecular", m_outputSpecular, RDGContentGuarantee::eFullWrite);
+    Dispatch(std::move(pass), true);
 }
 
 bool HybridGIRenderer::HasSkyLight(const VoxelGISettings& settings, const SceneUniformData& scene)
@@ -911,6 +965,7 @@ void HybridGIRenderer::StabilizeOutput()
         RDGComputePassDesc pass;
         pass.SetShaderProgramName(skyLight ? "GIDenoiseStabilizeSP" : "GIDenoiseStabilizeNoSkySP");
         pass.SetPassTag("GIDenoiseStabilize");
+        pass.BindValue("uDenoiseSettings", DenoiseSettings(m_recordedSettings));
         HybridGIUniformData uniforms = m_uniforms;
         uniforms.sampling.w          = uniforms.sampling.w != 0 && m_outputHistoryValid ? 1u : 0u;
         BindHybridReceiverGuides(pass, m_sampler, uniforms);
@@ -957,7 +1012,17 @@ void HybridGIRenderer::StabilizeOutput()
 
 bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer& voxelGI)
 {
-    const VoxelGISettings& settings       = voxelGI.GetSettings();
+    const VoxelGISettings& requested = voxelGI.GetSettings();
+    VoxelGISettings        fallback;
+    if (requested.pixelGather)
+    {
+        fallback = requested;
+        SetGIMethod(fallback, GIMethod::PixelReSTIRCache);
+        // Visibility and the tracing tier have already been prepared for this frame.
+        fallback.rayProvider        = requested.rayProvider;
+        fallback.rayTracingPipeline = requested.rayTracingPipeline;
+    }
+    const VoxelGISettings& cacheSettings  = requested.pixelGather && !voxelGI.UsesRayTracingPipeline() ? fallback : requested;
     const bool             reflections    = voxelGI.UsesReflections();
     const uint32_t         hardwareMask   = voxelGI.GetHardwareFeatureMask();
     const bool             field          = voxelGI.UsesFieldTraversal();
@@ -976,8 +1041,8 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
     {
         LOGE("Hybrid ray-count capture requires two correctly sized buffers");
     }
-    const bool       reference      = settings.referenceSamples != 0;
-    const bool       probeRequested = settings.screenProbeGI && !reference && !countRequested
+    const bool       reference      = cacheSettings.referenceSamples != 0;
+    const bool       probeRequested = cacheSettings.screenProbeGI && !reference && !countRequested
                                    && (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal());
     const glm::uvec2 outputExtent(view.width, view.height);
     // World-space transport survives camera cuts and screen-history resets. Reset it when its traced representation
@@ -985,23 +1050,27 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
     const bool hardwareProbes     = probeRequested && voxelGI.UsesRayTracingPipeline();
     const bool environmentChanged = hardwareProbes ? m_environmentTexture != m_scene->GetEnvironmentTextureRevision()
                                                    : m_environment != m_scene->GetEnvironmentRevision();
-    const bool worldReset         = environmentChanged || settings.environmentLighting != m_previousSettings.environmentLighting
-                                 || settings.worldCacheFeedback != m_previousSettings.worldCacheFeedback
-                                 || settings.rayProvider != m_previousSettings.rayProvider
-                                 || settings.rayTracingPipeline != m_previousSettings.rayTracingPipeline
-                                 || settings.normalBiasVoxels != m_previousSettings.normalBiasVoxels
-                                 || settings.fieldResolution != m_previousSettings.fieldResolution
-                                 || m_previousHardwareMask != hardwareMask || m_previousVisibility != visibility;
-    const bool cacheRequested     = !reference && (settings.worldRadianceCache || probeRequested);
-    const bool cacheReady =
-        countValid && m_prepared && cacheRequested && m_worldCache.Prepare(voxelGI, *m_scene, outputExtent, worldReset);
+    const bool worldReset = environmentChanged || cacheSettings.environmentLighting != m_previousSettings.environmentLighting
+                         || cacheSettings.worldCacheFeedback != m_previousSettings.worldCacheFeedback
+                         || cacheSettings.rayProvider != m_previousSettings.rayProvider
+                         || cacheSettings.rayTracingPipeline != m_previousSettings.rayTracingPipeline
+                         || cacheSettings.normalBiasVoxels != m_previousSettings.normalBiasVoxels
+                         || cacheSettings.fieldResolution != m_previousSettings.fieldResolution
+                         || m_previousHardwareMask != hardwareMask || m_previousVisibility != visibility;
+    const bool cacheRequested = !reference && (cacheSettings.worldRadianceCache || probeRequested);
+    const bool cacheReady     = countValid && m_prepared && cacheRequested
+                             && m_worldCache.Prepare(voxelGI, cacheSettings, *m_scene, outputExtent, worldReset,
+                                                     m_screenProbes.GetRadianceCacheBytes());
     if (!cacheReady)
     {
         m_worldCache.Destroy();
     }
+    const VoxelGISettings& settings = requested.pixelGather && !cacheReady ? fallback : cacheSettings;
+    const bool refine = settings.probeCacheRefine && settings.probeRadianceCache != VoxelGISettings::ProbeRadianceCache::Off
+                     && hardwareProbes && settings.specularOcclusion && settings.temporal && reflections;
     const bool probes = probeRequested && cacheReady
                      && m_screenProbes.Prepare(outputExtent, settings.specularOcclusion, voxelGI.UsesRayTracingPipeline(),
-                                               settings.temporal);
+                                               settings.temporal, refine);
     if (!probes && m_probePath)
     {
         m_screenProbes.Destroy();
@@ -1036,15 +1105,17 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
         HasSkyLight(settings, *reinterpret_cast<const SceneUniformData*>(m_scene->GetIndirectSceneUniformData()));
     // The qualified no-environment path has no learned guide and uses 8x8 groups.
     const bool noGuide = !countRequested && !m_deterministicGuideCapture && !skyLight;
-    const bool ready   = countValid && m_prepared
-                      && (probes
-                          || (PrepareHistory(m_extent.x, m_extent.y, reflections, reference, restirMask, relax, skyLight,
-                                             !noGuide, settings.dataDrivenAntiLag)
-                              && PrepareOutputHistory(relax && settings.temporal && settings.filter, skyLight)));
-    m_failureReason    = ready       ? nullptr
-                       : !countValid ? "ray-count capture buffers are missing or mis-sized"
-                       : !m_prepared ? "the view's receivers were not prepared"
-                                     : "GI history allocation failed";
+    // Reflection reservoir reuse replaces the traced hit radiance, so the escaped environment travels separately.
+    const bool specularSky = settings.tracedSpecularSky && relax && skyLight && (restirMask & 2u) != 0;
+    const bool ready       = countValid && m_prepared
+                          && (probes
+                              || (PrepareHistory(m_extent.x, m_extent.y, reflections, reference, restirMask, relax, skyLight,
+                                                 !noGuide, settings.dataDrivenAntiLag)
+                                  && PrepareOutputHistory(relax && settings.temporal && settings.filter, skyLight)));
+    m_failureReason        = ready       ? nullptr
+                           : !countValid ? "ray-count capture buffers are missing or mis-sized"
+                           : !m_prepared ? "the view's receivers were not prepared"
+                                         : "GI history allocation failed";
     if (ready)
     {
         const bool hadValidHistory = m_valid;
@@ -1065,10 +1136,26 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
         {
             InvalidateHistory("camera_cut_or_projection");
         }
-        else if (settings.dataDrivenAntiLag != m_previousSettings.dataDrivenAntiLag
+        else if (settings.pixelGather != m_previousSettings.pixelGather
+                 || settings.dataDrivenAntiLag != m_previousSettings.dataDrivenAntiLag
+                 || settings.historyFixFrames != m_previousSettings.historyFixFrames
+                 || settings.historyFixedFirefly != m_previousSettings.historyFixedFirefly
+                 || settings.tracedSpecularSky != m_previousSettings.tracedSpecularSky
+                 || settings.worldCacheSeed != m_previousSettings.worldCacheSeed
+                 || settings.worldCacheSeedYoungFrames != m_previousSettings.worldCacheSeedYoungFrames
+                 || settings.resolutionScaledHistory != m_previousSettings.resolutionScaledHistory
+                 || settings.continuousReflectionReprojection != m_previousSettings.continuousReflectionReprojection
                  || settings.bicubicHistory != m_previousSettings.bicubicHistory
                  || settings.footprintReceivers != m_previousSettings.footprintReceivers
                  || settings.youngReceiverSamples != m_previousSettings.youngReceiverSamples
+                 || settings.youngReceiverAge != m_previousSettings.youngReceiverAge
+                 || settings.youngReceiverSampleCount != m_previousSettings.youngReceiverSampleCount
+                 || settings.rayIntensityScale != m_previousSettings.rayIntensityScale
+                 || settings.rayIntensityFallback != m_previousSettings.rayIntensityFallback
+                 || settings.reservoirWeightLimit != m_previousSettings.reservoirWeightLimit
+                 || settings.worldCacheSecondarySpecular != m_previousSettings.worldCacheSecondarySpecular
+                 || settings.diffuseTemporalM != m_previousSettings.diffuseTemporalM
+                 || settings.reflectionTemporalM != m_previousSettings.reflectionTemporalM
                  || settings.radianceCache != m_previousSettings.radianceCache
                  || settings.nativeProbeBenchmark != m_previousSettings.nativeProbeBenchmark
                  || settings.worldRadianceCache != m_previousSettings.worldRadianceCache
@@ -1077,7 +1164,29 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                  || (relax && reflections != m_previousReflections)
                  || settings.referenceSamples != m_previousSettings.referenceSamples
                  || settings.referenceTileStride != m_previousSettings.referenceTileStride
+                 || settings.probeCacheRefine != m_previousSettings.probeCacheRefine
+                 || settings.probeCachePrefetch != m_previousSettings.probeCachePrefetch
+                 || settings.probeCacheMatureMix != m_previousSettings.probeCacheMatureMix
+                 || settings.probeRadianceCache != m_previousSettings.probeRadianceCache
                  || settings.probeSamplingPattern != m_previousSettings.probeSamplingPattern
+                 || settings.probePlacement != m_previousSettings.probePlacement
+                 || settings.probeJitterIndex != m_previousSettings.probeJitterIndex
+                 || settings.probeNearField != m_previousSettings.probeNearField
+                 || settings.nearFieldSpacing != m_previousSettings.nearFieldSpacing
+                 || settings.probeSpatialFilter != m_previousSettings.probeSpatialFilter
+                 || settings.probeGatherDiagnostic != m_previousSettings.probeGatherDiagnostic
+                 || settings.probeAnchorOwnership != m_previousSettings.probeAnchorOwnership
+                 || settings.probeFilterAnchors != m_previousSettings.probeFilterAnchors
+                 || settings.probeStillRecenter != m_previousSettings.probeStillRecenter
+                 || settings.probeGatherSlope != m_previousSettings.probeGatherSlope
+                 || settings.probeAnchorPersist != m_previousSettings.probeAnchorPersist
+                 || settings.probeGatherDedupe != m_previousSettings.probeGatherDedupe
+                 || settings.probeAdaptive != m_previousSettings.probeAdaptive
+                 || settings.probeStableAnchors != m_previousSettings.probeStableAnchors
+                 || settings.probeFilterDirect != m_previousSettings.probeFilterDirect
+                 || settings.probeFilterFast != m_previousSettings.probeFilterFast
+                 || settings.probeStableGather != m_previousSettings.probeStableGather
+                 || settings.probeAnchorRamp != m_previousSettings.probeAnchorRamp
                  || settings.glossySurfaceHistory != m_previousSettings.glossySurfaceHistory
                  || settings.roughFootprintHistory != m_previousSettings.roughFootprintHistory
                  || settings.samplingPhase != m_previousSettings.samplingPhase || settings.samples != m_previousSettings.samples
@@ -1122,7 +1231,8 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
             reflections != m_previousReflections || radianceReset || (hardwareReflection && tracedLightingChanged);
         m_uniforms.bounce     = glm::uvec4(1u, m_valid && !bounceReset ? 1u : 0u, 0u,
                                            !relax && radianceSteps == 1 && !missingPrevious && !hardwareBounce ? 1u : 0u);
-        m_uniforms.reflection = glm::uvec4(reflections ? 1u : 0u, m_valid && !reflectionReset ? 1u : 0u, 0u,
+        m_uniforms.reflection = glm::uvec4(reflections ? 1u : 0u, m_valid && !reflectionReset ? 1u : 0u,
+                                           settings.continuousReflectionReprojection ? 1u : 0u,
                                            !relax && radianceSteps == 1 && !missingPrevious && !hardwareReflection ? 1u : 0u);
         const bool hardwareTrace = voxelGI.UsesHardwareQueries();
         // Only geometry-dependent weights survive an unchanged receiver image.
@@ -1130,10 +1240,8 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
         const bool unchangedReceivers = m_valid && m_recordedProjectionView == m_uniforms.previousProjectionView
                                      && m_geometry == m_scene->GetGeometryRevision()
                                      && m_surface == m_scene->GetSurfaceRevision();
-        // w: accepted-frame threshold below which receivers take extra diffuse samples (0 disables).
-        const glm::uvec4 reuseData(0u, 0u, 0u, relax && settings.youngReceiverSamples && !countRequested ? 4u : 0u);
-        m_recordedSettings   = settings;
-        m_recordedVisibility = visibility;
+        m_recordedSettings            = settings;
+        m_recordedVisibility          = visibility;
         // Keep the tile and 64-frame proposal schedules aligned while changing the random scramble.
         m_uniforms.sampling =
             glm::uvec4(m_frame + 1024u * settings.samplingPhase, reference ? settings.referenceSamples : settings.samples,
@@ -1150,11 +1258,11 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                                      settings.temporal || settings.referenceSamples != 0 ? 1.0f : 0.0f,
                                      settings.referenceSamples != 0 ? 1.0f : 0.0f);
         m_uniforms.resolution = glm::uvec4(view.width, view.height, divisor, unchangedReceivers ? 1u : 0u);
-        m_uniforms.reservoir  = glm::uvec4(restirMask, 4u, 20u, relax ? 1u : 0u);
+        m_uniforms.reservoir = glm::uvec4(restirMask, settings.diffuseTemporalM, settings.reflectionTemporalM, relax ? 1u : 0u);
         PrepareGuides();
         if (cacheReady)
         {
-            m_worldCache.Record(voxelGI, *m_scene, m_uniforms, m_sampler);
+            m_worldCache.Record(voxelGI, settings, *m_scene, m_uniforms, m_sampler);
         }
         if (probes)
         {
@@ -1250,9 +1358,16 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                 distanceDesc.texFormat.width = distanceDesc.texFormat.height = 1;
             }
             const RDGTexture rawDiffuseDistance = resources->CreateTexture(distanceDesc);
-            m_recordedGuideWritten              = !noGuide;
-            const glm::uvec2 guideGroups        = (m_extent + glm::uvec2(kGuideTile - 1)) / kGuideTile;
-            const bool       pipelineTrace      = voxelGI.UsesRayTracingPipeline();
+            RDGTextureDesc   specularSkyDesc    = desc;
+            specularSkyDesc.name                = "hybrid_raw_specular_sky";
+            if (!specularSky)
+            {
+                specularSkyDesc.texFormat.width = specularSkyDesc.texFormat.height = 1;
+            }
+            const RDGTexture rawSpecularSky = resources->CreateTexture(specularSkyDesc);
+            m_recordedGuideWritten          = !noGuide;
+            const glm::uvec2 guideGroups    = (m_extent + glm::uvec2(kGuideTile - 1)) / kGuideTile;
+            const bool       pipelineTrace  = voxelGI.UsesRayTracingPipeline();
             RDGBuffer        guidePooled;
             RDGBuffer        guideLearning;
             if (pipelineTrace && !noGuide)
@@ -1290,11 +1405,22 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
             RDGRayTracingPassDesc traceRays;
             RDGDispatchPassDesc&  trace =
                 pipelineTrace ? static_cast<RDGDispatchPassDesc&>(traceRays) : static_cast<RDGDispatchPassDesc&>(traceCompute);
+            const bool            worldTrace = m_worldCache.IsRecorded() && !countRequested;
+            HybridTraceParameters reuseData;
+            if (worldTrace && pipelineTrace && !reference)
+            {
+                reuseData.intensityLimits = Vec2(settings.rayIntensityScale, settings.rayIntensityFallback);
+            }
+            reuseData.youngReceiver = glm::uvec2(
+                settings.youngReceiverSampleCount == 0 ? 2u * settings.samples
+                                                       : std::max(settings.samples, settings.youngReceiverSampleCount),
+                relax && settings.youngReceiverSamples && !countRequested ? settings.youngReceiverAge : 0u);
             ReSTIRUniformData restirData;
             restirData.options = glm::uvec4(settings.restirSpatial ? 1u : 0u, (restirMask & 2u) != 0 ? 1u : 0u,
-                                            (restirMask & 1u) != 0 ? 1u : 0u, 0u);
-            restirData.spatial = glm::uvec4(std::clamp(settings.restirSpatialSamples, 1u, 4u),
-                                            settings.restirSpatialVisibility ? 1u : 0u, 0u, 0u);
+                                            (restirMask & 1u) != 0 ? 1u : 0u, specularSky ? 1u : 0u);
+            restirData.spatial =
+                glm::uvec2(std::clamp(settings.restirSpatialSamples, 1u, 4u), settings.restirSpatialVisibility ? 1u : 0u);
+            restirData.weightLimit = settings.reservoirWeightLimit;
             if (restir && !m_restirLobeInitialized)
             {
                 RDGComputePassDesc integral;
@@ -1310,26 +1436,29 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                 pipelineTrace
                     ? TraceProgram(noGuide ? (restir ? "HybridTraceReSTIRNoGuidePipeline" : "HybridTraceNoGuidePipeline")
                                            : (restir ? "HybridTraceReSTIRPipeline" : "HybridTracePipeline"),
-                                   countRequested, false, m_deterministicGuideCapture, reuseData.w != 0u)
+                                   countRequested, false, m_deterministicGuideCapture, reuseData.youngReceiver.y != 0u)
                     : TraceProgram(noGuide         ? (restir          ? "HybridTraceReSTIRHardwareNoGuide"
                                                       : hardwareTrace ? "HybridTraceHardwareNoGuide"
                                                                       : "HybridTraceNoGuide")
                                    : restir        ? "HybridTraceReSTIRHardware"
                                    : hardwareTrace ? "HybridTraceHardware"
                                                    : "HybridTrace",
-                                   countRequested, field, m_deterministicGuideCapture, reuseData.w != 0u));
+                                   countRequested, field, m_deterministicGuideCapture, reuseData.youngReceiver.y != 0u));
             trace.SetPassTag("HybridTrace");
-            const bool worldTrace = m_worldCache.IsRecorded() && !countRequested;
             if (worldTrace)
             {
-                trace.SetShaderProgramName(NameID(fmt::format("WorldCacheTrace{}{}{}{}{}SP",
-                                                              field    ? "Field"
-                                                              : restir ? "ReSTIR"
-                                                                       : "",
-                                                              noGuide ? "NoGuide" : "", reuseData.w != 0u ? "Young" : "",
-                                                              m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32,
-                                                              m_deterministicGuideCapture ? "Exact" : "")));
+                trace.SetShaderProgramName(NameID(fmt::format(
+                    "WorldCacheTrace{}{}{}{}{}SP",
+                    field    ? "Field"
+                    : restir ? "ReSTIR"
+                             : "",
+                    noGuide ? "NoGuide" : "", reuseData.youngReceiver.y != 0u ? "Young" : "",
+                    m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32, m_deterministicGuideCapture ? "Exact" : "")));
                 m_worldCache.Bind(trace);
+                if (pipelineTrace)
+                {
+                    voxelGI.BindSecondaryBRDF(trace);
+                }
             }
             else if (m_cacheCapacity != 0 && settings.radianceCache)
             {
@@ -1340,7 +1469,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                                                               countRequested ? ""
                                                               : noGuide      ? "NoGuide"
                                                                              : "",
-                                                              reuseData.w != 0u ? "Young" : "",
+                                                              reuseData.youngReceiver.y != 0u ? "Young" : "",
                                                               m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32,
                                                               m_deterministicGuideCapture ? "Exact" : "")));
                 BindRadianceCache(trace);
@@ -1353,6 +1482,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                                         RDGContentGuarantee::eFullWrite);
                 trace.BindValue("uReSTIRData", restirData);
                 trace.BindSampledTexture("restirLobeIntegral", m_sampler, m_restirLobeIntegral->GetDefaultView());
+                trace.BindStorageImage("rawSpecularSky", rawSpecularSky, RDGContentGuarantee::eFullWrite);
             }
             trace.BindStorageImage("rawSpecular", rawSpecular, RDGContentGuarantee::eFullWrite);
             trace.BindStorageImage("rawDiffuseDistance", rawDiffuseDistance, RDGContentGuarantee::eFullWrite);
@@ -1445,7 +1575,8 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
 
             if (relax)
             {
-                RecordDenoiser(rawSky, rawBounce, rawSpecular, rawReflection, rawDiffuseDistance);
+                RecordDenoiser(rawSky, rawBounce, rawSpecular, rawReflection, rawDiffuseDistance,
+                               specularSky ? rawSpecularSky : RDGTexture{});
             }
             else
             {
@@ -1476,6 +1607,10 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
             }
             ReconstructOutput(voxelGI);
             StabilizeOutput();
+            if (specularSky)
+            {
+                RecordSpecularDifference(voxelGI);
+            }
             if (m_captureOutput != nullptr && m_captureReadback != nullptr)
             {
                 RDGComputePassDesc capture;
@@ -1608,16 +1743,19 @@ DebugOutputDescription HybridGIRenderer::BuildDebugView(const RenderView& view, 
             description.height         = m_outputExtent.y;
             description.faceCount      = 5;
             description.format         = DataFormat::eR16G16B16A16SFloat;
-            description.interpretation = "Gathered probe irradiance/pi; faces sky, reflection and bounce; Reinhard display. "
+            description.interpretation = "Probe irradiance/pi, before (raw) or after (output) the pixel history; faces sky, "
+                                         "reflection and bounce; Reinhard display. "
                                          "Face 3 shows probe age from 0 to 256 frames. Face 4 marks uncovered receivers white.";
             DebugVisualizationData data;
             // Face 3 shows the age the gather stores in its bounce output's alpha.
             data.selection.x         = selection.face >= 3 ? selection.face - 2u : 0u;
             RDGGraphicsPassDesc pass = MakeDebugVisualizationPass(view, "WorldCacheDisplaySP", data);
+            // Raw GI shows the gather before the pixel history; output GI shows the history's result.
+            const bool raw = selection.output == DebugOutput::eGIRawSky;
             pass.BindSampledTexture("worldIrradiance", m_sampler,
                                     selection.face == 1   ? m_outputSpecular
-                                    : selection.face >= 2 ? m_outputBounce
-                                                          : m_outputSky);
+                                    : selection.face >= 2 ? (raw ? m_rawBounce : m_outputBounce)
+                                                          : (raw ? m_rawSky : m_outputSky));
             AddDebugVisualizationPass(*m_device->GetCurrentFrameRDG(), std::move(pass));
         }
     }

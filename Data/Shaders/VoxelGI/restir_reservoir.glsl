@@ -106,10 +106,14 @@ void GIStream(inout GIReservoir result, GIReservoir candidate, float weight, uin
     result.weight  = sum;
     result.count  += count;
 }
-void GIFinalize(inout GIReservoir r, float target)
+void GIFinalize(inout GIReservoir r, float target, float weightLimit)
 {
     r.weight = r.count > 0u && target > 0.0 ? r.weight / (float(r.count) * target) : 0.0;
     r.weight = isnan(r.weight) || isinf(r.weight) ? 0.0 : r.weight;
-    r.count  = min(r.count, 127u);
+    if (weightLimit > 0.0)
+    {
+        r.weight = min(r.weight, weightLimit);
+    }
+    r.count = min(r.count, 127u);
 }
 #endif

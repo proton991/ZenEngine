@@ -1,5 +1,6 @@
 #include "gi_denoise_common.glsl"
-#ifdef DENOISE_WORLD_SEED
+#include "gi_denoise_settings.glsl"
+#if defined(DENOISE_WORLD_SEED) || defined(DENOISE_WEIGHTED_SEED)
 #    include "world_cache.glsl"
 #    define DENOISE_SEED_FRAMES 4.0
 #endif
@@ -38,7 +39,7 @@ layout(set = 1, binding = 44, rgba32f) uniform writeonly image2DArray temporalVa
 
 #ifdef DENOISE_ANTILAG
 layout(set = 1, binding = 45) uniform sampler2D previousResponseAge;
-vec3 responseAge = vec3(0);
+vec2 responseAge = vec2(0);
 #endif
 
 GIDenoiseGuide PreviousGuide(ivec2 p)
@@ -58,6 +59,28 @@ vec3 PreviousView(vec3 position)
     vec3 direction =
         sceneUbo.viewPosition.w < 0.5 ? hybrid.previousViewDirection.xyz : hybrid.previousViewPosition.xyz - position;
     return direction / max(length(direction), 1e-20);
+}
+
+// The disparity is measured in GI texels in the previous image, so a rotation about
+// a perspective eye doesn't cause a shift. On a miss, the vanishing point bounds the
+// disparity of any hit along the view ray. Orthographic rays have no vanishing point;
+// use the receiver's camera distance as the reference depth for a change of direction.
+float VirtualHitShare(GIDenoiseGuide center, vec3 view, float distance, vec4 virtualClip)
+{
+    vec4 surfaceClip = hybrid.previousProjectionView * vec4(center.position, 1);
+    if (distance <= 0.0)
+    {
+        vec4 proxy = sceneUbo.viewPosition.w >= 0.5 ? vec4(-view, 0)
+                   : vec4(center.position - view * max(1.0, length(center.position - sceneUbo.viewPosition.xyz)), 1);
+        virtualClip = hybrid.previousProjectionView * proxy;
+    }
+    float share = 1.0;
+    if (surfaceClip.w > 0.0 && virtualClip.w > 0.0)
+    {
+        vec2 scale = vec2(hybrid.resolution.xy) * (0.5 / float(max(hybrid.resolution.z, 1u)));
+        share = smoothstep(0.0, 1.0, length((virtualClip.xy / virtualClip.w - surfaceClip.xy / surfaceClip.w) * scale));
+    }
+    return share;
 }
 
 #ifdef DENOISE_BICUBIC
@@ -128,6 +151,86 @@ vec4 CubicHistory(sampler2D history, vec2 pixel)
 
 #endif
 
+#ifdef DENOISE_WEIGHTED_SEED
+#    include "world_cache_weighted_seed.glsl"
+
+vec3 SeedYoungBounce(ivec2 p, GIDenoiseGuide center, vec3 observed, float age)
+{
+    vec3  seed;
+    float confidence = WorldWeightedSeed(center.position, center.geometric, center.normal, seed);
+    float prior      = confidence * (1.0 - age / denoise.seedYoungFrames);
+    float blend      = prior / (1.0 + prior);
+    float localLuma  = max(HybridLuminance(observed), 0.0);
+    float seedLuma   = max(HybridLuminance(seed), 0.0);
+    if (blend > 0.0 && seedLuma != localLuma)
+    {
+        // One cache record covers many wall receivers. Bound its influence with their independent
+        // current-frame traces, before the prior enters either fast or slow history.
+        vec2 bounds = vec2(localLuma);
+        for (int y = -1; y <= 1; ++y)
+        {
+            for (int x = -1; x <= 1; ++x)
+            {
+                ivec2 q = p + ivec2(x, y);
+                if ((x != 0 || y != 0) && HybridInView(q))
+                {
+                    vec4 tap = texelFetch(preblurSignals, ivec3(q, 1), 0);
+                    if (tap.a >= 0.0 && DenoiseHistoryRejection(center, DenoiseGuide(q), false) == 0.0)
+                    {
+                        float luma = max(HybridLuminance(tap.rgb), 0.0);
+                        bounds     = vec2(min(bounds.x, luma), max(bounds.y, luma));
+                    }
+                }
+            }
+        }
+        // Shorten the blend along the original RGB segment. This works for black seeds, too.
+        blend *= (clamp(seedLuma, bounds.x, bounds.y) - localLuma) / (seedLuma - localLuma);
+    }
+    return mix(observed, seed, blend);
+}
+#endif
+
+struct GlossyHistory
+{
+    vec3  slow;
+    vec4  fast;
+    float age;
+    float support;
+};
+
+void AddGlossyTap(inout GlossyHistory history, ivec2 q, float weight)
+{
+    history.slow += texelFetch(previousSpecular, q, 0).rgb * weight;
+    history.fast += texelFetch(previousFastSpecular, q, 0) * weight;
+#ifdef DENOISE_ANTILAG
+    history.age += texelFetch(previousResponseAge, q, 0).z * weight;
+#else
+    history.age += texelFetch(previousReflection, q, 0).w * weight;
+#endif
+    history.support += weight;
+}
+
+bool ResolveGlossyHistory(inout GlossyHistory history, GIDenoiseGuide center, vec2 pixel, bool parallax,
+                          vec3 virtualPosition, float distance, vec3 view)
+{
+    bool cubic = false;
+    if (history.support >= 0.01)
+    {
+        history.slow /= history.support;
+        history.fast /= history.support;
+        history.age  /= history.support;
+#ifdef DENOISE_BICUBIC
+        cubic = CubicFootprint(center, pixel, true, parallax, virtualPosition, distance, view);
+        if (cubic)
+        {
+            history.slow = CubicHistory(previousSpecular, pixel).rgb;
+            history.fast = CubicHistory(previousFastSpecular, pixel);
+        }
+#endif
+    }
+    return cubic;
+}
+
 vec4 UpdateFast(vec3 current, vec4 previous, float age)
 {
     float luminance = HybridLuminance(current);
@@ -156,6 +259,8 @@ void main()
     vec3 weights      = vec3(0);
     vec4 oldSky = vec4(0), oldBounce = vec4(0), oldSpecular = vec4(0);
     vec4 fastSky = vec4(0), fastBounce = vec4(0), fastSpecular = vec4(0);
+    GlossyHistory anchored = GlossyHistory(vec3(0), vec4(0), 0.0, 0.0);
+    GlossyHistory virtualHit = anchored;
     vec4 moments = vec4(0);
     vec2 reasons = vec2(historyValid ? 2.0 : 1.0);
     // A bilinear tap on another surface (identity or plane rejection) marks a disocclusion.
@@ -192,9 +297,16 @@ void main()
     }
     vec3 virtualPosition  = center.position - view * distance;
     vec4 clip             = hybrid.previousProjectionView * vec4(virtualPosition, 1);
-    bool reflectedHistory = historyValid && hybrid.reflection.x != 0u && (!parallax || (distance > 0.0 && clip.w > 0.0));
+    bool reflectedHistory = historyValid && hybrid.reflection.x != 0u;
+    float virtualShare = parallax ? 1.0 : 0.0;
+    if (reflectedHistory && parallax && hybrid.reflection.z != 0u)
+    {
+        virtualShare = VirtualHitShare(center, view, distance, clip);
+    }
+    bool anchorHistory = reflectedHistory && virtualShare < 1.0;
+    bool virtualHistory = reflectedHistory && virtualShare > 0.0 && distance > 0.0 && clip.w > 0.0;
     vec2 reflectionPixel  = surfacePixel;
-    if (parallax && reflectedHistory)
+    if (virtualHistory)
     {
         float divisor   = float(max(hybrid.resolution.z, 1u));
         reflectionPixel = ((clip.xy / clip.w * 0.5 + 0.5) * vec2(hybrid.resolution.xy) - 0.5 - floor(divisor * 0.5)) / divisor;
@@ -219,7 +331,7 @@ void main()
                     bool  lobe =
                         dot(PreviousView(oldGuide.position), view) >= mix(0.9995, 0.9, center.roughness * center.roughness);
                     reflectionRejected = !lobe && reflectionRejected == 0.0 ? 8.0 : reflectionRejected;
-                    if (reflectedHistory && !parallax)
+                    if (anchorHistory)
                     {
                         reasons.y = reflectionRejected > 0.0 ? reflectionRejected : reasons.y;
                     }
@@ -244,15 +356,9 @@ void main()
                             moments.zw    += texelFetch(previousMoments, q, 0).zw * w;
                             ages.z        += texelFetch(previousLength, q, 0).y * w;
                             weights.z     += w;
-                            if (reflectedHistory && !parallax)
+                            if (anchorHistory)
                             {
-                                oldSpecular.rgb += texelFetch(previousSpecular, q, 0).rgb * w;
-                                fastSpecular    += texelFetch(previousFastSpecular, q, 0) * w;
-#ifdef DENOISE_ANTILAG
-                                responseAge.z += texelFetch(previousResponseAge, q, 0).z * w;
-#endif
-                                ages.y    += texelFetch(previousReflection, q, 0).w * w;
-                                weights.y += w;
+                                AddGlossyTap(anchored, q, w);
                             }
                         }
                     }
@@ -268,7 +374,7 @@ void main()
     ivec2 nearest          = ivec2(floor(surfacePixel + 0.5));
     bool  diffuseSearch    = weights.x < 0.01;
     bool  visibilitySearch = weights.z < 0.01;
-    bool  reflectionSearch = reflectedHistory && !parallax && weights.y < 0.01;
+    bool  reflectionSearch = anchorHistory && anchored.support < 0.01;
     if (historyValid && !foreign && HybridInView(nearest) && (diffuseSearch || visibilitySearch || reflectionSearch))
     {
         for (int y = -1; y <= 1; ++y)
@@ -310,13 +416,7 @@ void main()
                             }
                             if (reflectionSearch)
                             {
-                                oldSpecular.rgb += texelFetch(previousSpecular, q, 0).rgb;
-                                fastSpecular    += texelFetch(previousFastSpecular, q, 0);
-#ifdef DENOISE_ANTILAG
-                                responseAge.z += texelFetch(previousResponseAge, q, 0).z;
-#endif
-                                ages.y    += texelFetch(previousReflection, q, 0).w;
-                                weights.y += 1.0;
+                                AddGlossyTap(anchored, q, 1.0);
                             }
                         }
                     }
@@ -324,11 +424,11 @@ void main()
             }
         }
 #ifdef DENOISE_VALIDATION
-        searched = bvec3(diffuseSearch && weights.x >= 0.01, reflectionSearch && weights.y >= 0.01,
+        searched = bvec3(diffuseSearch && weights.x >= 0.01, reflectionSearch && anchored.support >= 0.01,
                          visibilitySearch && weights.z >= 0.01);
 #endif
     }
-    if (reflectedHistory && parallax)
+    if (virtualHistory)
     {
         ivec2 base     = ivec2(floor(reflectionPixel));
         vec2  fraction = fract(reflectionPixel);
@@ -351,13 +451,7 @@ void main()
                     reasons.y                    = rejected > 0.0 ? rejected : reasons.y;
                     if (rejected == 0.0)
                     {
-                        oldSpecular.rgb += texelFetch(previousSpecular, q, 0).rgb * w;
-                        fastSpecular    += texelFetch(previousFastSpecular, q, 0) * w;
-#ifdef DENOISE_ANTILAG
-                        responseAge.z += texelFetch(previousResponseAge, q, 0).z * w;
-#endif
-                        ages.y    += oldReflection.w * w;
-                        weights.y += w;
+                        AddGlossyTap(virtualHit, q, w);
                     }
                 }
             }
@@ -370,42 +464,44 @@ void main()
         moments.xy                                = vec2(0);
         ages.x = weights.x = 0.0;
     }
-    if (weights.y < 0.01)
-    {
-        oldSpecular.rgb = vec3(0);
-        fastSpecular    = vec4(0);
-        ages.y = weights.y = 0.0;
-    }
     if (weights.z < 0.01)
     {
         oldSpecular.a = 0.0;
         moments.zw    = vec2(0);
         ages.z = weights.z = 0.0;
     }
-    ages /= max(weights, vec3(1e-20));
+    ages.xz /= max(weights.xz, vec2(1e-20));
 #ifdef DENOISE_ANTILAG
-    responseAge /= max(vec3(weights.x, weights.x, weights.y), vec3(1e-20));
-    responseAge  = mix(vec3(0), responseAge, greaterThanEqual(vec3(weights.x, weights.x, weights.y), vec3(0.01)));
-    ages.x       = responseAge.y;
-    ages.y       = responseAge.z;
+    responseAge = weights.x >= 0.01 ? responseAge / weights.x : vec2(0);
+    ages.x      = responseAge.y;
 #endif
     oldSky       /= max(weights.x, 1e-20);
     oldBounce    /= max(weights.x, 1e-20);
     fastSky      /= max(weights.x, 1e-20);
     fastBounce   /= max(weights.x, 1e-20);
-    oldSpecular  /= max(vec4(vec3(weights.y), weights.z), vec4(1e-20));
-    fastSpecular /= max(weights.y, 1e-20);
+    oldSpecular.a /= max(weights.z, 1e-20);
     moments      /= max(vec4(vec2(weights.x), vec2(weights.z)), vec4(1e-20));
+    bool anchoredCubic = ResolveGlossyHistory(anchored, center, surfacePixel, false, virtualPosition, distance, view);
+    bool virtualCubic = ResolveGlossyHistory(virtualHit, center, reflectionPixel, true, virtualPosition, distance, view);
+    float anchorWeight = anchored.support >= 0.01 ? 1.0 - virtualShare : 0.0;
+    float virtualWeight = virtualHit.support >= 0.01 ? virtualShare : 0.0;
+    weights.y = anchorWeight + virtualWeight;
+    // If one footprint fails, fade its share of the effective observation count. The
+    // surviving radiance keeps its units, while new observations gain influence.
+    ages.y = anchored.age * anchorWeight + virtualHit.age * virtualWeight;
+    if (weights.y > 0.0)
+    {
+        oldSpecular.rgb = (anchored.slow * anchorWeight + virtualHit.slow * virtualWeight) / weights.y;
+        fastSpecular    = (anchored.fast * anchorWeight + virtualHit.fast * virtualWeight) / weights.y;
+    }
 #if defined(DENOISE_VALIDATION) || defined(DENOISE_BICUBIC)
-    bvec3 cubic = bvec3(false);
+    bvec3 cubic = bvec3(false, anchoredCubic || virtualCubic, false);
 #endif
 #ifdef DENOISE_BICUBIC
     if (historyValid)
     {
         cubic.x = weights.x >= 0.01 && CubicFootprint(center, surfacePixel, false, false, virtualPosition, distance, view);
         cubic.z = weights.z >= 0.01 && CubicFootprint(center, surfacePixel, true, false, virtualPosition, distance, view);
-        cubic.y = reflectedHistory && weights.y >= 0.01
-               && CubicFootprint(center, reflectionPixel, true, parallax, virtualPosition, distance, view);
         if (cubic.x)
         {
             if (skyEnabled)
@@ -415,11 +511,6 @@ void main()
             }
             oldBounce.rgb = CubicHistory(previousBounce, surfacePixel).rgb;
             fastBounce    = CubicHistory(previousFastBounce, surfacePixel);
-        }
-        if (cubic.y)
-        {
-            oldSpecular.rgb = CubicHistory(previousSpecular, reflectionPixel).rgb;
-            fastSpecular    = CubicHistory(previousFastSpecular, reflectionPixel);
         }
         if (cubic.z)
         {
@@ -443,8 +534,16 @@ void main()
         reasons.x        = 8.0;
     }
 #endif
+#ifdef DENOISE_WEIGHTED_SEED
+    // Keep accepted-observation ages real (including the sky age shared with diffuse). Mix the
+    // prior with the new bounce observation only while it can still replace missing evidence.
+    if (receiver && current.bounce.a >= 0.0 && ages.x < denoise.seedYoungFrames)
+    {
+        current.bounce.rgb = SeedYoungBounce(p, center, current.bounce.rgb, ages.x);
+    }
+#endif
     // No motion-dependent caps: accepted taps keep slow history and fast history limits lighting lag.
-    float limit    = float(hybrid.sampling.z * max(hybrid.resolution.z * hybrid.resolution.z, 1u));
+    float limit    = float(DenoiseHistoryLimit());
     vec3  observed = vec3(current.sky.a >= 0.0 && current.bounce.a >= 0.0,
                           hybrid.reflection.x != 0u && current.specular.r >= 0.0, current.specular.a >= 0.0);
     ages           = min(ages + observed, vec3(limit));

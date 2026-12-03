@@ -41,7 +41,9 @@ void DrawRuntimeMemoryStats(const RHIGPUMemoryStats& memory, uint64_t capacityBy
 SessionDebugCommand DrawSessionDebugUI(const SessionDebugSnapshot&                snapshot,
                                        VectorView<const runtime::RuntimeLogEntry> logs,
                                        bool&                                      visible,
-                                       SessionDebugUIState&                       state)
+                                       SessionDebugUIState&                       state,
+                                       rc::VoxelGIRuntimeSettings*                editableGI,
+                                       const GIControlsContext&                   giContext)
 {
     SessionDebugCommand command = SessionDebugCommand::None;
     if (visible)
@@ -67,6 +69,10 @@ SessionDebugCommand DrawSessionDebugUI(const SessionDebugSnapshot&              
                         static_cast<unsigned long long>(snapshot.frame), snapshot.seconds);
             ImGui::TextWrapped("%s", snapshot.source.c_str());
             ImGui::TextWrapped("%s", snapshot.configuration.c_str());
+            if (editableGI != nullptr && ImGui::CollapsingHeader("GI settings"))
+            {
+                DrawGIControls(*editableGI, giContext);
+            }
             ImGui::Text("%u x %u | %.2f ms / present", snapshot.width, snapshot.height, snapshot.frameMilliseconds);
             ImGui::Text("Scene: %.1f FPS | %.2f ms%s",
                         snapshot.paused || snapshot.sceneMilliseconds <= 0 ? 0 : 1000 / snapshot.sceneMilliseconds,

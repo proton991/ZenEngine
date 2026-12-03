@@ -32,18 +32,28 @@ struct HybridGIUniformData
     glm::uvec4         provider{0};   // hardware trace variant, guide valid, hardware feature mask, reference tile stride
     Vec4               rejection{0};  // plane threshold, specular enabled, temporal enabled, static reference
     glm::uvec4         bounce{0};     // ray bounce enabled, bounce history valid, responsive reconstruction, cache changed
-    glm::uvec4         reflection{0}; // reflections enabled, history valid, responsive reconstruction, cache changed
+    glm::uvec4         reflection{0}; // reflections enabled, history valid, continuous glossy reprojection, cache changed
     glm::uvec4         resolution{0}; // output width, output height, pixel divisor, unchanged receivers
     glm::uvec4         reservoir{
         0}; // reuse bits, diffuse candidate-frame cap, specular candidate-frame cap, denoiser (0: reference mean)
 };
 static_assert(sizeof(HybridGIUniformData) == 288);
 
+// uHybridReuseData (hybrid_trace.glsl).
+struct HybridTraceParameters
+{
+    Vec2       intensityLimits{0}; // Cache-relative multiplier and absolute fallback in scene radiance units.
+    glm::uvec2 youngReceiver{0};   // Diffuse sample count and accepted-frame threshold.
+};
+static_assert(sizeof(HybridTraceParameters) == 16);
+
 // uReSTIRData (restir_target.glsl).
 struct ReSTIRUniformData
 {
-    glm::uvec4 options{0};          // spatial reuse, reflection reservoirs, diffuse reservoirs, spatial parity stage
-    glm::uvec4 spatial{4, 1, 0, 0}; // neighbors per signal (1..4), visibility rays for the pairwise MIS weights
+    glm::uvec4 options{0};    // spatial reuse, reflection reservoirs, diffuse reservoirs, spatial parity stage
+    glm::uvec2 spatial{4, 1}; // neighbors per signal (1..4), visibility rays for the pairwise MIS weights
+    float      weightLimit{0};
+    uint32_t   padding{0};
 };
 static_assert(sizeof(ReSTIRUniformData) == 32);
 
@@ -129,6 +139,13 @@ public:
     void RequestProbeSeedCounts()
     {
         m_worldCache.RequestSeedCounts();
+        m_screenProbes.RequestCacheCounts();
+        m_screenProbes.RequestChurnCounts();
+    }
+    // The anchor churn of the last submitted frame that counted it (ScreenProbeGI::ReadChurnCounts).
+    ProbeChurnCounts ReadProbeChurnCounts() const
+    {
+        return m_screenProbes.ReadChurnCounts();
     }
     glm::uvec4 ReadProbeSeedCounts() const
     {
@@ -141,6 +158,14 @@ public:
     RDGTexture GetRawBounceOutput() const
     {
         return m_rawBounce;
+    }
+    const ProbeRadianceCache& GetProbeRadianceCache() const
+    {
+        return m_screenProbes.GetRadianceCache();
+    }
+    const VoxelGISettings& GetRecordedSettings() const
+    {
+        return m_recordedSettings;
     }
     uint32_t GetWorldCacheCapacity() const
     {
@@ -165,6 +190,11 @@ public:
     uint32_t GetFrame() const
     {
         return m_frame;
+    }
+    // The last recorded frame's sample frame (uHybridData.sampling.x): its GI frame plus 1024 x samplingPhase.
+    uint32_t GetSamplingFrame() const
+    {
+        return m_uniforms.sampling.x;
     }
     const char* GetResetReason() const
     {
@@ -201,30 +231,34 @@ private:
                                       bool     guideEnabled,
                                       bool     antiLag);
     void               BindGuides(RDGPassDescBase& pass) const;
-    void               BindTraceInputs(RDGDispatchPassDesc& pass,
-                                       VoxelGIRenderer&     voxelGI,
-                                       const glm::uvec4&    reuseData,
-                                       bool                 worldField) const;
+    void               BindTraceInputs(RDGDispatchPassDesc&         pass,
+                                       VoxelGIRenderer&             voxelGI,
+                                       const HybridTraceParameters& reuseData,
+                                       bool                         worldField) const;
     void               PrepareGuides();
     // One ReSTIR resampling dispatch: signal 2 is temporal reuse, 0 and 1 are diffuse and reflection spatial reuse
     // at checkerboard stage `stage` (1 and 2; one parity-free stage without spatial reuse).
-    void       RecordReSTIRResample(VoxelGIRenderer&         voxelGI,
-                                    const ReSTIRUniformData& restirData,
-                                    uint32_t                 stage,
-                                    uint32_t                 signal,
-                                    RDGBuffer                receiverGuides,
-                                    RDGTexture               rawBounce,
-                                    RDGTexture               rawSpecular,
-                                    RDGTexture               rawDiffuseDistance,
-                                    RDGTexture               rawReflection);
-    void       RecordDenoiser(RDGTexture rawSky,
-                              RDGTexture rawBounce,
-                              RDGTexture rawSpecular,
-                              RDGTexture rawReflection,
-                              RDGTexture rawDiffuseDistance);
-    void       ReconstructOutput(VoxelGIRenderer& voxelGI);
-    bool       PrepareOutputHistory(bool enabled, bool skyLight);
-    void       StabilizeOutput();
+    void RecordReSTIRResample(VoxelGIRenderer&         voxelGI,
+                              const ReSTIRUniformData& restirData,
+                              uint32_t                 stage,
+                              uint32_t                 signal,
+                              RDGBuffer                receiverGuides,
+                              RDGTexture               rawBounce,
+                              RDGTexture               rawSpecular,
+                              RDGTexture               rawDiffuseDistance,
+                              RDGTexture               rawReflection);
+    // An empty rawSpecularSky keeps the escaped reflection environment out of the specular signal.
+    void RecordDenoiser(RDGTexture rawSky,
+                        RDGTexture rawBounce,
+                        RDGTexture rawSpecular,
+                        RDGTexture rawReflection,
+                        RDGTexture rawDiffuseDistance,
+                        RDGTexture rawSpecularSky);
+    void ReconstructOutput(VoxelGIRenderer& voxelGI);
+    bool PrepareOutputHistory(bool enabled, bool skyLight);
+    void StabilizeOutput();
+    // Replaces the output specular with its signed difference from the material's environment term.
+    void       RecordSpecularDifference(VoxelGIRenderer& voxelGI);
     void       Dispatch(RDGComputePassDesc&& pass, bool fullResolution = false);
     RDGTexture m_receiverGuides[6];
 

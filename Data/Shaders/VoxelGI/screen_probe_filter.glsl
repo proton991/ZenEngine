@@ -18,6 +18,17 @@ layout(std430, set = 1, binding = 99) writeonly buffer ScreenProbeClipped
 #endif
 #define PROBE_SIGNALS 2u
 #define SignalValues  vec2
+// Jittered probes hold one frame of rays each and share one footprint. Lumen filters 16-pixel tiles with three
+// 3 x 3 passes, a spread of about 23 pixels; the kernel below spreads (radius + 1) / 2 tiles, the same at 40 pixels.
+const float kJitteredFilterRadius = 24.0;
+// probeFilterDirect: the radius cap of the two-dimensional pass in spacings, and the tiles around an anchor's own tile
+// that hold every anchor within its kernel (each holder lies within one tile of the tile its anchor projects into).
+const int  kProbeFilterDirectRadius = 3;
+const int  kProbeFilterDirectWindow = kProbeFilterDirectRadius + 2;
+const uint kProbeFilterReference = 1u, kProbeFilterFast = 2u;
+// The fast form gathers by anchor every probe whose radius is within this many spacings (chains of about 256 sample
+// frames and older, below the turn's junction chains), uncapped, over a window of the radius plus two tiles.
+const int kProbeFilterFastRadius = 4;
 
 // Bit i selects a tile offset of magnitude i. At the minimum supported spacing
 // the 192-pixel footprint covers 24 tiles on each side.
@@ -40,18 +51,38 @@ uint ProbeFilterSupport(float radius, float age)
     }
     return mask;
 }
+// The diffuse filter's radius per signal in spacings, at most kProbeFilterDirectRadius when `capped`
+// (probeFilterDirect). Young probes need a wider footprint. Fade outer rings continuously as samples accumulate instead
+// of changing the image at an age threshold.
+SignalValues ProbeFilterRadii(SignalValues sampleAge, bool capped)
+{
+    SignalValues radii =
+        (ProbeStateless() ? SignalValues(kJitteredFilterRadius)
+                          : clamp(512.0 * inversesqrt(max(sampleAge, SignalValues(1))), SignalValues(8), SignalValues(192)))
+        / float(screenProbe.spacing);
+    return capped ? min(radii, SignalValues(kProbeFilterDirectRadius)) : radii;
+}
 uint SignalStatistics(uint signal)
 {
     return 8u + signal;
 }
 
+// FarNormalized probes filter their far field divided by their far share: the light an open hemisphere would receive
+// from it (ProbeFarShareOf). The horizontal pass's output already is.
 vec4 ProbeFilterInput(uint index, uint item)
 {
 #ifdef PROBE_FILTER_VERTICAL
     return horizontalLighting[index * (4u * PROBE_SIGNALS) + item];
 #else
-    return probeLighting[ProbeLightingAddress(index, item)];
+    return probeLighting[ProbeLightingAddress(index, item)] / ProbeFarShareOf(index);
 #endif
+}
+// A signal's temporal luminance moments on the same scale as its lighting.
+vec4 ProbeFilterStatistics(uint index, uint signal)
+{
+    vec4  statistics = probeLighting[ProbeLightingAddress(index, SignalStatistics(signal))];
+    float scale      = 1.0 / ProbeFarShareOf(index);
+    return vec4(statistics.x * scale, statistics.y * scale * scale, statistics.z, statistics.w * scale * scale);
 }
 // The output coefficients for one scale per signal: normalized, and in the vertical pass with the normal
 // response separated from the anchor.
@@ -78,33 +109,6 @@ void ProbeFilterFinish(vec4         sums[4u * PROBE_SIGNALS],
         finished[base + 3u] = anchor;
     }
 }
-// The spatial filter's largest angle between a neighbour's light and the direction from this probe to the point that
-// light was received from. Lumen limits each traced direction to 10 degrees
-// (r.Lumen.ScreenProbeGather.SpatialFilterMaxRadianceHitAngle); one nearest surface stands for a whole hemisphere
-// here, so the limit is wider.
-const float kProbeFilterMaxHitAngle = radians(20.0);
-// Direction along the receiver plane and distance to the nearest detected junction. Zero distance means no junction.
-vec4 ProbeNearSurface(uint index)
-{
-    float surface   = probeLighting[ProbeLightingAddress(index, kProbeSource)].x;
-    uint  direction = floatBitsToUint(probeLighting[ProbeLightingAddress(index, kProbeSource + 1u)].x);
-    return vec4(DecodeGBufferNormal(unpackUnorm2x16(direction)), surface);
-}
-// Lumen's angle test (GatherNeighborRadiance in LumenScreenProbeFiltering.usf): a neighbour's light counts by how
-// closely the point it was received from lines up with this probe. The nearer of the two probes' surfaces stands for
-// that point (Lumen clamps the neighbour's hit distance to its own), and only the separation toward it moves the point
-// off the line, so neighbours along a junction stay while those across the shading next to it drop out.
-float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest)
-{
-    vec4  surface = neighborNearest.w > 0.0 && (nearest.w <= 0.0 || neighborNearest.w < nearest.w) ? neighborNearest : nearest;
-    float weight  = 1.0;
-    if (surface.w > 0.0)
-    {
-        float across = abs(dot(neighborPosition - position, surface.xyz));
-        weight       = 1.0 - clamp(atan(across, surface.w) / kProbeFilterMaxHitAngle, 0.0, 1.0);
-    }
-    return weight;
-}
 layout(local_size_x = 64) in;
 void main()
 {
@@ -121,6 +125,9 @@ void main()
         SignalValues groupLuma[3], groupWeight[3];
         SignalValues firstOffset = SignalValues(0), secondOffset = SignalValues(0);
         vec3         offsetIrradiance[PROBE_SIGNALS];
+        // probeFilterDirect fits the slope across the axis as well.
+        SignalValues acrossFirst = SignalValues(0), acrossSecond = SignalValues(0);
+        vec3         acrossIrradiance[PROBE_SIGNALS];
         // Brightest nearest probe on any surface, evaluated at this probe's normal (negative: none).
         SignalValues nearestPeak = SignalValues(-1.0);
         for (int group = 0; group < 3; ++group)
@@ -130,27 +137,37 @@ void main()
         for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
         {
             offsetIrradiance[signal] = vec3(0);
-            statistics[signal]       = probeLighting[ProbeLightingAddress(index, SignalStatistics(signal))];
+            acrossIrradiance[signal] = vec3(0);
+            statistics[signal]       = ProbeFilterStatistics(index, signal);
 #ifdef PROBE_FILTER_VERTICAL
             // Gather needs the temporal moments before the spatial filter replaces their mean.
             vec4 raw            = statistics[signal];
             gatherNoise[signal] = max(raw.w, raw.y - raw.x * raw.x) / ProbeHistoryWindow(raw.z);
 #endif
-            total[signal]          = max(probeLighting[ProbeLightingAddress(index, signal * 4u + 3u)].w, 1.0);
+            // A probe counts by its far share: few far rays make a noisy ratio (ProbeFarShareOf).
+            total[signal] = max(probeLighting[ProbeLightingAddress(index, signal * 4u + 3u)].w, 1.0) * ProbeFarShareOf(index);
             float centerLuma       = HybridLuminance(ProbeFilterInput(index, signal * 4u + 3u).rgb);
             statistics[signal].x   = centerLuma;
             groupWeight[0][signal] = total[signal];
             groupLuma[0][signal]   = centerLuma * total[signal];
         }
-#ifdef PROBE_FILTER_VERTICAL
-        float age                                                  = min(statistics[0].z, statistics[1].z);
-        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(gatherNoise.xy, age, 0.0);
-#endif
+        // The filter's sum of squared weights: its effective number of probes is total * total / squares.
+        SignalValues squares = total * total;
         for (uint item = 0u; item < 4u * PROBE_SIGNALS; ++item)
         {
             result[item] = ProbeFilterInput(index, item) * total[item / 4u];
         }
-        if (screenProbe.control.w != 0.0 && probe.position.w != 0.0)
+        // probeFilterDirect: the vertical pass gathers in two dimensions over the anchors near this probe's own anchor,
+        // by projected distance, and the horizontal pass passes its input through. With probeGatherDedupe, the output
+        // then depends on which anchors lie near and on their histories, not on which slots hold them. The reference
+        // does this for every probe, its radius capped at kProbeFilterDirectRadius spacings, over a fixed window. The
+        // fast form does it only for probes whose radius is within kProbeFilterFastRadius (old chains), uncapped, over
+        // a window sized to the radius whose tiles beyond reach are skipped unread; younger probes keep the separable
+        // passes and their wide footprint, since a slot-independent gather out to 24 spacings would cost far more.
+        uint mode        = ProbeFilterDirectMode();
+        bool direct      = false;
+        bool passThrough = false;
+        if (screenProbe.control.w != 0.0 && probe.position.w != 0.0 && !ProbeDiffuseFilterDisabled())
         {
             ivec2        tile = ivec2(probe.source.yz / screenProbe.spacing);
             SignalValues sampleAge;
@@ -158,14 +175,18 @@ void main()
             {
                 sampleAge[signal] = ProbeSampleAge(statistics[signal].z, total[signal]);
             }
-            // Young probes need a wider footprint. Fade outer rings continuously as
-            // samples accumulate instead of changing the image at an age threshold.
-            SignalValues radii = clamp(512.0 * inversesqrt(max(sampleAge, SignalValues(1))), SignalValues(8), SignalValues(192))
-                               / float(screenProbe.spacing);
-            // Lumen relaxes the angle test on disoccluded probes (bRelaxAngleWeight), whose few samples need the
-            // neighbours. Here that is a probe whose chain began within a few frames, as after a turn.
+            // probeFilterDirect (above): whether this probe gathers its neighbours by anchor.
+            SignalValues uncapped = ProbeFilterRadii(sampleAge, false);
+            bool anchorSpace      = mode == kProbeFilterReference
+                                 || (mode == kProbeFilterFast && max(uncapped.x, uncapped.y) <= float(kProbeFilterFastRadius));
+#ifdef PROBE_FILTER_VERTICAL
+            direct = anchorSpace;
+#else
+            passThrough = anchorSpace;
+#endif
+            SignalValues radii         = ProbeFilterRadii(sampleAge, direct && mode == kProbeFilterReference);
             vec4         nearest       = ProbeNearSurface(index);
-            float        angleStrength = smoothstep(3.0, 8.0, probe.normal.w);
+            float        angleStrength = ProbeHitAngleStrength(probe, min(statistics[0].z, statistics[1].z));
             float        radius        = max(radii.x, radii.y);
             SignalValues spread        = .5 * (radii + 1.0) * (radii + 1.0);
             float        coldSky       = 1.0 - smoothstep(1.5, 8.0, sampleAge.x);
@@ -179,20 +200,40 @@ void main()
                 combined        |= support[signal];
             }
             int lastTap = int(ceil(radius));
-            for (int tap = -lastTap; tap <= lastTap; ++tap)
+            // Candidate B (VoxelGISettings::probeFilterAnchors): the kernel and the slope fit measure each
+            // neighbour by its projected anchor along this axis, in spacings, rather than by its tile index. An anchor
+            // that drifted toward a junction is then weighted and fitted where it sits, not at its tile's centre.
+            vec2 anchorPixel = ProbeProject(probe.position.xyz, screenProbe.projectionView);
+            // The separable passes step along their axis; the direct pass covers the square of tiles around the tile
+            // this probe's anchor projects into.
+            ivec2 home   = ivec2(floor(anchorPixel / float(screenProbe.spacing)));
+            int   window = mode == kProbeFilterFast ? min(int(ceil(radius + 1.0)) + 1, kProbeFilterFastRadius + 2)
+                                                    : kProbeFilterDirectWindow;
+            int   side   = 2 * window + 1;
+            int   taps   = passThrough ? 0 : direct ? side * side : 2 * lastTap + 1;
+            for (int tap = 0; tap < taps; ++tap)
             {
-                int  offset = tap;
-                uint bit    = 1u << uint(abs(offset));
-                if ((combined & bit) == 0u)
+                int  offset = tap - lastTap;
+                uint bit    = direct ? 1u : 1u << uint(abs(offset));
+                if (!direct && (combined & bit) == 0u)
                 {
                     continue;
                 }
 #ifdef PROBE_FILTER_VERTICAL
-                ivec2 neighbor = tile + ivec2(0, offset);
+                ivec2 square   = ivec2(tap % side, tap / side) - window;
+                ivec2 neighbor = direct ? home + square : tile + ivec2(0, offset);
+                int   ring     = direct ? max(abs(square.x), abs(square.y)) : abs(offset);
 #else
                 ivec2 neighbor = tile + ivec2(offset, 0);
+                int   ring     = abs(offset);
 #endif
-                if (all(greaterThanEqual(neighbor, ivec2(0))) && all(lessThan(neighbor, ivec2(screenProbe.grid.xy))))
+                // The fast form skips a tile unread when no probe of it can hold an anchor within reach: an anchor lies
+                // within one tile of its holder's tile.
+                vec2 lower  = vec2(neighbor * int(screenProbe.spacing));
+                bool beyond = direct && mode == kProbeFilterFast
+                           && distance(clamp(anchorPixel, lower, lower + float(screenProbe.spacing)), anchorPixel)
+                                  > (radius + 2.5) * float(screenProbe.spacing);
+                if (all(greaterThanEqual(neighbor, ivec2(0))) && all(lessThan(neighbor, ivec2(screenProbe.grid.xy))) && !beyond)
                 {
                     uint base = uint(neighbor.x) + uint(neighbor.y) * screenProbe.grid.x;
                     for (uint kind = 0u; kind < 2u; ++kind)
@@ -203,12 +244,29 @@ void main()
                         {
                             continue;
                         }
-                        if (abs(offset) <= 2 && other != index && adjacent.position.w != 0.0)
+                        // The direct pass skips anchors beyond its kernel before any further reads.
+                        vec2 reach = vec2(0);
+                        if (direct || ProbeFilterAnchorOffsets())
+                        {
+                            reach = (ProbeProject(adjacent.position.xyz, screenProbe.projectionView) - anchorPixel)
+                                  / float(screenProbe.spacing);
+                        }
+                        if (direct && (adjacent.position.w == 0.0 || any(greaterThanEqual(abs(reach), vec2(radius + 1.0)))))
+                        {
+                            continue;
+                        }
+                        // probeGatherDedupe: an anchor that several probes hold counts once, through its lowest-index
+                        // holder, as in the gather.
+                        if (ProbeGatherDedupe() && ProbeAnchorHeldBelow(other, adjacent, false))
+                        {
+                            continue;
+                        }
+                        if (ring <= 2 && other != index && adjacent.position.w != 0.0)
                         {
                             vec3 delta = ProbeNormalOffset(adjacent.normal.xyz, probe.normal.xyz);
                             for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
                             {
-                                if (statistics[signal].z >= 192.0 || (support[signal] & bit) == 0u)
+                                if (statistics[signal].z >= 192.0 || (!direct && (support[signal] & bit) == 0u))
                                 {
                                     continue;
                                 }
@@ -222,6 +280,17 @@ void main()
                         }
                         float spatial = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, adjacent)
                                       * float(other != index && probe.source.w == adjacent.source.w);
+                        // The neighbour's offset in spacings along this pass's axis (x) and, in the direct pass, across it
+                        // (y; there x and y are the screen axes).
+                        vec2 along = vec2(float(offset), 0.0);
+                        if (ProbeFilterAnchorOffsets() || direct)
+                        {
+#ifdef PROBE_FILTER_VERTICAL
+                            along = direct ? reach : vec2(reach.y, 0.0);
+#else
+                            along = vec2(reach.x, 0.0);
+#endif
+                        }
                         if (spatial > 0.0)
                         {
                             spatial *= mix(1.0,
@@ -234,7 +303,7 @@ void main()
                             for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
                             {
 
-                                if ((support[signal] & bit) == 0u)
+                                if (!direct && (support[signal] & bit) == 0u)
                                 {
                                     continue;
                                 }
@@ -249,7 +318,7 @@ void main()
                                     value[3][channel] += dot(value[channel].yzw, delta);
                                 }
                                 vec4  a          = statistics[signal];
-                                vec4  b          = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
+                                vec4  b          = ProbeFilterStatistics(other, signal);
                                 float variance   = max(a.w, a.y - a.x * a.x) / ProbeHistoryWindow(a.z)
                                                  + max(b.w, b.y - b.x * b.x) / ProbeHistoryWindow(b.z);
                                 float difference = dot(value[3].rgb, vec3(.2126, .7152, .0722)) - a.x;
@@ -267,34 +336,52 @@ void main()
                                 {
                                     confidence = max(confidence, coldSky);
                                 }
-                                float edge   = mix(1.0, exp(-difference * difference / max(8.0 * variance, 1e-12)), confidence);
-                                float kernel = exp(-float(offset * offset) / spread[signal])
-                                             * clamp(radii[signal] + 1.0 - float(abs(offset)), 0.0, 1.0);
-                                float weight = spatial * kernel * max(batches, 1.0) * edge;
+                                float edge = mix(1.0, exp(-difference * difference / max(8.0 * variance, 1e-12)), confidence);
+                                // The fast form cuts the kernel off at a disc, so the tiles beyond it can be skipped.
+                                float kernel  = exp(-dot(along, along) / spread[signal])
+                                              * (direct && mode == kProbeFilterFast
+                                                     ? clamp(radii[signal] + 1.0 - length(along), 0.0, 1.0)
+                                                     : clamp(radii[signal] + 1.0 - abs(along.x), 0.0, 1.0)
+                                                           * clamp(radii[signal] + 1.0 - abs(along.y), 0.0, 1.0));
+                                float weight  = spatial * kernel * max(batches, 1.0) * edge * ProbeFarShareOf(other);
+                                weight       *= ProbeAnchorRamp(other);
                                 // Environment-importance rays resolve local sky visibility even at
                                 // disocclusion. Keep their repair footprint close to the receiver.
                                 if (signal == 0u)
                                 {
-                                    weight *= exp(-skyFalloff * float(offset * offset));
+                                    weight *= exp(-skyFalloff * (direct ? dot(along, along) : float(offset * offset)));
                                 }
-                                firstOffset[signal]      += float(offset) * weight;
-                                secondOffset[signal]     += float(offset * offset) * weight;
-                                offsetIrradiance[signal] += float(offset) * weight * value[3].rgb;
+                                firstOffset[signal]      += along.x * weight;
+                                secondOffset[signal]     += along.x * along.x * weight;
+                                offsetIrradiance[signal] += along.x * weight * value[3].rgb;
+                                acrossFirst[signal]      += along.y * weight;
+                                acrossSecond[signal]     += along.y * along.y * weight;
+                                acrossIrradiance[signal] += along.y * weight * value[3].rgb;
                                 for (uint item = 0u; item < 4u; ++item)
                                 {
                                     result[signal * 4u + item] += value[item] * weight;
                                 }
-                                int  ordinal                = sign(offset) * bitCount(support[signal] & (bit - 1u));
+                                int  ordinal                = direct ? int(round(along.x)) + 2 * int(round(along.y))
+                                                                     : sign(offset) * bitCount(support[signal] & (bit - 1u));
                                 uint group                  = uint(ordinal + 24) % 3u;
                                 groupWeight[group][signal] += weight;
                                 groupLuma[group][signal]   += (difference + a.x) * weight;
                                 total[signal]              += weight;
+                                squares[signal]            += weight * weight;
                             }
                         }
                     }
                 }
             }
         }
+#ifdef PROBE_FILTER_VERTICAL
+        // A jittered probe's noise is its one frame of rays averaged over the filter's effective probes, in both
+        // separable passes; the vertical pass sees only its own weights and assumes the same for the horizontal one.
+        SignalValues share                                         = squares / (total * total);
+        share                                                      = ProbeStateless() ? share * share : SignalValues(1);
+        float age                                                  = min(statistics[0].z, statistics[1].z);
+        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(gatherNoise.xy * share, age, 0.0);
+#endif
         // Test independent, interleaved estimates of the same surface patch.
         // Reduce an isolated high estimate only on young, well-supported probes.
         SignalValues scale = SignalValues(1);
@@ -308,6 +395,13 @@ void main()
             vec3  mean       = result[item].rgb / total[signal];
             vec3  covariance = offsetIrradiance[signal] / total[signal] - meanOffset * mean;
             vec3  correction = -meanOffset * covariance / (variance + 1.0 + meanOffset * meanOffset);
+            if (direct)
+            {
+                float acrossMean        = acrossFirst[signal] / total[signal];
+                float acrossVariance    = max(acrossSecond[signal] / total[signal] - acrossMean * acrossMean, 0.0);
+                vec3  acrossCovariance  = acrossIrradiance[signal] / total[signal] - acrossMean * mean;
+                correction             += -acrossMean * acrossCovariance / (acrossVariance + 1.0 + acrossMean * acrossMean);
+            }
             result[item].rgb = total[signal] * max(mean + clamp(correction, -.5 * mean, .5 * mean), vec3(0));
             vec3 w           = vec3(groupWeight[0][signal], groupWeight[1][signal], groupWeight[2][signal]);
             vec3 luma        = vec3(groupLuma[0][signal], groupLuma[1][signal], groupLuma[2][signal]);

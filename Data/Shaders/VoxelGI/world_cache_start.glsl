@@ -35,7 +35,7 @@ void WorldStart(uvec2 tile, out WorldPath path)
     uint ordinal = 0u, slot = kNoWorldCell;
     if (visible && !glossy)
     {
-        slot = WorldBeginSample(position, geometric, ordinal);
+        slot = WorldBeginSample(position, geometric, normal, ordinal);
     }
     // Direction is stratified per raster pixel, independently of which pixels
     // win atomics at the same cell. An 8x8 tile visits each pixel once per 64 frames.

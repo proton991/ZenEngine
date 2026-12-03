@@ -29,6 +29,11 @@ vec4        diffuseReflectionSum                = vec4(0); // Lobe-weighted hit 
 vec2        diffuseReflectionHits               = vec2(0); // Lobe-weighted hit distance and rejected hits.
 float       diffuseReflectionWeight             = 0.0;     // Sum of the hits' lobe weights.
 vec2        diffuseReflectionCompleted          = vec2(0);
+// With restirOptions.w, the environment radiance that escaped rays carry into the reflection lobe. Reservoir reuse
+// replaces the specular hit radiance, so the denoiser adds this separately (gi_denoise_preblur.comp).
+vec3 diffuseReflectionSky = vec3(0);
+vec3 reflectionSky        = vec3(0);
+layout(set = 1, binding = 47, rgba16f) uniform writeonly image2D rawSpecularSky;
 #endif
 #if !defined(HYBRID_FIELD_WORLD_CACHE) && (!defined(HYBRID_HARDWARE_PROVIDER) || defined(HYBRID_FIELD_TRAVERSAL))
 #    define HIT_LIGHT_CACHE
@@ -70,8 +75,29 @@ layout(set = 1, binding = 15) uniform sampler3D hitRadiancePrevious;
 #include "ray_hit_lighting.glsl"
 layout(std140, set = 1, binding = 28) uniform uHybridReuseData
 {
-    uvec4 reuseData;
+    vec2  rayIntensityLimits;
+    uvec2 youngReceiver; // diffuse sample count and accepted-frame threshold
 };
+#include "gather_ray_intensity.glsl"
+#include "hybrid_environment_specular.glsl"
+#if defined(HYBRID_RESTIR)
+// Environment light an escaped ray adds to a reflection lobe of this roughness, filtered to the lobe's width like
+// the material's own lookup. The weight is the ray's lobe density over its proposal density; the ray is limited
+// like an escaped diffuse ray.
+vec3 EscapedReflection(vec3 direction, float roughness, float weight, float scale)
+{
+    vec3 radiance = MaterialEnvironment(direction, roughness);
+    return LimitGatherRay(radiance, weight * scale, GatherIntensityLimit(rayIntensityLimits, radiance, false)) * weight * scale;
+}
+#endif
+float HitIntensityLimit(vec3 radiance)
+{
+#ifdef HYBRID_RAY_PIPELINE
+    return GatherIntensityLimit(rayIntensityLimits, radiance, (hitPayload.skipNormalMap & HYBRID_HIT_HAS_WORLD_ESTIMATE) != 0u);
+#else
+    return -1.0;
+#endif
+}
 
 #ifdef HYBRID_YOUNG_RECEIVERS
 layout(set = 1, binding = 60) uniform sampler2D previousLength;
@@ -416,9 +442,9 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
     float diffuseDistance = 0.0, diffuseHitCount = 0.0;
     uint  diffuseSamples = hybrid.sampling.y;
 #ifdef HYBRID_YOUNG_RECEIVERS
-    if (reuseData.w != 0u && PreviousAge(p, DenoiseGuide(p)).x < float(reuseData.w))
+    if (youngReceiver.y != 0u && PreviousAge(p, DenoiseGuide(p)).x < float(youngReceiver.y))
     {
-        diffuseSamples *= 2u;
+        diffuseSamples = youngReceiver.x;
     }
 #endif
 #if defined(HYBRID_RESTIR)
@@ -435,6 +461,7 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
     diffuseReflectionHits      = vec2(0);
     diffuseReflectionWeight    = 0.0;
     diffuseReflectionCompleted = vec2(0);
+    diffuseReflectionSky       = vec3(0);
 #endif
     uint totalSamples = diffuseSamples;
     for (uint slot = 0u; slot < totalSamples; ++slot)
@@ -560,11 +587,13 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
                 diffuseDistance += length(hit.position - position);
                 diffuseHitCount += 1.0;
             }
-            vec3 radiance = TraceHitRadiance(hit, w, hitSeed, rejected);
+            vec3  radiance = TraceHitRadiance(hit, w, hitSeed, rejected);
+            float limit    = HitIntensityLimit(radiance);
             {
-                vec3 value = radiance * weight;
+                vec3 diffuseRadiance = LimitGatherRay(radiance, weight, limit);
+                vec3 value           = diffuseRadiance * weight;
 #if defined(HYBRID_RESTIR)
-                GIReservoir candidate = GIReservoir(hit.position, hit.normal, radiance, 0.0, 1u);
+                GIReservoir candidate = GIReservoir(hit.position, hit.normal, diffuseRadiance, 0.0, 1u);
                 float       random    = float(HybridHash(hitSeed ^ 0x719ad312u) >> 8u) / 16777216.0;
                 GIStream(initialGI, candidate, GITarget(value), 0u, random);
 #endif
@@ -573,15 +602,16 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
 #if defined(HYBRID_RESTIR)
                 if (reflectFromDiffuse)
                 {
-                    float lobe = GISpecularDensity(n, diffuseReflectionView, w, diffuseReflectionRoughness) / pdf;
-                    diffuseReflectionSum.rgb += radiance * lobe;
+                    float lobe               = GISpecularDensity(n, diffuseReflectionView, w, diffuseReflectionRoughness) / pdf;
+                    vec3  reflectionRadiance = LimitGatherRay(radiance, lobe, limit);
+                    diffuseReflectionSum.rgb += reflectionRadiance * lobe;
                     diffuseReflectionHits    += vec2(length(hit.position - position) * lobe, rejected ? lobe : 0.0);
                     diffuseReflectionWeight  += lobe;
                     if (restirOptions.y != 0u)
                     {
-                        GIReservoir reflected = GIReservoir(hit.position, hit.normal, radiance, 0.0, 1u);
+                        GIReservoir reflected = GIReservoir(hit.position, hit.normal, reflectionRadiance, 0.0, 1u);
                         float       random    = float(HybridHash(hitSeed ^ 0x87f19ab3u) >> 8u) / 16777216.0;
-                        GIStream(initialReflection, reflected, GITarget(radiance) * lobe, 0u, random);
+                        GIStream(initialReflection, reflected, GITarget(reflectionRadiance) * lobe, 0u, random);
                     }
                 }
 #endif
@@ -598,15 +628,22 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
         if (!specularSlot && escaped)
         {
 #if defined(HYBRID_RESTIR)
-            diffuseReflectionSum.a +=
+            float lobe =
                 reflectFromDiffuse ? GISpecularDensity(n, diffuseReflectionView, w, diffuseReflectionRoughness) / pdf : 0.0;
+            diffuseReflectionSum.a += lobe;
+            // Source tiles reach the lobe through their own rays below, as they reach the sky.
+            if (lobe > 0.0 && restirOptions.w != 0u && !source)
+            {
+                diffuseReflectionSky += EscapedReflection(w, diffuseReflectionRoughness, lobe, scale);
+            }
 #endif
             float weight = max(dot(n, w), 0.0) / (HYBRID_PI * pdf);
 #if !defined(HYBRID_NO_GUIDE)
             if (!source)
             {
-                vec3 radiance  = textureLod(coneEnvironmentMap, EnvironmentDirection(w), 0).rgb;
-                sky.rgb       += radiance * weight * scale;
+                vec3 radiance = textureLod(coneEnvironmentMap, EnvironmentDirection(w), 0).rgb;
+                sky.rgb += LimitGatherRay(radiance, weight * scale, GatherIntensityLimit(rayIntensityLimits, radiance, false))
+                         * weight * scale;
                 // The guide learns visible radiance without this receiver's cosine.
                 if (learning > 0.0)
                 {
@@ -628,9 +665,10 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
             bounce.a        = completed.y > 0.0 ? bounce.a : -1.0;
 #if defined(HYBRID_RESTIR)
             // Misses and zero-contribution proposals count; unavailable traces do not.
-            initialGI.count            = uint(completed.y);
-            diffuseReflectionCompleted = completed;
-            GIFinalize(initialGI, GITarget(GIDiffuse(initialGI, position, n, ng)));
+            initialGI.count             = uint(completed.y);
+            diffuseReflectionCompleted  = completed;
+            diffuseReflectionSky       /= max(completed.x, 1.0);
+            GIFinalize(initialGI, GITarget(GIDiffuse(initialGI, position, n, ng)), restirWeightLimit);
 #endif
             sky.a = completed.x > 0.0 ? sky.a : -1.0;
             // Each source tile gets its own rays, half the residual count (two at the shipping preset),
@@ -640,7 +678,10 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
             uint sourceRays = max(hybrid.sampling.y / 2u, 1u);
             for (uint k = 0u; k < environmentSourceCount; ++k)
             {
-                vec3 sourceSky   = vec3(0);
+                vec3 sourceSky = vec3(0);
+#    if defined(HYBRID_RESTIR)
+                vec3 sourceReflection = vec3(0);
+#    endif
                 uint sourceValid = sourceRays;
                 for (uint j = 0u; j < sourceRays; ++j)
                 {
@@ -657,6 +698,13 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
                     {
                         vec3 radiance  = textureLod(coneEnvironmentMap, EnvironmentDirection(w), 0).rgb;
                         sourceSky     += radiance * max(dot(n, w), 0.0) / (HYBRID_PI * pdf * float(sourceRays)) * scale;
+#    if defined(HYBRID_RESTIR)
+                        if (reflectFromDiffuse && restirOptions.w != 0u)
+                        {
+                            float lobe = GISpecularDensity(n, diffuseReflectionView, w, diffuseReflectionRoughness) / pdf;
+                            sourceReflection += EscapedReflection(w, diffuseReflectionRoughness, lobe, scale);
+                        }
+#    endif
                         uint  face;
                         vec2  uv, st;
                         uvec2 cell;
@@ -672,6 +720,9 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
                 }
                 // Each source tile averages its completed rays only.
                 sky.rgb += sourceSky * (float(sourceRays) / float(max(sourceValid, 1u)));
+#    if defined(HYBRID_RESTIR)
+                diffuseReflectionSky += sourceReflection / float(max(sourceValid, 1u));
+#    endif
             }
 #endif
         }
@@ -694,13 +745,16 @@ void TraceSpecular(ivec2      p,
         vec2 completed = diffuseReflectionCompleted;
         specular.a     = completed.x > 0.0 ? diffuseReflectionSum.a / completed.x : -1.0;
         specular.rgb   = diffuseReflectionSum.rgb / max(completed.y, 1.0);
+        reflectionSky  = diffuseReflectionSky;
         reflection.x   = diffuseReflectionWeight > 0.0 ? diffuseReflectionHits.x / diffuseReflectionWeight : 0.0;
         reflection.y   = completed.y > 0.0 ? diffuseReflectionHits.y / completed.y : -1.0;
         if (restirOptions.y != 0u)
         {
             initialReflection.count = uint(completed.y);
-            GIFinalize(initialReflection, GITarget(GIIntegrand(initialReflection, position, n, ng, diffuseReflectionView,
-                                                               diffuseReflectionRoughness, true)));
+            GIFinalize(initialReflection,
+                       GITarget(GIIntegrand(initialReflection, position, n, ng, diffuseReflectionView,
+                                            diffuseReflectionRoughness, true)),
+                       restirWeightLimit);
         }
     }
     else
@@ -733,6 +787,14 @@ void TraceSpecular(ivec2      p,
                 if (hit.valid && !hit.hit)
                 {
                     specular.a += 1.0;
+#    if defined(HYBRID_RESTIR)
+                    if (restirOptions.w != 0u)
+                    {
+                        // Directions follow the lobe, so each escape carries its radiance with unit weight.
+                        reflectionSky += EscapedReflection(w, roughness, 1.0,
+                                                           sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y);
+                    }
+#    endif
                 }
                 if (hybrid.reflection.x != 0u && !sharedReflection)
                 {
@@ -748,6 +810,7 @@ void TraceSpecular(ivec2      p,
                     issuedRayFeature = 3u;
 #    endif
                     vec3 radiance = TraceHitRadiance(hit, w, hitSeed, rejected);
+                    radiance      = LimitGatherRay(radiance, 1.0, HitIntensityLimit(radiance));
                     AccumulateReflection(hit, w, position, radiance, hitSeed, roughness, rejected, specular, reflection,
                                          reflectionPrevious, hitCount);
                 }
@@ -755,8 +818,11 @@ void TraceSpecular(ivec2      p,
         }
         // Negative markers distinguish missing observations from measured occlusion or black
         // radiance. Temporal accumulation holds valid history without adding a sample.
-        specular.a          = completed.x > 0.0 ? specular.a / completed.x : -1.0;
-        specular.rgb       /= max(completed.y, 1.0);
+        specular.a    = completed.x > 0.0 ? specular.a / completed.x : -1.0;
+        specular.rgb /= max(completed.y, 1.0);
+#    if defined(HYBRID_RESTIR)
+        reflectionSky /= max(completed.x, 1.0);
+#    endif
         reflectionPrevious /= max(completed.y, 1.0);
         reflection.x       /= max(hitCount, 1.0);
         reflection.y        = completed.y > 0.0 ? reflection.y : -1.0;
@@ -764,7 +830,8 @@ void TraceSpecular(ivec2      p,
         if (restirOptions.y != 0u && roughness >= 0.3)
         {
             initialReflection.count = uint(completed.y);
-            GIFinalize(initialReflection, GITarget(GIIntegrand(initialReflection, position, n, ng, view, roughness, true)));
+            GIFinalize(initialReflection, GITarget(GIIntegrand(initialReflection, position, n, ng, view, roughness, true)),
+                       restirWeightLimit);
         }
 #    endif
     }
@@ -787,6 +854,10 @@ void StoreSpecular(ivec2 p, vec4 specular, vec2 reflection, vec3 reflectionPrevi
     if (restirOptions.y != 0u || index == 0u)
     {
         currentReflections[index] = PackGIReservoir(initialReflection);
+    }
+    if (restirOptions.w != 0u)
+    {
+        imageStore(rawSpecularSky, p, vec4(reflectionSky, 0));
     }
 #endif
 }

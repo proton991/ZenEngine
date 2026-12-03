@@ -32,6 +32,9 @@ bool  CachedHitRadiance(HybridRayResult hit, vec3 normal, out vec3 radiance)
     return found;
 }
 #    endif
+#    ifdef NATIVE_WORLD_CACHE_PIXEL
+#        include "gather_ray_intensity.glsl"
+#    endif
 #    ifdef NATIVE_WORLD_CACHE
 #        include "world_cache.glsl"
 #    endif
@@ -172,6 +175,9 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
     return reflectance;
 }
 #    ifndef HYBRID_RECORDED_HIT_SHADING
+#        ifdef NATIVE_WORLD_CACHE_PIXEL
+#            include "ray_hit_bounce.glsl"
+#        endif
 #        include "sampled_hit_diffuse.glsl"
 // Evaluate the hit material for cache lookup or endpoint shading.
 vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
@@ -179,9 +185,28 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     Material material = LoadRayHitMaterial(hit.triangle.z);
     vec3     weights  = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
     vec3     emission;
-    vec4     f0Roughness;
-    vec3     reflectance = RayHitReflectance(hit, material, emission, f0Roughness);
-    vec3     normal      = RayHitNormal(hit, material, weights);
+#        ifdef NATIVE_WORLD_CACHE_PIXEL
+    vec3 normal, reflectance;
+    vec4 cacheNormal;
+    if (worldCache.lightCount.w != 0u)
+    {
+        // Match probe hits on conductors and glossy secondary surfaces as well as on diffuse ones.
+        bool flipped;
+        normal      = RayHitVertexNormal(hit, weights, flipped);
+        reflectance = RayHitBounceReflectance(hit, material, normal, -gl_WorldRayDirectionEXT, emission, cacheNormal);
+    }
+    else
+    {
+        vec4 f0Roughness;
+        reflectance = RayHitReflectance(hit, material, emission, f0Roughness);
+        normal      = RayHitNormal(hit, material, weights);
+        cacheNormal = vec4(normal, 1.0);
+    }
+#        else
+    vec4 f0Roughness;
+    vec3 reflectance = RayHitReflectance(hit, material, emission, f0Roughness);
+    vec3 normal      = RayHitNormal(hit, material, weights);
+#        endif
 #        ifdef HYBRID_COUNT_RAYS
     uint previousPurpose = issuedRayPurpose;
     issuedRayPurpose     = 1u;
@@ -193,8 +218,13 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     {
 #            endif
         bool worldFound, worldUsable;
-        diffuse = WorldLookup(hit.position, hit.normal, normal, (hitPayload.skipNormalMap & 16u) != 0u,
-                              WorldFeedbackSelection(seed), worldFound, worldUsable);
+#            ifdef NATIVE_WORLD_CACHE_PIXEL
+        diffuse = WorldLookup(hit.position, hit.normal, cacheNormal.xyz, worldFound, worldUsable) * cacheNormal.w;
+        hitPayload.skipNormalMap |= worldUsable ? HYBRID_HIT_HAS_WORLD_ESTIMATE : 0u;
+#            else
+    diffuse = WorldLookup(hit.position, hit.normal, normal, (hitPayload.skipNormalMap & 16u) != 0u,
+                          WorldFeedbackSelection(seed), worldFound, worldUsable);
+#            endif
 #            if defined(NATIVE_CACHE_MISS_TRANSPORT) || defined(NATIVE_WORLD_CACHE_PIXEL)
         if (!worldUsable)
         {

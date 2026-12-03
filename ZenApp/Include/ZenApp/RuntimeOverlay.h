@@ -22,7 +22,8 @@ public:
               const std::string&                source,
               const std::string&                logPath,
               bool                              sharedScene = false,
-              uint64_t                          droppedLogs = 0);
+              uint64_t                          droppedLogs = 0,
+              rc::VoxelGIRuntimeSettings*       editableGI  = nullptr);
     bool BuildRenderGraph(rc::RenderGraph& graph, RHIViewport& viewport) override;
 
 private:

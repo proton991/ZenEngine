@@ -445,12 +445,13 @@ TEST_F(RenderCoreTest, HybridHistoriesPublishOnlySuccessfulFramesAndResizePerVie
             {
                 if (rhi->graphics.valueBindings[value] == (TestDescriptorLocation{1, 28}))
                 {
-                    ASSERT_EQ(rhi->graphics.values[value].size(), sizeof(glm::uvec4));
-                    glm::uvec4 reuse;
+                    ASSERT_EQ(rhi->graphics.values[value].size(), sizeof(HybridTraceParameters));
+                    HybridTraceParameters reuse;
                     std::memcpy(&reuse, rhi->graphics.values[value].data(), sizeof(reuse));
-                    // Only young-receiver sampling reads it: off for ray counts (from frame 15) and the
-                    // reference mean (frames 18 and 19).
-                    EXPECT_EQ(reuse, glm::uvec4(0u, 0u, 0u, frame < 15 ? 4u : 0u));
+                    // Ordinary pixel GI retains its double sampling budget on young receivers.
+                    // Ray counts and the reference mean disable the extra samples.
+                    EXPECT_EQ(reuse.intensityLimits, Vec2(0.0f));
+                    EXPECT_EQ(reuse.youngReceiver, glm::uvec2(2u * gi.GetSettings().samples, frame < 15 ? 4u : 0u));
                     ++reuseValues;
                 }
                 if (rhi->graphics.valueBindings[value] == (TestDescriptorLocation{1, 0})

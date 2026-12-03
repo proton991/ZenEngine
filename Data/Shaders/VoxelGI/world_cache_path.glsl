@@ -8,6 +8,8 @@ struct WorldPath
 };
 #ifdef WORLD_PATH_START
 layout(std430, set = 1, binding = 113) writeonly buffer WorldCachePaths
+#elif defined(WORLD_PATH_READ)
+layout(std430, set = 1, binding = 113) readonly buffer WorldCachePaths
 #else
 layout(std430, set = 1, binding = 113) buffer WorldCachePaths
 #endif

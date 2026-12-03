@@ -29,7 +29,10 @@ shared ScreenProbe gatherProbes[98];
 shared vec2        gatherPositions[98];
 shared uint        gatherIndices[98];
 shared uint        gatherMask[4];
-void               ProbeLoadGatherFootprints()
+// Diagnostic (ProbeGatherDiagnostic 7): the tap's anchor is also another loaded tap's, as when two tiles kept one
+// predecessor.
+shared uint gatherShared[98];
+void        ProbeLoadGatherFootprints()
 {
     uint lane = gl_LocalInvocationIndex;
     if (lane < 4u)
@@ -48,7 +51,9 @@ void               ProbeLoadGatherFootprints()
             uint        base  = uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x;
             uint        index = (tap & 1u) == 0u ? base : screenProbe.grid.z + base / screenProbe.adaptiveTiles;
             ScreenProbe p     = probes[index];
-            if (p.position.w != 0.0 && ((tap & 1u) == 0u || all(equal(ivec2(p.source.yz / screenProbe.spacing), coordinate))))
+            // probeGatherDedupe: an anchor that several probes hold counts once, through its lowest-index holder.
+            if (p.position.w != 0.0 && ((tap & 1u) == 0u || all(equal(ivec2(p.source.yz / screenProbe.spacing), coordinate)))
+                && !(ProbeGatherDedupe() && ProbeAnchorHeldBelow(index, p, false)))
             {
                 vec2 pixel = ProbeProject(p.position.xyz, screenProbe.projectionView);
                 if (all(lessThan(abs(pixel - tileCenter), vec2(2.5 * float(screenProbe.spacing)))))
@@ -62,6 +67,39 @@ void               ProbeLoadGatherFootprints()
         }
     }
     barrier();
+    if (ProbeGatherDiagnostic() == 7u)
+    {
+        for (uint tap = lane; tap < 98u; tap += gl_WorkGroupSize.x * gl_WorkGroupSize.y)
+        {
+            uint duplicate = 0u;
+            if ((gatherMask[tap / 32u] & (1u << (tap % 32u))) != 0u)
+            {
+                for (uint other = 0u; other < 98u; ++other)
+                {
+                    bool loaded = (gatherMask[other / 32u] & (1u << (other % 32u))) != 0u;
+                    if (other != tap && loaded && all(equal(gatherProbes[other].position.xyz, gatherProbes[tap].position.xyz)))
+                    {
+                        duplicate = 1u;
+                    }
+                }
+            }
+            gatherShared[tap] = duplicate;
+        }
+        barrier();
+    }
+}
+// Diagnostic: one tap's quantity for ProbeGatherDiagnostic 1-3, 6-7 and 11-12. 1, 2: its projected anchor's offset in
+// pixels from its tile's receiver pixel; 3: its chain age (probe.normal.w); 6: one when the chain was re-placed or
+// re-centred within the last 300 frames (its age is then below 300); 7: one when another tap holds the same anchor;
+// 11, 12: one for an adaptive tap, for a base tap.
+float ProbeGatherTapDiagnostic(uint tap, ScreenProbe probe)
+{
+    uint  mode   = ProbeGatherDiagnostic();
+    vec2  offset = gatherPositions[tap] - (vec2(probe.source.yz) + .5);
+    float value  = mode == 1u ? offset.x : mode == 2u ? offset.y : mode == 3u ? probe.normal.w : 0.0;
+    value        = mode == 6u ? float(probe.normal.w < 300.0) : mode == 7u ? float(gatherShared[tap]) : value;
+    value        = mode == 11u ? float(tap & 1u) : mode == 12u ? float((tap & 1u) == 0u) : value;
+    return value;
 }
 void main()
 {
@@ -76,6 +114,7 @@ void main()
         vec2   first = vec2(0), lower = vec2(1e20), upper = vec2(-1e20);
         vec3   second     = vec3(0);
         vec2   lumaSecond = vec2(0), measuredNoise = vec2(0);
+        float  diagnostic = 0.0, taps = 0.0, slopeConfidence = 0.0;
         mat2x3 skyMoment = mat2x3(0), bounceMoment = mat2x3(0);
 #ifndef SCREEN_PROBE_DIFFUSE_ONLY
         // Below the blend band the glossy reflection replaces the probe estimate entirely.
@@ -143,6 +182,7 @@ void main()
                     vec2  axisWeight = ProbeCubicWeight(abs(delta));
                     float spatial    = axisWeight.x * axisWeight.y;
                     float weight     = spatial * ProbePlaneAgreement(position, geometric, probe.position.xyz, probe.normal.xyz);
+                    weight *= ProbeAnchorRamp(chosen);
                     if (weight <= 0.0)
                     {
                         continue;
@@ -176,6 +216,8 @@ void main()
                     lumaSecond      += weight * luma * luma;
                     measuredNoise   += weight * statistics.xy;
                     age             += weight * statistics.z;
+                    diagnostic      += weight * ProbeGatherTapDiagnostic(tap, probe);
+                    taps            += 1.0;
 #ifndef SCREEN_PROBE_DIFFUSE_ONLY
                     // The cubic puts about 92% of a pixel's weight on the probes within one
                     // spacing. Rough reflections vary smoothly enough to take them from those
@@ -244,6 +286,10 @@ void main()
             vec2 bounceCov = vec2(HybridLuminance(bounceMoment[0]), HybridLuminance(bounceMoment[1])) / total - mean.y * center;
             vec2 explained = vec2(dot(skyCov, inverseCovariance * skyCov), dot(bounceCov, inverseCovariance * bounceCov));
             vec2 confidence = clamp((explained - measuredNoise / total) / max(spatialVariance, vec2(1e-20)), vec2(0), vec2(1));
+            // Diagnostics: the measured bounce confidence (probeGatherDiagnostic 9), then the correction at full
+            // strength or none (VoxelGISettings::probeGatherSlope).
+            slopeConfidence = confidence.y;
+            confidence      = ProbeGatherSlope() == 1u ? vec2(1) : ProbeGatherSlope() == 2u ? vec2(0) : confidence;
             float shift     = dot(center, slope);
             sky             = max(sky + confidence.x * (sky * shift - (skyMoment * slope) / total), vec3(0));
             bounce          = max(bounce + confidence.y * (bounce * shift - (bounceMoment * slope) / total), vec3(0));
@@ -256,6 +302,20 @@ void main()
         imageStore(probeSky, pixel, vec4(sky, age / max(total, 1e-20)));
         // Negative age marks a visible receiver with no compatible geometric support.
         float bounceAge = receiver && total == 0.0 ? -1.0 : age / max(total, 1e-20);
+        // Diagnostic: the capture records the alpha above one, less one (capture_luminance.comp). Offsets carry a bias of
+        // 32 pixels, the support centroid (4, 5: the gather's centre in spacings) one of 4, shares one of 1. 8: the
+        // total tap weight; 9: the bounce slope confidence as measured, before probeGatherSlope; 10: the number of taps
+        // with weight; 11, 12: the total weight of the adaptive taps, of the base taps. These carry no bias.
+        uint mode = ProbeGatherDiagnostic();
+        if (mode != 0u)
+        {
+            vec2  center = first / max(total, 1e-20);
+            float value  = mode == 4u ? center.x : mode == 5u ? center.y : diagnostic / max(total, 1e-20);
+            value        = mode == 8u ? total : mode == 9u ? slopeConfidence : mode == 10u ? taps : value;
+            value        = mode >= 11u ? diagnostic : value;
+            float bias   = mode <= 2u ? 32.0 : mode == 3u ? 0.0 : mode <= 5u ? 4.0 : mode <= 7u ? 1.0 : 0.0;
+            bounceAge    = total > 0.0 ? 1.0 + bias + value : -1.0;
+        }
         imageStore(probeBounce, pixel, vec4(bounce * gi.volume.w, bounceAge));
 #ifdef SCREEN_PROBE_DIFFUSE_ONLY
         imageStore(probeSpecular, pixel, vec4(0, 0, 0, 1));

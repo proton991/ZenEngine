@@ -1,4 +1,5 @@
 #include "gi_denoise_common.glsl"
+#include "gi_denoise_settings.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 6) uniform sampler2DArray preblurSignals;
 layout(set = 1, binding = 7) uniform usampler2DArray preblurGuides;
@@ -252,21 +253,22 @@ void main()
     float skyAge = age.x;
 #endif
     bool missingSky = DENOISE_SKY_ENABLED && skyAge == 0.0;
-    if (center.identity != 0u && (missingSky || any(lessThan(age, vec3(8)))))
+    if (center.identity != 0u && (missingSky || any(lessThan(age, vec3(denoise.historyFixFrames)))))
     {
         vec4 weights     = vec4(skyAge > 0.0, age.x > 0.0, age.z > 0.0, age.y > 0.0);
         result.sky      *= weights.x;
         result.bounce   *= weights.y;
         result.specular *= vec4(vec3(weights.z), weights.w);
         // Reused bounce/reflection samples remain correlated over tens of GI texels. Spread the mip
-        // taps over that footprint while the first eight frames accumulate.
+        // taps over that footprint while the receiver is within the repair window.
         // Each signal selects its own mip and retains geometric/lobe rejection.
         for (int level = 1; level < 4; ++level)
         {
-            bvec3 repair    = bvec3(age.x < 8.0 && level == clamp(4 - int(age.x / 2.0), 1, 3),
-                                    age.y < 8.0 && level == clamp(4 - int(age.y / 2.0), 1, 3),
-                                    age.z < 8.0 && level == clamp(4 - int(age.z / 2.0), 1, 3));
-            bool  repairSky = missingSky && level == 3;
+            ivec3 repairLevel = clamp(ivec3(4) - ivec3(age * (4.0 / denoise.historyFixFrames)), ivec3(1), ivec3(3));
+            bvec3 repair      = bvec3(age.x < denoise.historyFixFrames && level == repairLevel.x,
+                                      age.y < denoise.historyFixFrames && level == repairLevel.y,
+                                      age.z < denoise.historyFixFrames && level == repairLevel.z);
+            bool  repairSky   = missingSky && level == 3;
             if (repairSky || any(repair))
             {
                 vec2  source = (vec2(p) + 0.5) / float(1 << level) - 0.5;

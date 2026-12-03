@@ -2,20 +2,10 @@
 #extension GL_GOOGLE_include_directive : require
 #define SCREEN_PROBE_READ_WRITE
 #define SCREEN_PROBE_COMPUTE
+#define SCREEN_PROBE_CHURN_ACCESS writeonly
 #include "screen_probe.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const bool kAdaptive = false;
-ScreenProbe ProbeReceiver(ivec2 pixel)
-{
-    pixel          = clamp(pixel, ivec2(0), ivec2(hybrid.resolution.xy) - 1);
-    uint  identity = texelFetch(receiverSurface, pixel, 0).g;
-    bool  valid    = texelFetch(receiverDepth, pixel, 0).r < 1.0 && identity != 0u;
-    uvec2 tile     = uvec2(pixel) / screenProbe.spacing;
-    float birth    = screenProbe.layoutInfo.w == 2u ? 1.0 + float(tile.y * screenProbe.grid.x + tile.x) : 1.0;
-    return ScreenProbe(vec4(valid ? HybridPosition(pixel) : vec3(0), valid ? birth : 0.0),
-                       vec4(valid ? HybridGeometricNormal(pixel) : vec3(0, 0, 1), 1),
-                       uvec4(0xffffffffu, uvec2(pixel), identity));
-}
 shared ScreenProbe supportBases[9 * ZEN_SCREEN_PROBE_ADAPTIVE_TILES];
 shared vec2        supportPixels[9 * ZEN_SCREEN_PROBE_ADAPTIVE_TILES];
 void               ProbeLoadBaseSupport(uint firstTile, uint lane)
@@ -57,6 +47,237 @@ float ProbeBaseSupport(ScreenProbe candidate, uint owner)
     vec2 displacement = abs(moment) / max(support, 1e-20);
     return min(support, 1.0) * max(1.0 - max(displacement.x, displacement.y), 0.0);
 }
+// Junction-drift candidate A (VoxelGISettings::probeAnchorOwnership): whether this probe owns an old anchor that
+// projects to `pixel`. Each anchor has one owner, so two probes cannot keep it and count one estimate twice while a
+// hole opens beside it. The owning tile, strict: the tile the anchor projects into; surface: the tile, among the three
+// by three around that one, whose centre receiver lies on the anchor's surface and is nearest to it, so a tile whose
+// receiver lies across a junction hands its anchor to the nearest tile on the anchor's side. A base probe owns the
+// anchors of its tile (`tile`). An adaptive probe may keep any anchor the owning tile's base probe has not kept: base
+// probes are placed first. Requiring the anchor to lie in the adaptive slot's own tiles re-placed most adaptive probes
+// during a turn, because their receivers move within the slot. The strict rule also decides which probe may keep an
+// anchor of another orientation (VoxelGISettings::probeAnchorPersist).
+bool ProbeOwnsAnchor(ivec2 tile, vec2 pixel, ScreenProbe old)
+{
+    ivec2 home  = ivec2(floor(pixel / float(screenProbe.spacing)));
+    ivec2 owner = home;
+    if (ProbeAnchorOwnership() == 2u)
+    {
+        float nearest = 1e30;
+        owner         = ivec2(-1);
+        for (int y = -1; y <= 1; ++y)
+        {
+            for (int x = -1; x <= 1; ++x)
+            {
+                ivec2 coordinate = home + ivec2(x, y);
+                if (all(greaterThanEqual(coordinate, ivec2(0))) && all(lessThan(coordinate, ivec2(screenProbe.grid.xy))))
+                {
+                    ivec2       center   = coordinate * int(screenProbe.spacing) + ivec2(ProbePlacementOffset());
+                    ScreenProbe receiver = ProbeReceiver(center);
+                    vec2        delta    = pixel - (vec2(center) + .5);
+                    float       distance = dot(delta, delta);
+                    if (receiver.position.w != 0.0 && receiver.source.w == old.source.w
+                        && ProbePlaneWeight(receiver.position.xyz, receiver.normal.xyz, old) > .5 && distance < nearest)
+                    {
+                        nearest = distance;
+                        owner   = coordinate;
+                    }
+                }
+            }
+        }
+    }
+    bool owns = all(equal(owner, tile));
+    if (kAdaptive)
+    {
+        bool inside = all(greaterThanEqual(owner, ivec2(0)));
+        uint linear = inside ? uint(owner.x) + uint(owner.y) * screenProbe.grid.x : 0xffffffffu;
+        owns        = !inside || any(notEqual(probes[linear].position.xyz, old.position.xyz));
+    }
+    return owns;
+}
+// A kept anchor as this frame's probe: its world point and surface identity, one frame older, with `source` as its
+// predecessor and `receiver` as its receiver pixel.
+ScreenProbe ProbeKeptAnchor(ScreenProbe old, uint source, ivec2 receiver)
+{
+    return ScreenProbe(old.position, vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0)),
+                       uvec4(source, uvec2(receiver), old.source.w));
+}
+// probeAdaptive Stable: an adaptive probe keeps the anchor it held last frame while that anchor is visible, projects
+// into one of its tiles, is held by no base probe and the camera does not turn.
+bool ProbeKeepAdaptiveAnchor(uint index, uint firstTile, inout ScreenProbe probe)
+{
+    ScreenProbe old      = PreviousProbe(index);
+    vec2        pixel    = ProbeProject(old.position.xyz, screenProbe.projectionView);
+    vec2        motion   = pixel - ProbeProject(old.position.xyz, screenProbe.previousProjectionViews[0]);
+    ivec2       home     = ivec2(floor(pixel / float(screenProbe.spacing)));
+    bool        inside   = all(greaterThanEqual(home, ivec2(0))) && all(lessThan(home, ivec2(screenProbe.grid.xy)));
+    uint        linear   = inside ? uint(home.x) + uint(home.y) * screenProbe.grid.x : 0xffffffffu;
+    ivec2       receiver = ivec2(floor(pixel));
+    bool        keep     = old.position.w != 0.0 && linear >= firstTile && linear < firstTile + screenProbe.adaptiveTiles
+                        && dot(motion, motion) <= 64.0 * float(screenProbe.spacing * screenProbe.spacing) && HybridInView(receiver)
+                        && ProbeAnchorVisible(receiver, old) && !ProbeAnchorHeldBelow(screenProbe.grid.z, old, false);
+    if (keep)
+    {
+        probe = ProbeKeptAnchor(old, index, receiver);
+    }
+    return keep;
+}
+// probeStableAnchors: an old anchor's rank. Older chains come first; a hash of the world point breaks ties, so the
+// same anchor wins every frame while two share a tile.
+float ProbeAnchorRank(ScreenProbe old)
+{
+    uvec3 bits = floatBitsToUint(old.position.xyz);
+    uint  key  = HybridHash(bits.x ^ HybridHash(bits.y ^ HybridHash(bits.z)));
+    return min(old.normal.w, 1152.0) + .5 * float(key >> 8u) / 16777216.0;
+}
+// probeStableAnchors: whether no anchor of the previous frame on `receiver`'s surface projects within 1.5 spacings
+// of its pixel, a hole that motion opened (a disocclusion, the screen's entering edge). One dropped anchor in the
+// lattice leaves its neighbours within that reach, so a drop does not open a hole that a new anchor then refills.
+// Every holder of such an anchor lies within one tile of the tile the anchor projected into then, so within two tiles
+// of the receiver's own projection then.
+bool ProbeAnchorHole(ScreenProbe receiver)
+{
+    vec2  pixel   = vec2(receiver.source.yz) + .5;
+    vec2  oldSpot = ProbeProject(receiver.position.xyz, screenProbe.previousProjectionViews[0]);
+    ivec2 oldTile = ivec2(floor(oldSpot / float(screenProbe.spacing)));
+    float reach   = 2.25 * float(screenProbe.spacing * screenProbe.spacing);
+    bool  covered = false;
+    for (int y = -2; y <= 2; ++y)
+    {
+        for (int x = -2; x <= 2; ++x)
+        {
+            ivec2 coordinate = oldTile + ivec2(x, y);
+            if (all(greaterThanEqual(coordinate, ivec2(0))) && all(lessThan(coordinate, ivec2(screenProbe.grid.xy))))
+            {
+                uint oldBase = uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x;
+                for (uint kind = 0u; kind < 2u && !covered; ++kind)
+                {
+                    ScreenProbe old =
+                        PreviousProbe(kind == 0u ? oldBase : screenProbe.grid.z + oldBase / screenProbe.adaptiveTiles);
+                    vec2 offset = ProbeProject(old.position.xyz, screenProbe.projectionView) - pixel;
+                    covered     = old.position.w != 0.0 && old.source.w == receiver.source.w && dot(offset, offset) < reach
+                               && ProbePlaneWeight(receiver.position.xyz, receiver.normal.xyz, old) > .5;
+                }
+            }
+        }
+    }
+    return !covered;
+}
+// probeStableAnchors: the three highest-ranked anchors of the previous frame that now project into one of the tiles
+// `tileCount` from `firstTile`, on any surface and visible near their pixel, in rank order (0xffffffff: none); for
+// adaptive probes only those no base probe holds. `pixels` are their visible pixels, inside each anchor's tile. Only the
+// last frame's probes are searched, so an anchor no probe keeps is not revived from an older frame.
+void ProbeRankStableAnchors(uint firstTile, uint tileCount, out uvec3 sources, out ivec2 pixels[3])
+{
+    int  spacing = int(screenProbe.spacing);
+    vec3 ranks   = vec3(-1.0);
+    vec3 listed[3];
+    sources = uvec3(0xffffffffu);
+    for (uint slot = 0u; slot < 3u; ++slot)
+    {
+        pixels[slot] = ivec2(0);
+        listed[slot] = vec3(1e30);
+    }
+    for (uint offset = 0u; offset < tileCount; ++offset)
+    {
+        uint        linear   = firstTile + offset;
+        ivec2       tile     = ivec2(linear % screenProbe.grid.x, linear / screenProbe.grid.x);
+        ScreenProbe receiver = ProbeReceiver(tile * spacing + ivec2(ProbePlacementOffset()));
+        // The previous frame's probes around this tile's receiver, where it was then, hold every candidate.
+        vec2  oldPixel = ProbeProject(receiver.position.xyz, screenProbe.previousProjectionViews[0]);
+        ivec2 oldTile  = ivec2(floor(oldPixel / float(spacing)));
+        for (int y = -1; y <= 1 && receiver.position.w != 0.0; ++y)
+        {
+            for (int x = -1; x <= 1; ++x)
+            {
+                ivec2 coordinate = oldTile + ivec2(x, y);
+                if (all(greaterThanEqual(coordinate, ivec2(0))) && all(lessThan(coordinate, ivec2(screenProbe.grid.xy))))
+                {
+                    uint oldBase = uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x;
+                    for (uint kind = 0u; kind < 2u; ++kind)
+                    {
+                        uint previousIndex = kind == 0u ? oldBase : screenProbe.grid.z + oldBase / screenProbe.adaptiveTiles;
+                        ScreenProbe old    = PreviousProbe(previousIndex);
+                        vec2        pixel  = ProbeProject(old.position.xyz, screenProbe.projectionView);
+                        ivec2       home   = ivec2(floor(pixel / float(spacing)));
+                        bool  inside = all(greaterThanEqual(home, ivec2(0))) && all(lessThan(home, ivec2(screenProbe.grid.xy)));
+                        uint  owner  = inside ? uint(home.x) + uint(home.y) * screenProbe.grid.x : 0xffffffffu;
+                        float rank   = ProbeAnchorRank(old);
+                        // A probe found through two tiles, or two probes of the last frame that held one anchor, rank once.
+                        bool seen = any(equal(sources, uvec3(previousIndex))) || all(equal(listed[0], old.position.xyz))
+                                 || all(equal(listed[1], old.position.xyz)) || all(equal(listed[2], old.position.xyz));
+                        if (old.position.w != 0.0 && owner >= firstTile && owner < firstTile + tileCount && rank > ranks.z
+                            && !seen && !(kAdaptive && ProbeAnchorHeldBelow(screenProbe.grid.z, old, false)))
+                        {
+                            ivec2 visible = ProbeAnchorVisiblePixel(pixel, old);
+                            if (visible.x >= 0)
+                            {
+                                uint place = rank > ranks.x ? 0u : rank > ranks.y ? 1u : 2u;
+                                for (uint slot = 2u; slot > place; --slot)
+                                {
+                                    ranks[slot]   = ranks[slot - 1u];
+                                    sources[slot] = sources[slot - 1u];
+                                    pixels[slot]  = pixels[slot - 1u];
+                                    listed[slot]  = listed[slot - 1u];
+                                }
+                                ranks[place]   = rank;
+                                sources[place] = previousIndex;
+                                pixels[place]  = clamp(visible, home * spacing, home * spacing + spacing - 1);
+                                listed[place]  = old.position.xyz;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+// The first tile of the adaptive group that holds `tile`.
+uint ProbeGroupOf(uint tile)
+{
+    return tile / screenProbe.adaptiveTiles * screenProbe.adaptiveTiles;
+}
+// probeStableAnchors while the view moves. A base probe keeps the highest-ranked anchor in its tile. An adaptive probe
+// keeps the highest-ranked one in its tiles that no base probe holds. A group without one takes the overflow of a group
+// in the next rows: the second-ranked of the group below, else the third-ranked of the group above. Each group's second
+// goes only to the group above it and its third only to the group below, so no anchor is kept twice, and a group that
+// two lattice rows crowd past its three probes hands anchors on instead of dropping them. Such a probe's receiver pixel
+// stays in its own tiles, where the gather and the filter look for it.
+bool ProbeAdoptStableAnchor(uint firstTile, uint tileCount, inout ScreenProbe probe)
+{
+    uvec3 sources;
+    ivec2 pixels[3];
+    ProbeRankStableAnchors(firstTile, tileCount, sources, pixels);
+    uint  source = sources.x;
+    ivec2 pixel  = pixels[0];
+    if (kAdaptive && source == 0xffffffffu)
+    {
+        uint rows  = screenProbe.grid.x;
+        uint below = firstTile + rows < screenProbe.grid.z ? ProbeGroupOf(firstTile + rows) : 0xffffffffu;
+        if (below != 0xffffffffu && ProbeGroupOf(below - rows) == firstTile)
+        {
+            ProbeRankStableAnchors(below, min(screenProbe.adaptiveTiles, screenProbe.grid.z - below), sources, pixels);
+            source = sources.y;
+            pixel  = pixels[1];
+        }
+        uint above = firstTile >= rows ? ProbeGroupOf(firstTile - rows) : 0xffffffffu;
+        if (source == 0xffffffffu && above != 0xffffffffu && ProbeGroupOf(above + rows) == firstTile)
+        {
+            ProbeRankStableAnchors(above, min(screenProbe.adaptiveTiles, screenProbe.grid.z - above), sources, pixels);
+            source = sources.z;
+            pixel  = pixels[2];
+        }
+        // The group's own tiles within its row.
+        int   spacing = int(screenProbe.spacing);
+        ivec2 first   = ivec2(firstTile % rows, firstTile / rows);
+        int   width   = min(int(tileCount), int(rows) - first.x);
+        pixel         = clamp(pixel, first * spacing, ivec2(first.x + width, first.y + 1) * spacing - 1);
+    }
+    if (source != 0xffffffffu)
+    {
+        probe = ProbeKeptAnchor(PreviousProbe(source), source, pixel);
+    }
+    return source != 0xffffffffu;
+}
 // One workgroup scores receiver candidates for an adaptive slot. A probe
 // should cover the largest unsupported patch it can interpolate, including
 // thin visible surfaces whose first uncovered sample lies at their edge.
@@ -90,9 +311,20 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
     candidates[lane] = candidate;
     deficits[lane] =
         candidate.position.w != 0.0 ? clamp(1.0 - ProbeBaseSupport(candidate, lane / candidatesPerTile), 0.0, 1.0) : 0.0;
+    // probeStableAnchors: while the view moves, a new adaptive probe goes only into a hole among the last frame's
+    // anchors. The support deficit counts only base probes and the offset of their centroid, which motion disturbs
+    // everywhere; spawning there and then dropping the new anchor again churned the tap set. A hole always lacks base
+    // support, so only those candidates are tested. A still view keeps the deficit, as without the switch.
+    if (ProbeStableAnchors() && ProbeViewMoved() && screenProbe.control.y != 0.0 && candidate.position.w != 0.0)
+    {
+        deficits[lane] = deficits[lane] > .1 && ProbeAnchorHole(candidate) ? 1.0 : 0.0;
+    }
     barrier();
-    float gain = 0.0;
-    if (lane < count && deficits[lane] > .1)
+    // probeAdaptive Stable places an adaptive probe only where half its receiver's support is missing. Anchors displaced
+    // from their tile centres during motion leave smaller deficits everywhere.
+    float activation = ProbeAdaptiveMode() == 2u ? .5 : .1;
+    float gain       = 0.0;
+    if (lane < count && deficits[lane] > activation)
     {
         for (uint i = 0u; i < count; ++i)
         {
@@ -125,19 +357,66 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
 void main()
 {
     uint index = kAdaptive ? ProbeGroupIndex() + screenProbe.grid.z : ProbeInvocationIndex(64u);
+    // ScreenProbeChurnCounts: the base pass clears the counts every frame (the render graph sees a full write) before
+    // the temporal pass adds to them on counted frames.
+    if (!kAdaptive && index == 0u)
+    {
+        for (uint word = 0u; word < 16u; ++word)
+        {
+            churnCounts[word] = 0u;
+        }
+    }
     if (index < (kAdaptive ? screenProbe.grid.w : screenProbe.grid.z))
     {
-        uint        tile   = ProbeBaseTile(index);
-        ivec2       center = ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x) * screenProbe.spacing
-                                   + (screenProbe.spacing / 2u));
-        ScreenProbe probe  = kAdaptive ? ProbeAdaptiveReceiver(tile) : ProbeReceiver(center);
+        uint  tile = ProbeBaseTile(index);
+        ivec2 center =
+            ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x) * screenProbe.spacing + ProbePlacementOffset());
+        // probeAdaptive Off leaves every adaptive slot empty.
+        bool        none  = kAdaptive && ProbeAdaptiveMode() == 1u;
+        ScreenProbe probe = ScreenProbe(vec4(0), vec4(0, 0, 1, 1), uvec4(0xffffffffu, 0u, 0u, 0u));
+        if (!none)
+        {
+            probe = kAdaptive ? ProbeAdaptiveReceiver(tile) : ProbeReceiver(center);
+        }
         if (kAdaptive && gl_LocalInvocationID.x != 0u)
         {
             return;
         }
-        if (probe.position.w != 0.0 && screenProbe.control.y != 0.0)
+        // Stateless probes keep no predecessor (Doc/HybridGI/ProbeJitterPlan.md).
+        bool history = screenProbe.control.y != 0.0 && !ProbeStateless() && !none;
+        // probeStableAnchors applies while the view moves. A still view keeps the rules below, re-centring included, so
+        // it settles to the same probes as without the switch.
+        bool stableMotion = history && ProbeStableAnchors() && ProbeViewMoved() && !ProbeJittered();
+        bool adopted      = false;
+        if (stableMotion)
+        {
+            adopted =
+                ProbeAdoptStableAnchor(tile, kAdaptive ? min(screenProbe.adaptiveTiles, screenProbe.grid.z - tile) : 1u, probe);
+        }
+        if (history && kAdaptive && ProbeAdaptiveMode() == 2u && !adopted && !ProbeJittered())
+        {
+            adopted = ProbeKeepAdaptiveAnchor(index, tile, probe);
+        }
+        if (probe.position.w != 0.0 && history && !adopted)
         {
             float best = 0.0;
+            // Candidate A: a probe keeps only an anchor it owns (ProbeOwnsAnchor); the best one otherwise only
+            // supplies its history.
+            // StrictBase (3) leaves adaptive probes their own rule. probeAdaptive Stable: an adaptive probe never keeps
+            // an anchor a base probe holds.
+            bool  guarded     = kAdaptive && ProbeAdaptiveMode() == 2u;
+            bool  ownership   = (ProbeAnchorOwnership() != 0u && !(kAdaptive && ProbeAnchorOwnership() == 3u)) || guarded;
+            ivec2 ownTile     = ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x));
+            float bestOwned   = 0.0;
+            uint  ownedSource = 0xffffffffu;
+            // Diagnostic (VoxelGISettings::probeAnchorPersist): the nearest anchor this probe's receiver cannot keep,
+            // because it lies on another surface or orientation, that is still visible, within keeping reach and owned
+            // by this probe (ProbeOwnsAnchor). The probe keeps it where it would otherwise be re-placed or start fresh,
+            // so an anchor beside a junction keeps a probe when its tile's centre crosses the junction.
+            bool  persist       = ProbeAnchorPersist() && !ProbeJittered() && !stableMotion;
+            float reach         = .5625 * float(screenProbe.spacing * screenProbe.spacing);
+            float bestPersist   = 0.0;
+            uint  persistSource = 0xffffffffu;
             for (uint history = 0u; history < uint(screenProbe.control.y); ++history)
             {
                 vec2  oldPixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[history]);
@@ -174,16 +453,34 @@ void main()
                                     float weight =
                                         ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) / (1.0 + distanceSquared);
                                     weight *= 1.0 + min(old.normal.w, 64.0) / 64.0;
-                                    if (weight > best && weight > .001)
+                                    if (weight > .001 && (weight > best || (ownership && weight > bestOwned)))
                                     {
                                         // Only a better candidate needs a G-buffer read to validate its projected surface.
-                                        ScreenProbe surface = ProbeReceiver(oldReceiver);
-                                        if (surface.source.w == old.source.w
-                                            && ProbePlaneWeight(surface.position.xyz, surface.normal.xyz, old) > .5)
+                                        if (ProbeAnchorVisible(oldReceiver, old))
                                         {
-                                            best           = weight;
-                                            probe.source.x = previousIndex;
+                                            if (weight > best)
+                                            {
+                                                best           = weight;
+                                                probe.source.x = previousIndex;
+                                            }
+                                            if (ownership && weight > bestOwned && ProbeOwnsAnchor(ownTile, pixel, old)
+                                                && !(guarded && ProbeAnchorHeldBelow(screenProbe.grid.z, old, false)))
+                                            {
+                                                bestOwned   = weight;
+                                                ownedSource = previousIndex;
+                                            }
                                         }
+                                    }
+                                }
+                                if (persist && !stable && old.position.w != 0.0 && distanceSquared < reach
+                                    && HybridInView(oldReceiver))
+                                {
+                                    float weight = (1.0 + min(old.normal.w, 64.0) / 64.0) / (1.0 + distanceSquared);
+                                    if (weight > bestPersist && ProbeOwnsAnchor(ownTile, pixel, old)
+                                        && ProbeAnchorVisible(oldReceiver, old))
+                                    {
+                                        bestPersist   = weight;
+                                        persistSource = previousIndex;
                                     }
                                 }
                             }
@@ -191,9 +488,18 @@ void main()
                     }
                 }
             }
+            // While the view moves, probeStableAnchors keeps anchors only through ProbeAdoptStableAnchor; this search
+            // supplies history.
+            bool owned = (!ownership || ownedSource != 0xffffffffu) && !stableMotion;
+            if (ownership && ownedSource != 0xffffffffu)
+            {
+                probe.source.x = ownedSource;
+            }
             // Without a coplanar predecessor (often detailed geometry during motion) the probe
             // starts fresh. Borrowing a differently oriented neighbor's history was biased
             // more than one frame of the young-probe ray allocation is noisy.
+            bool persistent = persistSource != 0xffffffffu;
+            bool covered    = false;
             if (probe.source.x != 0xffffffffu)
             {
                 ScreenProbe old             = PreviousProbe(probe.source.x);
@@ -213,19 +519,50 @@ void main()
                 bool  fast          = motionSquared > float(screenProbe.spacing * screenProbe.spacing);
                 bool  coplanar      = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) > .5;
                 bool  turning       = motionSquared > 64.0 * float(screenProbe.spacing * screenProbe.spacing);
-                bool  recenter      = (turning || (motionSquared < 1e-4 && distanceSquared >= 1.0)) && coplanar;
-                float drift         = fast ? 2.0 : .5625;
+                // Returning every displaced anchor to its tile centre on the first stationary frame makes a
+                // junction's whole gather footprint change at once. Spread those moves over eight sampling frames.
+                bool recenterSlot = ProbeJittered() || (HybridHash(index) & 7u) == (hybrid.sampling.x & 7u);
+                bool recenter =
+                    coplanar
+                    && (turning || (ProbeStillRecenter() && recenterSlot && motionSquared < 1e-4 && distanceSquared >= 1.0));
+                float drift = fast ? 2.0 : .5625;
+                // Jittered probes never keep an anchor: each frame they inherit from their predecessors as re-placed ones.
                 if (distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing) && !recenter
-                    && (!fast || coplanar))
+                    && (!fast || coplanar) && !ProbeJittered() && owned)
                 {
                     probe.position = old.position;
                     probe.normal   = vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0));
+                    persistent     = false;
                 }
                 else
                 {
                     // When the anchored sample leaves this tile, initialize its replacement
                     // from compatible nearby lighting instead of a single noisy frame.
                     probe.normal.w = min(old.normal.w + 1.0, recenter ? 256.0 : 64.0);
+                    persistent     = persistent && !recenter;
+                    // probeStableAnchors: a base probe whose tile holds no anchor stays empty while a coplanar anchor of
+                    // the previous frame lies within 1.5 spacings of its receiver (the hole reach of ProbeAnchorHole);
+                    // that one moves into a tile soon. Only a real hole gets a new anchor.
+                    covered = stableMotion && !kAdaptive && (probe.source.x >> 30u) == 0u
+                           && distanceSquared < 2.25 * float(screenProbe.spacing * screenProbe.spacing);
+                }
+            }
+            if (covered)
+            {
+                probe = ScreenProbe(vec4(0), vec4(0, 0, 1, 1), uvec4(0xffffffffu, probe.source.yzw));
+            }
+            // probeAnchorPersist: keep the other anchor instead, with its surface identity, unless the camera turns
+            // (anchors then re-place at once, as above). The receiver pixel stays the tile's centre.
+            if (persistent)
+            {
+                ScreenProbe old    = PreviousProbe(persistSource);
+                vec2        motion = ProbeProject(old.position.xyz, screenProbe.projectionView)
+                                   - ProbeProject(old.position.xyz, screenProbe.previousProjectionViews[persistSource >> 30u]);
+                if (dot(motion, motion) <= 64.0 * float(screenProbe.spacing * screenProbe.spacing))
+                {
+                    probe.position = old.position;
+                    probe.normal   = vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0));
+                    probe.source   = uvec4(persistSource, probe.source.yz, old.source.w);
                 }
             }
         }

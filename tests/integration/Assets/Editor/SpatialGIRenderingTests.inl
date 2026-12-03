@@ -9,6 +9,8 @@ void CaptureCookedSpatialGI(const std::filesystem::path& package,
     EditorRenderingScope      scope(mode, hardware);
     EditorRenderingValidation validation;
     ASSERT_TRUE(scope.editor.Init());
+    // The material and alpha controls compare GI against PBR under the repository's fixture cubemap.
+    scope.editor.GetViewport().GetSceneRendering().InitializeEnvironment("papermill.ktx", {});
     ASSERT_TRUE(scope.editor.Load(package.string())) << scope.editor.GetError();
     EXPECT_FALSE(scope.editor.CanRecook());
     ASSERT_TRUE(scope.editor.ResizeViewport(256, 192));
@@ -16,11 +18,14 @@ void CaptureCookedSpatialGI(const std::filesystem::path& package,
     ASSERT_NO_FATAL_FAILURE(ConfigureAssetRendering(scope.editor));
     rc::RenderingSettings settings  = scope.editor.GetRenderingState().GetDraft();
     settings.algorithm              = rc::RenderAlgorithm::eVoxelGI;
+    settings.gi.optimal             = false;
     settings.gi.resolution          = 64;
     settings.gi.shadowMapResolution = 128;
     settings.gi.cone                = rc::VoxelGISettings{};
     settings.gi.cone.rayProvider =
         hardware ? rc::VoxelGISettings::RayProvider::Hardware : rc::VoxelGISettings::RayProvider::Voxel;
+    settings.environment.lighting         = true;
+    settings.environment.rotationDegrees  = 0.0f;
     settings.environment.intensity        = 1.0f;
     settings.lights[0].light.castsShadows = true;
     if (alpha)
@@ -44,6 +49,7 @@ void CaptureCookedSpatialGI(const std::filesystem::path& package,
     } while (!(hardware ? gi.UsesHardwareQueries() : (gi.UsesComputeQueries() && !gi.IsRefiningField()))
              && std::chrono::steady_clock::now() < deadline);
     ASSERT_TRUE(hardware ? gi.UsesHardwareQueries() : (gi.UsesComputeQueries() && !gi.IsRefiningField()));
+    ASSERT_EQ(rc::GetGIMethod(gi.GetSettings()), rc::GIMethod::Pixel);
     for (uint32_t frame = 0; frame < 16; ++frame)
     {
         ASSERT_TRUE(Frame(*scope.device, scope.editor));

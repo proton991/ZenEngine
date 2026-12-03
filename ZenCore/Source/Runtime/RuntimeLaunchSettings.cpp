@@ -75,47 +75,96 @@ template <class Archive> void Fields(Archive& archive, rc::DebugSelection& value
     archive.Field("mip", value.mip);
 }
 
-template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& value)
+template <class Archive> void Fields(Archive& archive, rc::PixelGatherControls& value)
 {
     archive.Field("rayProvider", value.rayProvider);
+    archive.Field("rayTracingPipeline", value.rayTracingPipeline, false);
+    archive.Field("rtShadows", value.rtShadows);
+    archive.Field("shadowReuse", value.shadowReuse, false);
+    archive.Field("historyFrames", value.historyFrames);
+    archive.Field("temporal", value.temporal);
+    archive.Field("filter", value.filter);
+    archive.Field("worldCacheSecondarySpecular", value.worldCacheSecondarySpecular, false);
+    archive.Field("worldCacheFeedback", value.worldCacheFeedback, false);
+    archive.Field("worldCacheSeed", value.worldCacheSeed, false);
+    archive.Field("restirSpatial", value.restirSpatial, false);
+    archive.Field("restirSpecular", value.restirSpecular, false);
+    archive.Field("restirSpatialVisibility", value.restirSpatialVisibility, false);
+    archive.Field("youngReceiverSamples", value.youngReceiverSamples, false);
+    archive.Field("bicubicHistory", value.bicubicHistory, false);
+    archive.Field("antiFirefly", value.antiFirefly, false);
+    archive.Field("dataDrivenAntiLag", value.dataDrivenAntiLag, false);
+    archive.Field("footprintReceivers", value.footprintReceivers, false);
+    archive.Field("rayIntensityScale", value.rayIntensityScale, false);
+    archive.Field("rayIntensityFallback", value.rayIntensityFallback, false);
+    archive.Field("reservoirWeightLimit", value.reservoirWeightLimit, false);
+    archive.Field("youngReceiverSampleCount", value.youngReceiverSampleCount, false);
+    archive.Field("youngReceiverAge", value.youngReceiverAge, false);
+    archive.Field("diffuseTemporalM", value.diffuseTemporalM, false);
+    archive.Field("reflectionTemporalM", value.reflectionTemporalM, false);
+    archive.Field("worldCacheSeedYoungFrames", value.worldCacheSeedYoungFrames, false);
+    archive.Field("historyFixFrames", value.historyFixFrames, false);
+    archive.Field("atrousPasses", value.atrousPasses, false);
+    archive.Field("atrousEdgeStrength", value.atrousEdgeStrength, false);
+    archive.Field("historyFixedFirefly", value.historyFixedFirefly, false);
+    archive.Field("tracedSpecularSky", value.tracedSpecularSky, false);
+    archive.Field("resolutionScaledHistory", value.resolutionScaledHistory, false);
+    archive.Field("continuousReflectionReprojection", value.continuousReflectionReprojection, false);
+}
+
+template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& value)
+{
+    Fields(archive, static_cast<rc::PixelGatherControls&>(value));
+    archive.Field("pixelGather", value.pixelGather, false);
+    if (value.pixelGather)
+    {
+        archive.Field("pixelGatherFallback", value.pixelGatherFallback, false);
+    }
     archive.Field("samples", value.samples);
     archive.Field("accelerationStructureBudgetMB", value.accelerationStructureBudgetMB);
     archive.Field("referenceSamples", value.referenceSamples);
     archive.Field("referenceTileStride", value.referenceTileStride, false);
     archive.Field("samplingPhase", value.samplingPhase, false);
-    archive.Field("historyFrames", value.historyFrames);
-    archive.Field("temporal", value.temporal);
     archive.Field("pixelResolutionDivisor", value.pixelResolutionDivisor, false);
     archive.Field("restirGI", value.restirGI, false);
-    archive.Field("restirSpatial", value.restirSpatial, false);
     archive.Field("restirSpatialSamples", value.restirSpatialSamples, false);
-    archive.Field("restirSpatialVisibility", value.restirSpatialVisibility, false);
-    archive.Field("restirSpecular", value.restirSpecular, false);
-    archive.Field("filter", value.filter);
-    archive.Field("dataDrivenAntiLag", value.dataDrivenAntiLag, false);
-    archive.Field("youngReceiverSamples", value.youngReceiverSamples, false);
     archive.Field("radianceCache", value.radianceCache, false);
     archive.Field("nativeProbeBenchmark", value.nativeProbeBenchmark, false);
     archive.Field("worldRadianceCache", value.worldRadianceCache, false);
-    archive.Field("worldCacheFeedback", value.worldCacheFeedback, false);
+    archive.Field("probeCacheRefine", value.probeCacheRefine, false);
+    archive.Field("probeCachePrefetch", value.probeCachePrefetch, false);
+    archive.Field("probeCacheMatureMix", value.probeCacheMatureMix, false);
+    archive.Field("probeRadianceCache", value.probeRadianceCache, false);
     archive.Field("probeSamplingPattern", value.probeSamplingPattern, false);
+    archive.Field("probePlacement", value.probePlacement, false);
+    archive.Field("probeJitterIndex", value.probeJitterIndex, false);
+    archive.Field("probeNearField", value.probeNearField, false);
+    archive.Field("nearFieldSpacing", value.nearFieldSpacing, false);
+    archive.Field("probeSpatialFilter", value.probeSpatialFilter, false);
+    archive.Field("probeGatherDiagnostic", value.probeGatherDiagnostic, false);
+    archive.Field("probeAnchorOwnership", value.probeAnchorOwnership, false);
+    archive.Field("probeFilterAnchors", value.probeFilterAnchors, false);
+    archive.Field("probeStillRecenter", value.probeStillRecenter, false);
+    archive.Field("probeGatherSlope", value.probeGatherSlope, false);
+    archive.Field("probeAnchorPersist", value.probeAnchorPersist, false);
+    archive.Field("probeGatherDedupe", value.probeGatherDedupe, false);
+    archive.Field("probeAdaptive", value.probeAdaptive, false);
+    archive.Field("probeStableAnchors", value.probeStableAnchors, false);
+    archive.Field("probeFilterDirect", value.probeFilterDirect, false);
+    archive.Field("probeFilterFast", value.probeFilterFast, false);
+    archive.Field("probeStableGather", value.probeStableGather, false);
+    archive.Field("probeAnchorRamp", value.probeAnchorRamp, false);
     archive.Field("glossySurfaceHistory", value.glossySurfaceHistory, false);
     archive.Field("roughFootprintHistory", value.roughFootprintHistory, false);
     archive.LegacyField("localHistoryResponse");
-    archive.Field("worldCacheSeed", value.worldCacheSeed, false);
     archive.Field("worldCacheTileSize", value.worldCacheTileSize, false);
     archive.Field("worldCacheHistory", value.worldCacheHistory, false);
     archive.Field("worldCacheUnusedFrames", value.worldCacheUnusedFrames, false);
     archive.Field("screenProbeGI", value.screenProbeGI, false);
     archive.Field("nativeShadowReuse", value.nativeShadowReuse, false);
-    archive.Field("shadowReuse", value.shadowReuse, false);
-    archive.Field("bicubicHistory", value.bicubicHistory, false);
-    archive.Field("antiFirefly", value.antiFirefly, false);
-    archive.Field("footprintReceivers", value.footprintReceivers, false);
     archive.Field("denoiserValidation", value.denoiserValidation, false);
     // Removed 2026-11-14: the GI denoiser no longer has an alternative. Older setups still load.
     archive.LegacyField("relaxDenoiser");
-    archive.Field("rayTracingPipeline", value.rayTracingPipeline, false);
     archive.Field("indirectDiffuse", value.indirectDiffuse);
     archive.Field("specularOcclusion", value.specularOcclusion);
     archive.Field("reflections", value.reflections);
@@ -123,7 +172,6 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("indirectIntensity", value.indirectIntensity);
     archive.Field("normalBiasVoxels", value.normalBiasVoxels);
     archive.Field("shadows", value.shadows);
-    archive.Field("rtShadows", value.rtShadows);
     archive.Field("analyticLighting", value.analyticLighting);
     archive.Field("environmentLighting", value.environmentLighting);
     archive.Field("emissiveLighting", value.emissiveLighting);

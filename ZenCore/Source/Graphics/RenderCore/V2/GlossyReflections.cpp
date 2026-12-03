@@ -176,7 +176,8 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
     const VoxelGISettings& settings  = voxelGI.GetSettings();
     m_uniforms.extent                = glm::uvec4(m_extent, m_valid && !reset ? 1u : 0u, 0u);
     const bool dualHistory           = settings.glossySurfaceHistory;
-    m_uniforms.control               = Vec4(settings.temporal ? (dualHistory ? 2 : 1) : 0, settings.filter ? 1 : 0, .4f, .08f);
+    m_uniforms.control =
+        Vec4(settings.temporal ? (dualHistory ? 2 : 1) : 0, settings.filter ? 1 : 0, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), .08f);
     RDGBufferDesc desc;
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
     desc.name                 = "glossy_raw";

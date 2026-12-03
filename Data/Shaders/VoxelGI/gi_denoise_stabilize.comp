@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "gi_denoise_common.glsl"
+#include "gi_denoise_settings.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 6) uniform sampler2D inputSky;
 layout(set = 1, binding = 7) uniform sampler2D inputSpecular;
@@ -199,10 +200,9 @@ void main()
             }
             // Reconstructed edge receivers retain slow history too. The current neighbourhood
             // clamp handles lighting changes; each packed signal age has eight bits.
-            uint historyLimit = hybrid.reservoir.w != 0u
-                                  ? min(255u, max(hybrid.sampling.z * max(hybrid.resolution.z * hybrid.resolution.z, 1u), 1u))
-                                  : min(8u, max(hybrid.sampling.z, 1u));
-            age               = min(historyAge / max(weights, vec2(1e-20)) + 1.0, vec2(historyLimit));
+            uint historyLimit =
+                hybrid.reservoir.w != 0u ? min(255u, max(DenoiseHistoryLimit(), 1u)) : min(8u, max(hybrid.sampling.z, 1u));
+            age = min(historyAge / max(weights, vec2(1e-20)) + 1.0, vec2(historyLimit));
             if (weights.x > 0.01)
             {
                 if (DENOISE_SKY_ENABLED)

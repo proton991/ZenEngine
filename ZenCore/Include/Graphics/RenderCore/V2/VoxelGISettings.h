@@ -46,6 +46,7 @@ enum class GIMethod : uint32_t
     PixelCache,       // Hits shaded from the world radiance cache, which adds bounces. RT pipeline or Compute.
     PixelReSTIRCache, // Reservoir reuse with cached hit shading. RT pipeline.
     ScreenProbes,     // World-anchored screen probes gathered at full resolution, with the world cache.
+    PixelGather,      // RT-pipeline per-pixel gather with bounded reuse and seeded denoising.
     Count
 };
 

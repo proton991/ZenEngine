@@ -13,30 +13,64 @@ constexpr GIMethod   kOptimalMethod   = GIMethod::ScreenProbes;
 constexpr GIDenoiser kOptimalDenoiser = GIDenoiser::Spatiotemporal;
 constexpr GIShadows  kOptimalShadows  = GIShadows::RayTracedReuse;
 
-const char* const kMethodNames[]      = {"per-pixel", "per-pixel-restir", "per-pixel-cache", "per-pixel-restir-cache",
-                                         "screen-probes"};
+const char* const kMethodNames[]      = {"per-pixel",     "per-pixel-restir", "per-pixel-cache", "per-pixel-restir-cache",
+                                         "screen-probes", "pixel-gather"};
 const char* const kTracingNames[]     = {"auto", "compute", "ray-queries", "rt-pipeline"};
 const char* const kDenoiserNames[]    = {"spatiotemporal", "temporal", "spatial", "off"};
 const char* const kShadowNames[]      = {"maps", "ray-traced", "ray-traced-reuse"};
+const char* const kProbeCacheNames[]  = {"off", "guide", "farField"};
 const char* const kPresetNames[]      = {"custom", "low", "medium", "high", "ultra", "native", "balanced", "optimal"};
 
-constexpr GIConfigOption kOptions[]   = {
+// These controls can retain different values on the hardware gather and its per-pixel fallback.
+#define ZEN_PIXEL_OPTION(name, values)          \
+    {"voxel_gi_" name, values, true},           \
+    {                                           \
+        "voxel_gi_fallback_" name, values, true \
+    }
+constexpr GIConfigOption kOptions[] = {
     {"voxel_gi_enabled", "true|false", false},
     {"voxel_gi_preset", "optimal|custom|balanced|native|low|medium|high|ultra", false},
-    {"voxel_gi_method", "per-pixel|per-pixel-restir|per-pixel-cache|per-pixel-restir-cache|screen-probes", true},
+    {"voxel_gi_method", "per-pixel|per-pixel-restir|per-pixel-cache|per-pixel-restir-cache|screen-probes|pixel-gather", true},
     {"voxel_gi_tracing", "auto|compute|ray-queries|rt-pipeline", true},
+    {"voxel_gi_fallback_ray_provider", "auto|voxel|hardware", true},
+    {"voxel_gi_fallback_ray_tracing_pipeline", "true|false", true},
+    {"voxel_gi_fallback_rt_shadows", "true|false", true},
+    {"voxel_gi_fallback_shadow_reuse", "true|false", true},
+    {"voxel_gi_fallback_temporal", "true|false", true},
+    {"voxel_gi_fallback_filter", "true|false", true},
     {"voxel_gi_pixel_resolution_divisor", "auto|1|2|4", true},
-    {"voxel_gi_restir_spatial", "true|false", true},
+    ZEN_PIXEL_OPTION("restir_spatial", "true|false"),
+    ZEN_PIXEL_OPTION("ray_intensity_scale", "0..65504"),
+    ZEN_PIXEL_OPTION("ray_intensity_fallback", "0..65504"),
+    ZEN_PIXEL_OPTION("reservoir_weight_limit", "0..65504"),
+    ZEN_PIXEL_OPTION("young_receiver_sample_count", "0..32"),
+    ZEN_PIXEL_OPTION("young_receiver_age", "0..64"),
+    ZEN_PIXEL_OPTION("diffuse_temporal_m", "1..120"),
+    ZEN_PIXEL_OPTION("reflection_temporal_m", "1..120"),
+    ZEN_PIXEL_OPTION("world_cache_seed_young_frames", "0..32"),
+    ZEN_PIXEL_OPTION("history_fix_frames", "1..32"),
+    ZEN_PIXEL_OPTION("atrous_passes", "0..3"),
+    ZEN_PIXEL_OPTION("atrous_edge_strength", "0.125..8"),
+    ZEN_PIXEL_OPTION("history_fixed_firefly", "true|false"),
+    ZEN_PIXEL_OPTION("traced_specular_sky", "true|false"),
+    ZEN_PIXEL_OPTION("resolution_scaled_history", "true|false"),
+    ZEN_PIXEL_OPTION("continuous_reflection_reprojection", "true|false"),
+    ZEN_PIXEL_OPTION("history_frames", "1..256"),
+    ZEN_PIXEL_OPTION("restir_spatial_visibility", "true|false"),
     {"voxel_gi_restir_spatial_samples", "1..4", true},
     {"voxel_gi_field_resolution", "32|64", true},
     {"voxel_resolution", "64|128|256", true},
     {"voxel_gi_denoiser", "spatiotemporal|temporal|spatial|off", true},
-    {"voxel_gi_bicubic_history", "true|false", true},
-    {"voxel_gi_data_driven_anti_lag", "true|false", true},
-    {"voxel_gi_anti_firefly", "true|false", true},
-    {"voxel_gi_young_receiver_samples", "true|false", true},
-    {"voxel_gi_footprint_receivers", "true|false", true},
-    {"voxel_gi_world_cache_seed", "true|false", true},
+    ZEN_PIXEL_OPTION("bicubic_history", "true|false"),
+    ZEN_PIXEL_OPTION("data_driven_anti_lag", "true|false"),
+    ZEN_PIXEL_OPTION("anti_firefly", "true|false"),
+    ZEN_PIXEL_OPTION("young_receiver_samples", "true|false"),
+    ZEN_PIXEL_OPTION("footprint_receivers", "true|false"),
+    {"voxel_gi_probe_radiance_cache", "off|guide|farField", false},
+    ZEN_PIXEL_OPTION("world_cache_secondary_specular", "true|false"),
+    ZEN_PIXEL_OPTION("world_cache_feedback", "true|false"),
+    ZEN_PIXEL_OPTION("restir_specular", "true|false"),
+    ZEN_PIXEL_OPTION("world_cache_seed", "true|false"),
     {"voxel_gi_world_cache_tile_size", "6..16", true},
     {"voxel_gi_world_cache_history", "1..128", true},
     {"voxel_gi_world_cache_unused_frames", "1..4096", true},
@@ -52,25 +86,15 @@ constexpr GIConfigOption kOptions[]   = {
     {"voxel_gi_shadow_enabled", "true|false", false},
 };
 
+#undef ZEN_PIXEL_OPTION
+
 // Lower-level and older keys that also choose the configuration. Present in a config, they turn the
 // optimal configuration off like the table's configuration options. UpdateGIConfigText replaces them.
-const char* const kLegacyConfigurationKeys[] = {"voxel_gi_mode",
-                                                "voxel_gi_backend",
-                                                "voxel_gi_ray_provider",
-                                                "voxel_gi_ray_tracing_pipeline",
-                                                "voxel_gi_restir",
-                                                "voxel_gi_restir_specular",
-                                                "voxel_gi_restir_spatial_visibility",
-                                                "voxel_gi_screen_probes",
-                                                "voxel_gi_world_radiance_cache",
-                                                "voxel_gi_world_cache_feedback",
-                                                "voxel_gi_temporal",
-                                                "voxel_gi_filter",
-                                                "voxel_gi_rt_shadows",
-                                                "voxel_gi_native_shadow_reuse",
-                                                "voxel_gi_shadow_reuse",
-                                                "voxel_gi_samples",
-                                                "voxel_gi_history_frames"};
+const char* const kLegacyConfigurationKeys[] = {
+    "voxel_gi_mode",   "voxel_gi_backend",       "voxel_gi_ray_provider",         "voxel_gi_ray_tracing_pipeline",
+    "voxel_gi_restir", "voxel_gi_screen_probes", "voxel_gi_world_radiance_cache", "voxel_gi_temporal",
+    "voxel_gi_filter", "voxel_gi_rt_shadows",    "voxel_gi_native_shadow_reuse",  "voxel_gi_shadow_reuse",
+    "voxel_gi_samples"};
 
 // Options that no longer change anything. Configs and ZenApp arguments that still set one load: LoadVoxelGISettings
 // validates the value and ignores it, and UpdateGIConfigText drops the line. Help and saved configs omit them.
@@ -127,7 +151,29 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
     optimal.cone.samplingPhase = settings.cone.samplingPhase;
     // Setup-only probe experiments survive the optimal configuration. The world-cache seed is a configuration key:
     // enabling it makes the settings custom, so a saved engine.cfg keeps it.
+    optimal.cone.probeCacheRefine      = settings.cone.probeCacheRefine;
+    optimal.cone.probeCachePrefetch    = settings.cone.probeCachePrefetch;
+    optimal.cone.probeCacheMatureMix   = settings.cone.probeCacheMatureMix;
+    optimal.cone.probeRadianceCache    = settings.cone.probeRadianceCache;
     optimal.cone.probeSamplingPattern  = settings.cone.probeSamplingPattern;
+    optimal.cone.probePlacement        = settings.cone.probePlacement;
+    optimal.cone.probeJitterIndex      = settings.cone.probeJitterIndex;
+    optimal.cone.probeNearField        = settings.cone.probeNearField;
+    optimal.cone.nearFieldSpacing      = settings.cone.nearFieldSpacing;
+    optimal.cone.probeSpatialFilter    = settings.cone.probeSpatialFilter;
+    optimal.cone.probeGatherDiagnostic = settings.cone.probeGatherDiagnostic;
+    optimal.cone.probeAnchorOwnership  = settings.cone.probeAnchorOwnership;
+    optimal.cone.probeFilterAnchors    = settings.cone.probeFilterAnchors;
+    optimal.cone.probeStillRecenter    = settings.cone.probeStillRecenter;
+    optimal.cone.probeGatherSlope      = settings.cone.probeGatherSlope;
+    optimal.cone.probeAnchorPersist    = settings.cone.probeAnchorPersist;
+    optimal.cone.probeGatherDedupe     = settings.cone.probeGatherDedupe;
+    optimal.cone.probeAdaptive         = settings.cone.probeAdaptive;
+    optimal.cone.probeStableAnchors    = settings.cone.probeStableAnchors;
+    optimal.cone.probeFilterDirect     = settings.cone.probeFilterDirect;
+    optimal.cone.probeFilterFast       = settings.cone.probeFilterFast;
+    optimal.cone.probeStableGather     = settings.cone.probeStableGather;
+    optimal.cone.probeAnchorRamp       = settings.cone.probeAnchorRamp;
     optimal.cone.glossySurfaceHistory  = settings.cone.glossySurfaceHistory;
     optimal.cone.roughFootprintHistory = settings.cone.roughFootprintHistory;
     optimal.optimal                    = true;
@@ -145,6 +191,12 @@ const char* FormatBool(bool value)
     return value ? "true" : "false";
 }
 
+constexpr std::string_view kFallbackPrefix = "voxel_gi_fallback_";
+std::string                FallbackControlKey(std::string_view key)
+{
+    return "voxel_gi_" + std::string(key.substr(kFallbackPrefix.size()));
+}
+
 std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings& settings, bool enabled)
 {
     const VoxelGISettings& cone          = settings.cone;
@@ -158,6 +210,12 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     {
         value = IsOptimalVoxelGIConfiguration(settings) ? "optimal" : "custom";
     }
+    else if (key.starts_with(kFallbackPrefix))
+    {
+        VoxelGIRuntimeSettings fallback = settings;
+        SetGIMethod(fallback.cone, GIMethod::PixelReSTIRCache);
+        value = GetGIOptionValue(FallbackControlKey(key), fallback, enabled);
+    }
     else if (key == "voxel_gi_method")
     {
         value = GetGIMethodName(GetGIMethod(cone));
@@ -170,9 +228,111 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     {
         value = cone.pixelResolutionDivisor == 0 ? "auto" : std::to_string(cone.pixelResolutionDivisor);
     }
+    else if (key == "voxel_gi_ray_provider")
+    {
+        value = cone.rayProvider == VoxelGISettings::RayProvider::Hardware ? "hardware"
+              : cone.rayProvider == VoxelGISettings::RayProvider::Voxel    ? "voxel"
+                                                                           : "auto";
+    }
+    else if (key == "voxel_gi_ray_tracing_pipeline")
+    {
+        value = FormatBool(cone.rayTracingPipeline);
+    }
+    else if (key == "voxel_gi_rt_shadows")
+    {
+        value = FormatBool(cone.rtShadows);
+    }
+    else if (key == "voxel_gi_shadow_reuse")
+    {
+        value = FormatBool(cone.shadowReuse);
+    }
+    else if (key == "voxel_gi_temporal")
+    {
+        value = FormatBool(cone.temporal);
+    }
+    else if (key == "voxel_gi_filter")
+    {
+        value = FormatBool(cone.filter);
+    }
+    else if (key == "voxel_gi_restir_specular")
+    {
+        value = FormatBool(cone.restirSpecular);
+    }
+    else if (key == "voxel_gi_world_cache_feedback")
+    {
+        value = FormatBool(cone.worldCacheFeedback);
+    }
     else if (key == "voxel_gi_restir_spatial")
     {
         value = FormatBool(cone.restirSpatial);
+    }
+    else if (key == "voxel_gi_ray_intensity_scale")
+    {
+        value = fmt::format("{}", cone.rayIntensityScale);
+    }
+    else if (key == "voxel_gi_ray_intensity_fallback")
+    {
+        value = fmt::format("{}", cone.rayIntensityFallback);
+    }
+    else if (key == "voxel_gi_reservoir_weight_limit")
+    {
+        value = fmt::format("{}", cone.reservoirWeightLimit);
+    }
+    else if (key == "voxel_gi_young_receiver_sample_count")
+    {
+        value = fmt::format("{}", cone.youngReceiverSampleCount);
+    }
+    else if (key == "voxel_gi_young_receiver_age")
+    {
+        value = fmt::format("{}", cone.youngReceiverAge);
+    }
+    else if (key == "voxel_gi_diffuse_temporal_m")
+    {
+        value = fmt::format("{}", cone.diffuseTemporalM);
+    }
+    else if (key == "voxel_gi_reflection_temporal_m")
+    {
+        value = fmt::format("{}", cone.reflectionTemporalM);
+    }
+    else if (key == "voxel_gi_world_cache_seed_young_frames")
+    {
+        value = fmt::format("{}", cone.worldCacheSeedYoungFrames);
+    }
+    else if (key == "voxel_gi_history_fix_frames")
+    {
+        value = fmt::format("{}", cone.historyFixFrames);
+    }
+    else if (key == "voxel_gi_atrous_passes")
+    {
+        value = fmt::format("{}", cone.atrousPasses);
+    }
+    else if (key == "voxel_gi_atrous_edge_strength")
+    {
+        value = fmt::format("{}", cone.atrousEdgeStrength);
+    }
+    else if (key == "voxel_gi_history_fixed_firefly")
+    {
+        value = FormatBool(cone.historyFixedFirefly);
+    }
+    else if (key == "voxel_gi_traced_specular_sky")
+    {
+        value = FormatBool(cone.tracedSpecularSky);
+    }
+    else if (key == "voxel_gi_continuous_reflection_reprojection")
+    {
+        value = FormatBool(cone.continuousReflectionReprojection);
+    }
+    else if (key == "voxel_gi_resolution_scaled_history")
+    {
+        value = FormatBool(cone.resolutionScaledHistory);
+    }
+    else if (key == "voxel_gi_history_frames")
+    {
+        value = fmt::format("{}", cone.historyFrames);
+    }
+    else if (key == "voxel_gi_restir_spatial_visibility")
+    {
+        value = FormatBool(cone.restirSpatialVisibility);
     }
     else if (key == "voxel_gi_restir_spatial_samples")
     {
@@ -221,6 +381,14 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     else if (key == "voxel_gi_world_cache_unused_frames")
     {
         value = std::to_string(cone.worldCacheUnusedFrames);
+    }
+    else if (key == "voxel_gi_probe_radiance_cache")
+    {
+        value = kProbeCacheNames[static_cast<uint32_t>(cone.probeRadianceCache)];
+    }
+    else if (key == "voxel_gi_world_cache_secondary_specular")
+    {
+        value = FormatBool(cone.worldCacheSecondarySpecular);
     }
     else if (key == "voxel_gi_world_cache_seed")
     {
@@ -272,7 +440,24 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
 // Options written for these settings: the optimal configuration omits what it chooses itself.
 bool WritesGIOption(const GIConfigOption& option, const VoxelGIRuntimeSettings& settings)
 {
-    return !IsOptimalVoxelGIConfiguration(settings) || !option.configuration;
+    const std::string_view key   = option.key;
+    bool                   write = !IsOptimalVoxelGIConfiguration(settings) || !option.configuration;
+    if (key.starts_with(kFallbackPrefix))
+    {
+        write = false;
+        if (settings.cone.pixelGather)
+        {
+            const std::string control = FallbackControlKey(key);
+            // Tracing and Shadows export one combined value. Recover the raw fields that reading
+            // those combined names would set, including Auto's RT pipeline and Maps' reuse flag.
+            const std::string active =
+                control == "voxel_gi_ray_tracing_pipeline" ? FormatBool(GetGITracing(settings.cone) != GITracing::RayQueries)
+                : control == "voxel_gi_shadow_reuse" ? FormatBool(GetGIShadows(settings.cone) == GIShadows::RayTracedReuse)
+                                                     : GetGIOptionValue(control, settings, true);
+            write = GetGIOptionValue(key, settings, true) != active;
+        }
+    }
+    return write;
 }
 
 bool IsGIConfigKey(std::string_view key)
@@ -330,7 +515,11 @@ void CopyVoxelGIContent(const VoxelGIRuntimeSettings& source, VoxelGIRuntimeSett
 GIMethod GetGIMethod(const VoxelGISettings& settings)
 {
     GIMethod method = settings.restirGI ? GIMethod::PixelReSTIR : GIMethod::Pixel;
-    if (settings.screenProbeGI)
+    if (settings.pixelGather)
+    {
+        method = GIMethod::PixelGather;
+    }
+    else if (settings.screenProbeGI)
     {
         method = GIMethod::ScreenProbes;
     }
@@ -343,10 +532,45 @@ GIMethod GetGIMethod(const VoxelGISettings& settings)
 
 void SetGIMethod(VoxelGISettings& settings, GIMethod method)
 {
+    const bool gather = method == GIMethod::PixelGather;
+    if (gather != settings.pixelGather)
+    {
+        PixelGatherControls& controls = settings;
+        if (gather)
+        {
+            settings.pixelGatherFallback              = controls;
+            controls                                  = {};
+            settings.rayTracingPipeline               = true;
+            settings.shadowReuse                      = true;
+            settings.historyFrames                    = 60;
+            settings.dataDrivenAntiLag                = false;
+            settings.worldCacheSeed                   = true;
+            settings.worldCacheSecondarySpecular      = true;
+            settings.rayIntensityScale                = 8.0f;
+            settings.rayIntensityFallback             = 32.0f;
+            settings.reservoirWeightLimit             = 16.0f;
+            settings.youngReceiverSampleCount         = 12;
+            settings.reflectionTemporalM              = 8;
+            settings.worldCacheSeedYoungFrames        = 4;
+            settings.historyFixFrames                 = 4;
+            settings.atrousPasses                     = 2;
+            settings.atrousEdgeStrength               = 2.0f;
+            settings.historyFixedFirefly              = true;
+            settings.tracedSpecularSky                = true;
+            settings.resolutionScaledHistory          = false;
+            settings.continuousReflectionReprojection = true;
+        }
+        else
+        {
+            controls                     = settings.pixelGatherFallback;
+            settings.pixelGatherFallback = {};
+        }
+    }
+    settings.pixelGather   = gather;
     settings.screenProbeGI = method == GIMethod::ScreenProbes;
-    settings.restirGI      = method == GIMethod::PixelReSTIR || method == GIMethod::PixelReSTIRCache;
+    settings.restirGI      = gather || method == GIMethod::PixelReSTIR || method == GIMethod::PixelReSTIRCache;
     settings.worldRadianceCache =
-        method == GIMethod::PixelCache || method == GIMethod::PixelReSTIRCache || method == GIMethod::ScreenProbes;
+        settings.screenProbeGI || gather || method == GIMethod::PixelCache || method == GIMethod::PixelReSTIRCache;
 }
 
 const char* GetGIMethodName(GIMethod method)
@@ -375,6 +599,12 @@ void SetGITracing(VoxelGISettings& settings, GITracing tracing)
                                 : tracing == GITracing::Compute   ? Provider::Voxel
                                                                   : Provider::Hardware;
     settings.rayTracingPipeline = tracing != GITracing::RayQueries;
+    if (settings.pixelGather)
+    {
+        // A tracing override explicitly supplied after selecting the method also governs fallback.
+        settings.pixelGatherFallback.rayProvider        = settings.rayProvider;
+        settings.pixelGatherFallback.rayTracingPipeline = settings.rayTracingPipeline;
+    }
 }
 
 const char* GetGITracingName(GITracing tracing)
@@ -420,9 +650,10 @@ const char* GetGIShadowsName(GIShadows shadows)
 
 const char* GetGIMethodUnavailableReason(GIMethod method, GITracing tracing)
 {
-    const bool restir = method == GIMethod::PixelReSTIR || method == GIMethod::PixelReSTIRCache;
-    const bool cache =
-        method == GIMethod::PixelCache || method == GIMethod::PixelReSTIRCache || method == GIMethod::ScreenProbes;
+    const bool restir =
+        method == GIMethod::PixelReSTIR || method == GIMethod::PixelReSTIRCache || method == GIMethod::PixelGather;
+    const bool  cache  = method == GIMethod::PixelCache || method == GIMethod::PixelReSTIRCache
+                      || method == GIMethod::ScreenProbes || method == GIMethod::PixelGather;
     const char* reason = nullptr;
     if (restir && tracing == GITracing::Compute)
     {
@@ -505,6 +736,10 @@ bool ApplyVoxelGIPreset(VoxelGIPreset preset, VoxelGIRuntimeSettings& settings)
     }
     else if (valid)
     {
+        if (settings.cone.pixelGather)
+        {
+            SetGIMethod(settings.cone, GIMethod::Pixel);
+        }
         settings.optimal                     = false;
         settings.resolution                  = preset >= VoxelGIPreset::Ultra ? 256 : preset == VoxelGIPreset::High ? 128 : 64;
         settings.cone.screenProbeGI          = preset == VoxelGIPreset::Native;
@@ -595,6 +830,18 @@ const char* ResolveVoxelGIAutomaticProvider(VoxelGIRuntimeSettings& settings, co
         // An edited configuration field wins over the optimal choice.
         settings.optimal = false;
     }
+    if (settings.cone.pixelGather
+        && (GetGITracingUnavailableReason(GITracing::RayTracingPipeline, gpu) != nullptr
+            || settings.cone.rayProvider == VoxelGISettings::RayProvider::Voxel || !settings.cone.rayTracingPipeline))
+    {
+        const VoxelGISettings::RayProvider provider = settings.cone.rayProvider;
+        SetGIMethod(settings.cone, GIMethod::PixelReSTIRCache);
+        // A backend override can be applied directly by a launch after the method was selected.
+        if (provider != VoxelGISettings::RayProvider::Auto)
+        {
+            settings.cone.rayProvider = provider;
+        }
+    }
     if (settings.cone.rayProvider == VoxelGISettings::RayProvider::Auto)
     {
         // Capability decides, never device or driver identity. Usable ray queries imply the
@@ -615,10 +862,71 @@ bool ValidateVoxelGIRuntimeSettings(const VoxelGIRuntimeSettings& settings)
                     || settings.asyncCompute == platform::AsyncComputeMode::eAuto;
 
     return (settings.resolution == 64 || settings.resolution == 128 || settings.resolution == 256)
-        && ValidateVoxelGISettings(settings.cone) && async
-        && (!settings.averagedReflectance || settings.reflectanceBudgetBytes != 0) && settings.shadowMapResolution >= 128
-        && settings.shadowMapResolution <= 2048;
+        && ValidateVoxelGISettings(settings.cone)
+        && (!settings.cone.pixelGather
+            || (settings.cone.restirGI && settings.cone.worldRadianceCache && !settings.cone.screenProbeGI))
+        && async && (!settings.averagedReflectance || settings.reflectanceBudgetBytes != 0)
+        && settings.shadowMapResolution >= 128 && settings.shadowMapResolution <= 2048;
 }
+
+namespace
+{
+// Combined choices take precedence over their raw controls.
+bool ReadCombinedControls(const platform::ConfigLoader& config, VoxelGISettings& settings)
+{
+    GITracing  tracing  = GetGITracing(settings);
+    GIDenoiser denoiser = GetGIDenoiser(settings);
+    GIShadows  shadows  = GetGIShadows(settings);
+    const bool valid    = ReadName(config, "voxel_gi_tracing", kTracingNames, tracing)
+                       && ReadName(config, "voxel_gi_denoiser", kDenoiserNames, denoiser)
+                       && ReadName(config, "voxel_gi_shadows", kShadowNames, shadows);
+    if (valid)
+    {
+        if (config.HasKey("voxel_gi_tracing"))
+        {
+            SetGITracing(settings, tracing);
+        }
+        if (config.HasKey("voxel_gi_denoiser"))
+        {
+            SetGIDenoiser(settings, denoiser);
+        }
+        if (config.HasKey("voxel_gi_shadows"))
+        {
+            SetGIShadows(settings, shadows);
+        }
+    }
+    return valid;
+}
+
+bool ReadFallbackControls(const platform::ConfigLoader& config, VoxelGISettings& settings)
+{
+    VoxelGISettings fallback = settings;
+    SetGIMethod(fallback, GIMethod::PixelReSTIRCache);
+    // Explicit user controls apply on either tier. A saved configuration only needs fallback
+    // keys for values that differ, for example an authored 23-frame window under a 60-frame gather.
+    bool        valid = LoadVoxelGISettings(config, fallback, fallback) && ReadCombinedControls(config, fallback);
+    std::string overrides;
+    for (const GIConfigOption& option : kOptions)
+    {
+        const std::string_view key = option.key;
+        if (key.starts_with(kFallbackPrefix) && config.HasKey(option.key))
+        {
+            overrides += FallbackControlKey(key) + "=" + config.GetString(option.key, "") + "\n";
+        }
+    }
+    if (valid && !overrides.empty())
+    {
+        std::istringstream     stream(overrides);
+        platform::ConfigLoader fallbackConfig(stream);
+        valid = LoadVoxelGISettings(fallbackConfig, fallback, fallback);
+    }
+    if (valid)
+    {
+        settings.pixelGatherFallback = fallback;
+    }
+    return valid;
+}
+} // namespace
 
 bool LoadVoxelGIRuntimeSettings(const platform::ConfigLoader& config,
                                 VoxelGIRuntimeSettings&       output,
@@ -654,6 +962,12 @@ bool LoadVoxelGIRuntimeSettings(const platform::ConfigLoader& config,
         settings.cone.rayTracingPipeline = true;
     }
 
+    GIMethod method = GetGIMethod(settings.cone);
+    presetValid     = presetValid && ReadName(config, "voxel_gi_method", kMethodNames, method);
+    if (presetValid && config.HasKey("voxel_gi_method"))
+    {
+        SetGIMethod(settings.cone, method);
+    }
     const std::string async =
         config.GetString("async_compute", settings.asyncCompute == platform::AsyncComputeMode::eAuto ? "auto" : "off");
 
@@ -669,34 +983,19 @@ bool LoadVoxelGIRuntimeSettings(const platform::ConfigLoader& config,
                       && budgetMiB <= std::numeric_limits<uint64_t>::max() / (1024 * 1024)
                       && config.ReadNumber("shadow_map_resolution", settings.shadowMapResolution);
 
-    // The combined keys follow the lower-level keys they set, so they decide when both are present.
-    GIMethod   method   = GetGIMethod(settings.cone);
-    GITracing  tracing  = GetGITracing(settings.cone);
-    GIDenoiser denoiser = GetGIDenoiser(settings.cone);
-    GIShadows  shadows  = GetGIShadows(settings.cone);
-    valid               = valid && ReadName(config, "voxel_gi_method", kMethodNames, method)
-                       && ReadName(config, "voxel_gi_tracing", kTracingNames, tracing)
-                       && ReadName(config, "voxel_gi_denoiser", kDenoiserNames, denoiser)
-                       && ReadName(config, "voxel_gi_shadows", kShadowNames, shadows);
+    if (valid && config.HasKey("voxel_gi_method"))
+    {
+        SetGIMethod(settings.cone, method);
+    }
+    valid = valid && ReadName(config, "voxel_gi_probe_radiance_cache", kProbeCacheNames, settings.cone.probeRadianceCache)
+         && ReadCombinedControls(config, settings.cone);
+    if (valid && settings.cone.pixelGather)
+    {
+        valid = ReadFallbackControls(config, settings.cone);
+    }
 
     if (valid)
     {
-        if (config.HasKey("voxel_gi_method"))
-        {
-            SetGIMethod(settings.cone, method);
-        }
-        if (config.HasKey("voxel_gi_tracing"))
-        {
-            SetGITracing(settings.cone, tracing);
-        }
-        if (config.HasKey("voxel_gi_denoiser"))
-        {
-            SetGIDenoiser(settings.cone, denoiser);
-        }
-        if (config.HasKey("voxel_gi_shadows"))
-        {
-            SetGIShadows(settings.cone, shadows);
-        }
         settings.optimal      = settings.optimal && !HasConfigurationKey(config);
 
         settings.asyncCompute = async == "auto" ? platform::AsyncComputeMode::eAuto : platform::AsyncComputeMode::eDisabled;

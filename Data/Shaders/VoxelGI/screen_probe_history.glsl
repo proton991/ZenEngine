@@ -23,6 +23,23 @@ layout(set = 1, binding = 136) uniform sampler2D previousSky;
 layout(set = 1, binding = 137) uniform sampler2D previousBounce;
 layout(set = 1, binding = 138, rgba16f) writeonly uniform image2D outputSky;
 layout(set = 1, binding = 139, rgba16f) writeonly uniform image2D outputBounce;
+// Rough reflections from the probes: radiance and escape weight; a negative weight marks a receiver for a reflection
+// ray after this pass. Jittered probes keep no reflection history of their own, so their rough reflections share this
+// history, as Lumen's screen-probe temporal filter keeps RoughSpecularIndirectHistory beside the diffuse one.
+layout(set = 1, binding = 143) uniform sampler2D inputSpecular;
+layout(set = 1, binding = 144) uniform sampler2D previousSpecular;
+layout(set = 1, binding = 145, rgba16f) writeonly uniform image2D outputSpecular;
+// The second, ten-frame stage over the first one's output. With stateless probes the two stages are the probes'
+// former 32-frame window followed by this history's ten frames, the same temporal response moved to the screen.
+// Otherwise it copies the first stage.
+layout(set = 1, binding = 146) uniform sampler2D previousSmoothedSky;
+layout(set = 1, binding = 147) uniform sampler2D previousSmoothedBounce;
+layout(set = 1, binding = 148) uniform sampler2D previousSmoothedSpecular;
+layout(set = 1, binding = 160, rgba16f) writeonly uniform image2D outputSmoothedSky;
+layout(set = 1, binding = 161, rgba16f) writeonly uniform image2D outputSmoothedBounce;
+layout(set = 1, binding = 162, rgba16f) writeonly uniform image2D outputSmoothedSpecular;
+// Sky, bounce and reflection of the first stage, then of the second.
+const uint kHistorySignals = 6u;
 layout(std430, set = 1, binding = 87) readonly buffer FilteredScreenProbeLighting
 {
     vec4 filteredProbeLighting[];
@@ -45,12 +62,19 @@ layout(std430, set = 1, binding = 141) writeonly buffer ScreenProbeHistoryGuide
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
 // Lumen's screen-space temporal filter keeps at most ten frames (MaxFramesAccumulated), whatever changed.
 const float kPixelHistoryLimit = 10.0;
+// Stateless probes leave this history the only temporal average. It then keeps the probes' constant window
+// (kProbeHistoryFrames), so a still view averages as many frames as anchored probes did.
+float PixelHistoryLimit()
+{
+    return ProbeStateless() ? kProbeHistoryFrames : kPixelHistoryLimit;
+}
 const int   kTileWidth         = int(ZEN_SCREEN_PROBE_SPACING);
 const int   kVarianceRadius    = 2;
 const int   kNeighborhoodWidth = kTileWidth + 2 * kVarianceRadius;
 const int   kHistoryLanes      = kTileWidth * kTileWidth;
-shared vec2 gatherLuminance[kNeighborhoodWidth * kNeighborhoodWidth];
-shared vec4 gatherRows[kTileWidth * kNeighborhoodWidth];
+shared vec3 gatherLuminance[kNeighborhoodWidth * kNeighborhoodWidth];
+shared vec3 gatherRows[kTileWidth * kNeighborhoodWidth];
+shared vec3 gatherSquares[kTileWidth * kNeighborhoodWidth];
 shared uint needsVariance;
 
 struct HistoryProbe
@@ -190,6 +214,28 @@ vec4 PixelHistoryCubic(sampler2D history, ivec2 base, vec2 fraction)
     return max(value / max(weight, 1e-20), vec4(0));
 }
 
+// One previous history signal (kHistorySignals order) at a pixel, and its Catmull-Rom resample.
+vec4 PreviousSignal(uint signal, ivec2 p)
+{
+    vec4 value = signal == 0u ? texelFetch(previousSky, p, 0)
+               : signal == 1u ? texelFetch(previousBounce, p, 0)
+               : signal == 2u ? texelFetch(previousSpecular, p, 0)
+               : signal == 3u ? texelFetch(previousSmoothedSky, p, 0)
+               : signal == 4u ? texelFetch(previousSmoothedBounce, p, 0)
+                              : texelFetch(previousSmoothedSpecular, p, 0);
+    return value;
+}
+vec4 PreviousSignalCubic(uint signal, ivec2 base, vec2 fraction)
+{
+    vec4 value = signal == 0u ? PixelHistoryCubic(previousSky, base, fraction)
+               : signal == 1u ? PixelHistoryCubic(previousBounce, base, fraction)
+               : signal == 2u ? PixelHistoryCubic(previousSpecular, base, fraction)
+               : signal == 3u ? PixelHistoryCubic(previousSmoothedSky, base, fraction)
+               : signal == 4u ? PixelHistoryCubic(previousSmoothedBounce, base, fraction)
+                              : PixelHistoryCubic(previousSmoothedSpecular, base, fraction);
+    return value;
+}
+
 // The eight outer taps of the cubic footprint also show the same surface.
 bool PixelHistoryCubicValid(ivec2 base, ivec2 extent, GIDenoiseGuide guide)
 {
@@ -207,10 +253,12 @@ void LoadPixelHistory(ivec2                   pixel,
                       ivec2                   extent,
                       GIDenoiseGuide          guide,
                       PackedProbeHistoryGuide currentGuide,
-                      out vec4                sky,
-                      out vec4                bounce)
+                      out vec4                history[kHistorySignals])
 {
-    sky = bounce       = vec4(0);
+    for (uint signal = 0u; signal < kHistorySignals; ++signal)
+    {
+        history[signal] = vec4(0);
+    }
     bool stationary    = hybrid.resolution.w != 0u;
     vec4 clip          = hybrid.previousProjectionView * vec4(guide.position, 1);
     vec2 previousPixel = stationary ? vec2(pixel) : (clip.xy / max(clip.w, 1e-20) * .5 + .5) * vec2(extent) - .5;
@@ -249,29 +297,23 @@ void LoadPixelHistory(ivec2                   pixel,
         complete = complete && valid;
         if (valid && weight > 0.0)
         {
-            sky     += weight * texelFetch(previousSky, p, 0);
-            bounce  += weight * texelFetch(previousBounce, p, 0);
+            for (uint signal = 0u; signal < kHistorySignals; ++signal)
+            {
+                history[signal] += weight * PreviousSignal(signal, p);
+            }
             support += weight;
         }
     }
-    if (complete && PixelHistoryCubicValid(base, extent, guide))
+    bool cubic = complete && PixelHistoryCubicValid(base, extent, guide);
+    for (uint signal = 0u; signal < kHistorySignals; ++signal)
     {
-        sky     = PixelHistoryCubic(previousSky, base, fraction);
-        bounce  = PixelHistoryCubic(previousBounce, base, fraction);
-        support = 1.0;
-    }
-    else if (support >= .25)
-    {
-        sky    /= support;
-        bounce /= support;
-    }
-    else
-    {
-        sky = bounce = vec4(0);
+        history[signal] = cubic          ? PreviousSignalCubic(signal, base, fraction)
+                        : support >= .25 ? history[signal] / support
+                                         : vec4(0);
     }
 }
 
-void LoadGatherLuminance(ivec2 extent, ivec2 local, vec2 current)
+void LoadGatherLuminance(ivec2 extent, ivec2 local, vec3 current)
 {
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * kTileWidth;
     gatherLuminance[(local.y + kVarianceRadius) * kNeighborhoodWidth + local.x + kVarianceRadius] = current;
@@ -281,33 +323,73 @@ void LoadGatherLuminance(ivec2 extent, ivec2 local, vec2 current)
         if (!PixelHistoryInView(offset, ivec2(kTileWidth)))
         {
             ivec2 p            = clamp(origin + offset, ivec2(0), extent - 1);
-            gatherLuminance[i] = vec2(HybridLuminance(PixelResidualSky(p)), HybridLuminance(texelFetch(inputBounce, p, 0).rgb));
+            gatherLuminance[i] = vec3(HybridLuminance(PixelResidualSky(p)), HybridLuminance(texelFetch(inputBounce, p, 0).rgb),
+                                      HybridLuminance(texelFetch(inputSpecular, p, 0).rgb));
         }
     }
     barrier();
     for (int i = int(gl_LocalInvocationIndex); i < kTileWidth * kNeighborhoodWidth; i += kHistoryLanes)
     {
-        int  start   = i / kTileWidth * kNeighborhoodWidth + i % kTileWidth;
-        vec4 moments = vec4(0);
+        int  start = i / kTileWidth * kNeighborhoodWidth + i % kTileWidth;
+        vec3 first = vec3(0), second = vec3(0);
         for (int x = 0; x <= 2 * kVarianceRadius; ++x)
         {
-            vec2 luminance  = gatherLuminance[start + x];
-            moments        += vec4(luminance, luminance * luminance);
+            vec3 luminance  = gatherLuminance[start + x];
+            first          += luminance;
+            second         += luminance * luminance;
         }
-        gatherRows[i] = moments;
+        gatherRows[i]    = first;
+        gatherSquares[i] = second;
     }
     barrier();
 }
 
-vec2 GatherVariance(ivec2 local)
+vec3 GatherVariance(ivec2 local)
 {
-    vec4 moments = vec4(0);
+    vec3 first = vec3(0), second = vec3(0);
     for (int y = 0; y <= 2 * kVarianceRadius; ++y)
     {
-        moments += gatherRows[(local.y + y) * kTileWidth + local.x];
+        first  += gatherRows[(local.y + y) * kTileWidth + local.x];
+        second += gatherSquares[(local.y + y) * kTileWidth + local.x];
     }
-    moments /= 25.0;
-    return max(moments.zw - moments.xy * moments.xy, vec2(0));
+    first  /= 25.0;
+    second /= 25.0;
+    return max(second - first * first, vec3(0));
+}
+
+// A rough reflection follows the view direction to its surface point. A rotation keeps that direction; a moving eye
+// turns it by the parallax angle each frame. As in NRD's specular accumulation, the history may span a twentieth of
+// the reflected GGX lobe (half-width about 2 alpha); a longer span trailed the reflection while walking. The eye is
+// the real one (sceneUbo.viewPosition), not the near-plane centre in hybrid.worldOrigin, so a pure rotation keeps
+// the whole history.
+const float kSpecularLobeShare = .05;
+// A moving eye also changes stateless probes' diffuse estimate at a surface, whose filter and gather footprints are
+// in pixels: as the eye approaches, they cover less of the surface. Like the reflection's parallax cap, the first
+// stage then keeps only the frames in which the eye moved this share of the distance to the surface. A rotation
+// or a still camera keeps the whole window.
+const float kTranslationShare = .1;
+float       DiffuseHistoryCap(vec3 position)
+{
+    float frames = PixelHistoryLimit();
+    if (ProbeStateless() && sceneUbo.viewPosition.w >= .5)
+    {
+        float moved    = length(sceneUbo.viewPosition.xyz - hybrid.previousViewPosition.xyz);
+        float distance = length(position - sceneUbo.viewPosition.xyz);
+        frames         = clamp(kTranslationShare * distance / max(moved, 1e-6), 1.0, PixelHistoryLimit());
+    }
+    return frames;
+}
+float SpecularHistoryCap(vec3 position, float roughness)
+{
+    float frames = PixelHistoryLimit();
+    if (sceneUbo.viewPosition.w >= .5)
+    {
+        vec3  current  = normalize(position - sceneUbo.viewPosition.xyz);
+        vec3  previous = normalize(position - hybrid.previousViewPosition.xyz);
+        float parallax = length(current - previous);
+        frames = clamp(kSpecularLobeShare * 2.0 * roughness * roughness / max(parallax, 1e-6), 1.0, PixelHistoryLimit());
+    }
+    return frames;
 }
 
 vec3 ClampPixelHistory(vec3 history, vec3 current, float difference, float tolerance)
@@ -319,19 +401,29 @@ vec3 ClampPixelHistory(vec3 history, vec3 current, float difference, float toler
 
 void main()
 {
-    ivec2                   pixel  = ivec2(gl_GlobalInvocationID.xy);
-    ivec2                   extent = imageSize(outputSky);
-    bool                    inView = PixelHistoryInView(pixel, extent);
-    ivec2                   p      = min(pixel, extent - 1);
-    vec3                    sky    = PixelResidualSky(p);
-    vec3                    bounce = texelFetch(inputBounce, p, 0).rgb;
-    vec2                    age    = vec2(0);
-    PackedProbeHistoryGuide packed = PackedProbeHistoryGuide(0u, 0u, 0u);
-    vec4                    oldSky = vec4(0), oldBounce = vec4(0);
-    vec2                    current    = vec2(HybridLuminance(sky), HybridLuminance(bounce));
-    vec2                    difference = vec2(0), noise = vec2(0);
-    vec2                    floorTolerance = .2 * max(current, vec2(.005));
-    bool                    historyValid   = hybrid.sampling.w != 0u;
+    ivec2                   pixel    = ivec2(gl_GlobalInvocationID.xy);
+    ivec2                   extent   = imageSize(outputSky);
+    bool                    inView   = PixelHistoryInView(pixel, extent);
+    ivec2                   p        = min(pixel, extent - 1);
+    vec3                    sky      = PixelResidualSky(p);
+    vec3                    bounce   = texelFetch(inputBounce, p, 0).rgb;
+    vec4                    specular = texelFetch(inputSpecular, p, 0);
+    vec2                    age      = vec2(0);
+    PackedProbeHistoryGuide packed   = PackedProbeHistoryGuide(0u, 0u, 0u);
+    vec4                    oldSky = vec4(0), oldBounce = vec4(0), oldSpecular = vec4(0);
+    vec4                    old[kHistorySignals];
+    for (uint signal = 0u; signal < kHistorySignals; ++signal)
+    {
+        old[signal] = vec4(0);
+    }
+    vec3 current        = vec3(HybridLuminance(sky), HybridLuminance(bounce), HybridLuminance(specular.rgb));
+    vec3 difference     = vec3(0);
+    vec2 noise          = vec2(0);
+    vec3 floorTolerance = .2 * max(current, vec3(.005));
+    // The share of the reflection that blends with its history (rough receivers of jittered probes), and the frames
+    // its parallax allows.
+    float specularHistory = 0.0, specularCap = 1.0;
+    bool  historyValid = hybrid.sampling.w != 0u;
     if (historyValid)
     {
         uint lane = gl_LocalInvocationIndex;
@@ -361,14 +453,27 @@ void main()
                                         + hybrid.worldOrigin.xyz;
                 GIDenoiseGuide guide =
                     GIDenoiseGuide(position, DecodeGBufferNormal(normal), DecodeGBufferNormal(geometric), surface.y, 0.0);
-                LoadPixelHistory(p, extent, guide, packed, oldSky, oldBounce);
+                LoadPixelHistory(p, extent, guide, packed, old);
+                oldSky      = old[0];
+                oldBounce   = old[1];
+                oldSpecular = old[2];
+                // Probe reflections fade in above the glossy limit; below it traced reflections keep their own history.
+                float limit     = ZEN_GLOSSY_ROUGHNESS_LIMIT;
+                float roughness = texelFetch(receiverRoughness, p, 0).g;
+                specularHistory = ProbeStateless() && specular.a >= 0.0 && oldSpecular.a >= 0.0
+                                    ? smoothstep(limit - .05, limit, roughness)
+                                    : 0.0;
+                specularCap     = min(SpecularHistoryCap(position, roughness), DiffuseHistoryCap(position));
                 if (oldSky.w > 0.0 || oldBounce.w > 0.0)
                 {
-                    noise      = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy));
-                    age        = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), vec2(kPixelHistoryLimit));
-                    difference = abs(vec2(HybridLuminance(oldSky.rgb), HybridLuminance(oldBounce.rgb)) - current);
-                    if (any(bvec2(age.x > 1.0 && difference.x > max(3.0 * sqrt(noise.x), floorTolerance.x),
-                                  age.y > 1.0 && difference.y > max(3.0 * sqrt(noise.y), floorTolerance.y))))
+                    noise = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy));
+                    age   = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), vec2(DiffuseHistoryCap(position)));
+                    difference =
+                        abs(vec3(HybridLuminance(oldSky.rgb), HybridLuminance(oldBounce.rgb), HybridLuminance(oldSpecular.rgb))
+                            - current);
+                    if (any(bvec3(age.x > 1.0 && difference.x > max(3.0 * sqrt(noise.x), floorTolerance.x),
+                                  age.y > 1.0 && difference.y > max(3.0 * sqrt(noise.y), floorTolerance.y),
+                                  specularHistory > 0.0 && age.y > 1.0 && difference.z > floorTolerance.z)))
                     {
                         atomicOr(needsVariance, 1u);
                     }
@@ -380,21 +485,46 @@ void main()
     {
         barrier();
         ivec2 local = ivec2(gl_LocalInvocationID.xy);
-        if (needsVariance != 0u)
+        // Stateless probes make this history their only temporal average, as Lumen's screen-probe temporal filter is:
+        // a history that passed reprojection is not clamped (Lumen clamps only while traced lighting moves), so light
+        // changes fade through the window as they did through the probes' own. Clamping toward a one-frame estimate
+        // cut the average short wherever the frame was noisy.
+        if (needsVariance != 0u && !ProbeStateless())
         {
             LoadGatherLuminance(extent, local, current);
             if (inView)
             {
-                vec2 tolerance = max(3.0 * sqrt(noise + GatherVariance(local)), floorTolerance);
-                oldSky.rgb     = ClampPixelHistory(oldSky.rgb, sky, difference.x, tolerance.x);
-                oldBounce.rgb  = ClampPixelHistory(oldBounce.rgb, bounce, difference.y, tolerance.y);
+                vec3 tolerance  = max(3.0 * sqrt(vec3(noise, 0.0) + GatherVariance(local)), floorTolerance);
+                oldSky.rgb      = ClampPixelHistory(oldSky.rgb, sky, difference.x, tolerance.x);
+                oldBounce.rgb   = ClampPixelHistory(oldBounce.rgb, bounce, difference.y, tolerance.y);
+                oldSpecular.rgb = ClampPixelHistory(oldSpecular.rgb, specular.rgb, difference.z, tolerance.z);
             }
         }
     }
     if (inView)
     {
-        imageStore(outputSky, p, vec4(mix(oldSky.rgb, sky, 1.0 / max(age.x, 1.0)), age.x));
-        imageStore(outputBounce, p, vec4(mix(oldBounce.rgb, bounce, 1.0 / max(age.y, 1.0)), age.y));
+        vec4 first[3] =
+            vec4[3](vec4(mix(oldSky.rgb, sky, 1.0 / max(age.x, 1.0)), age.x),
+                    vec4(mix(oldBounce.rgb, bounce, 1.0 / max(age.y, 1.0)), age.y),
+                    mix(specular, mix(oldSpecular, specular, 1.0 / max(min(age.y, specularCap), 1.0)), specularHistory));
+        imageStore(outputSky, p, first[0]);
+        imageStore(outputBounce, p, first[1]);
+        imageStore(outputSpecular, p, first[2]);
+        // The second stage follows the first wherever the first restarted; its ten frames cap the reflection's
+        // parallax limit as well.
+        // A non-receiver keeps age zero in both stages.
+        vec2  smoothedAge = ProbeStateless()
+                              ? clamp(vec2(old[3].w, old[4].w) + 1.0, vec2(1), max(min(age, vec2(kPixelHistoryLimit)), vec2(1)))
+                                    * step(vec2(.5), age)
+                              : vec2(1);
+        float specularAge = max(min(smoothedAge.y, specularCap), 1.0);
+        imageStore(
+            outputSmoothedSky, p,
+            vec4(mix(old[3].rgb, first[0].rgb, 1.0 / max(smoothedAge.x, 1.0)), ProbeStateless() ? smoothedAge.x : first[0].w));
+        imageStore(
+            outputSmoothedBounce, p,
+            vec4(mix(old[4].rgb, first[1].rgb, 1.0 / max(smoothedAge.y, 1.0)), ProbeStateless() ? smoothedAge.y : first[1].w));
+        imageStore(outputSmoothedSpecular, p, mix(first[2], mix(old[5], first[2], 1.0 / specularAge), specularHistory));
         outputGuides[PixelHistoryAddress(p, extent)] = packed;
     }
 }

@@ -4,7 +4,7 @@
 layout(std140, set = 1, binding = 75) uniform uWorldCacheData
 {
     uvec4 schedule;   // frame + 1, tile side, path count, initialization (1) and geometry change (2) bits
-    uvec4 lightCount; // local lights, records per cell (12, or 13 with the seed record), indirect intensity bits
+    uvec4 lightCount; // local lights, records per cell, indirect intensity bits, BRDF-aware per-pixel hit shading
     vec4  localLights[33];
 }
 worldCache;

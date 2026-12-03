@@ -14,6 +14,7 @@
 #include <volk.h>
 #include "ZenRHI/Vulkan/VulkanInterop.h"
 #include "ZenRHI/RHIShaderUtil.h"
+#include "Platform/ConfigLoader.h"
 #include "Platform/FileSystem.h"
 #include "Platform/InputController.h"
 #include "SceneGraph/Texture.h"
@@ -112,9 +113,12 @@ TEST_P(EditorRendering, RenderGraphCaptureTracksSceneSettingsAndExcludesPresenta
     device.DestroyViewport(presentation);
 }
 
+// The editor host initializes the window backend before Vulkan discovers its presentation extensions.
+const platform::WindowConfig kPlayHostWindow{"Play test editor", true, 400, 300, 0, false};
+
 TEST_P(EditorRendering, PlayWindowReusesSceneAndRestoresAfterPauseResizeAndQuit)
 {
-    platform::NativeWindow    editorWindow({"Play test editor", true, 400, 300, 0, false});
+    platform::NativeWindow    editorWindow(kPlayHostWindow);
     EditorRenderingScope      scope(GetParam());
     rc::RenderDevice&         device = *scope.device;
     EditorController&         editor = scope.editor;
@@ -281,8 +285,9 @@ TEST_P(EditorRendering, PlayWindowReusesSceneAndRestoresAfterPauseResizeAndQuit)
 
 TEST_P(EditorRendering, PlayDiscardsPausedWheelInput)
 {
-    EditorRenderingScope scope(GetParam());
-    EditorController&    editor = scope.editor;
+    platform::NativeWindow editorWindow(kPlayHostWindow);
+    EditorRenderingScope   scope(GetParam());
+    EditorController&      editor = scope.editor;
     ASSERT_TRUE(editor.Init());
     ASSERT_TRUE(editor.Load(Fixture("inspection.gltf")));
     runtime::RuntimeWindowSettings& run = editor.GetRunSettings();
@@ -313,8 +318,9 @@ TEST_P(EditorRendering, PlayDiscardsPausedWheelInput)
 
 TEST_P(EditorRendering, PlayDiscardsSpaceTypedWhileDiagnosticsCaptureKeyboard)
 {
-    EditorRenderingScope scope(GetParam());
-    EditorController&    editor = scope.editor;
+    platform::NativeWindow editorWindow(kPlayHostWindow);
+    EditorRenderingScope   scope(GetParam());
+    EditorController&      editor = scope.editor;
     ASSERT_TRUE(editor.Init());
     ASSERT_TRUE(editor.Load(Fixture("inspection.gltf")));
     runtime::RuntimeWindowSettings& run = editor.GetRunSettings();
@@ -349,8 +355,9 @@ TEST_P(EditorRendering, PlayDiscardsSpaceTypedWhileDiagnosticsCaptureKeyboard)
 
 TEST_P(EditorRendering, PlayPreservesAnimatedCameraOnReturnAndNavigation)
 {
-    EditorRenderingScope scope(GetParam());
-    EditorController&    editor = scope.editor;
+    platform::NativeWindow editorWindow(kPlayHostWindow);
+    EditorRenderingScope   scope(GetParam());
+    EditorController&      editor = scope.editor;
     ASSERT_TRUE(editor.Init());
     ASSERT_TRUE(editor.Load(Fixture("inspection.gltf")));
     const HeapVector<sg::SceneCamera*> cameras = editor.GetScene().Get()->scene->GetComponents<sg::SceneCamera>();
@@ -434,6 +441,7 @@ TEST_P(EditorRendering, PlayPreservesAnimatedCameraOnReturnAndNavigation)
 
 TEST_P(EditorRendering, PlayFirstFrameMatchesEditorForPBRDepthAndGI)
 {
+    platform::NativeWindow editorWindow(kPlayHostWindow);
     for (uint32_t variant = 0; variant < 3; ++variant)
     {
         EditorRenderingScope scope(GetParam());
@@ -466,6 +474,7 @@ TEST_P(EditorRendering, PlayFirstFrameMatchesEditorForPBRDepthAndGI)
         ASSERT_TRUE(editor.StartOrResumeRuntime());
         editor.UpdatePlaySession();
         ASSERT_TRUE(editor.GetPlaySession().Render());
+        ASSERT_EQ(editor.GetPlaySession().GetSceneFrame(), 1u);
         const HeapVector<uint8_t> actual = ReadScenePixels(device, editor.GetViewport().GetRenderView().color);
         ASSERT_EQ(actual.size(), expected.size());
         double totalDifference = 0;
@@ -1480,6 +1489,9 @@ TEST_P(EditorRendering, EnvironmentSwitchIsTransactionalAndSurvivesSceneReplacem
 
     ASSERT_TRUE(editor.Init());
 
+    // Clearing the FP32 panorama override must restore this known FP16 cubemap.
+    editor.GetViewport().GetSceneRendering().InitializeEnvironment("papermill.ktx", editor.GetViewport().GetEnvironment());
+
     EXPECT_FALSE(editor.RequestEnvironmentTexture("papermill.ktx"));
 
     ASSERT_TRUE(editor.Load(Fixture("inspection.gltf")));
@@ -1642,7 +1654,7 @@ TEST_P(EditorRendering, EnvironmentSwitchIsTransactionalAndSurvivesSceneReplacem
     std::filesystem::remove_all(directory);
 }
 
-TEST_P(EditorRendering, ImportedLightsReplaceEnvironmentLightingAcrossSceneChanges)
+TEST_P(EditorRendering, SceneChangesApplyConfiguredEnvironmentLightingWithImportedLights)
 {
     UniquePtr<rc::RenderDevice> device = CreateDevice(GetParam());
 
@@ -1652,24 +1664,27 @@ TEST_P(EditorRendering, ImportedLightsReplaceEnvironmentLightingAcrossSceneChang
 
     ASSERT_TRUE(editor.Load(Fixture("textured.gltf")));
 
-    ASSERT_TRUE(editor.GetViewport().SetEnvironmentLighting(2.0f, 45.0f, true, false));
+    const bool configuredLighting = editor.GetRenderingDefaults().environment.lighting;
+    bool       replaceEnvironment = true;
+    ASSERT_TRUE(platform::ConfigLoader::GetInstance().ReadBool("imported_lights_replace_environment", replaceEnvironment));
 
     for (const char* name : {"inspection.gltf", "textured.gltf"})
     {
+        const bool imported = std::string_view(name) == "inspection.gltf";
+        const bool lighting = configuredLighting && !(imported && replaceEnvironment);
+        // Force a conflicting preview value to distinguish reapplying the scene policy from keeping the previous toggle.
+        ASSERT_TRUE(editor.GetViewport().SetEnvironmentLighting(2.0f, 45.0f, !lighting, false));
         ASSERT_TRUE(editor.Load(Fixture(name)));
 
         const rc::RenderScene* scene = editor.GetViewport().GetRenderScene();
 
         ASSERT_NE(scene, nullptr);
 
-        const bool imported = scene->HasImportedLights();
-
-        EXPECT_EQ(imported, std::string(name) == "inspection.gltf");
+        EXPECT_EQ(scene->HasImportedLights(), imported);
 
         const rc::SceneUniformData& uniform = *reinterpret_cast<const rc::SceneUniformData*>(scene->GetSceneUniformData());
 
-        // Imported lights replace the environment light; the session's preview values survive.
-        EXPECT_FLOAT_EQ(uniform.environment.z, imported ? 0.0f : 1.0f);
+        EXPECT_FLOAT_EQ(uniform.environment.z, lighting ? 1.0f : 0.0f);
 
         EXPECT_FLOAT_EQ(uniform.environment.x, 2.0f);
 
@@ -1677,9 +1692,9 @@ TEST_P(EditorRendering, ImportedLightsReplaceEnvironmentLightingAcrossSceneChang
 
         EXPECT_FLOAT_EQ(uniform.environment.w, 0.0f);
 
-        EXPECT_EQ(editor.GetRenderingState().GetApplied().environment.lighting, !imported);
+        EXPECT_EQ(editor.GetRenderingState().GetApplied().environment.lighting, lighting);
 
-        EXPECT_EQ(editor.GetRenderingDefaults().environment.lighting, !imported);
+        EXPECT_EQ(editor.GetRenderingDefaults().environment.lighting, lighting);
 
         ASSERT_TRUE(Frame(*device, editor));
     }

@@ -1,5 +1,6 @@
 #include "ZenApp/RuntimeOverlay.h"
 #include "Graphics/RenderCore/V2/RenderDevice.h"
+#include "Graphics/RenderCore/V2/RenderConfig.h"
 #include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
 #include "ImGui/LightingBackendControls.h"
 #include "imgui.h"
@@ -40,7 +41,8 @@ bool RuntimeOverlay::Draw(RuntimeWindow&                    session,
                           const std::string&                source,
                           const std::string&                logPath,
                           bool                              sharedScene,
-                          uint64_t                          droppedLogs)
+                          uint64_t                          droppedLogs,
+                          rc::VoxelGIRuntimeSettings*       editableGI)
 {
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     const float seconds = std::clamp(std::chrono::duration<float>(now - m_lastPresentation).count(), 0.001f, 0.1f);
@@ -75,10 +77,20 @@ bool RuntimeOverlay::Draw(RuntimeWindow&                    session,
                     status.effective == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR", giSettings.optimal ? "optimal " : "",
                     "GI", ui::GetGIMethodLabel(rc::GetGIMethod(gi)), ui::GetGITracingLabel(rc::GetGITracing(gi)),
                     ui::GetGIDenoiserLabel(rc::GetGIDenoiser(gi)), sharedScene ? " | shared editor scene" : "");
-    snapshot.graphCPUUs                   = metrics.compileCPUUs + metrics.executeCPUUs;
-    snapshot.passes                       = metrics.nodeCount;
-    snapshot.resources                    = metrics.resources;
-    const ui::SessionDebugCommand command = ui::DrawSessionDebugUI(snapshot, logs, session.ShowDiagnostics(), m_state);
+    snapshot.graphCPUUs = metrics.compileCPUUs + metrics.executeCPUUs;
+    snapshot.passes     = metrics.nodeCount;
+    snapshot.resources  = metrics.resources;
+    ui::GIControlsContext giContext;
+    giContext.effective          = &giSettings;
+    giContext.rayQueries         = device.GetGPUInfo().rayQuery.IsUsable();
+    giContext.rayTracingPipeline = rc::SupportsHybridRayTracingPipeline(device.GetGPUInfo());
+    if (server.RequestVoxelGI() != nullptr)
+    {
+        giContext.hardwareReady = server.RequestVoxelGI()->UsesHardwareQueries();
+        giContext.reason        = server.RequestVoxelGI()->GetProviderReason();
+    }
+    const ui::SessionDebugCommand command =
+        ui::DrawSessionDebugUI(snapshot, logs, session.ShowDiagnostics(), m_state, editableGI, giContext);
     if (command == ui::SessionDebugCommand::Pause)
     {
         session.Pause();

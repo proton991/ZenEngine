@@ -53,6 +53,24 @@ TEST_P(EditorRendering, FbxScenesRenderThroughPbrAndVoxelGi)
     DestroyDevice(*device, editor);
 }
 
+std::string FindPublishedPackage(const std::filesystem::path& cache, std::string_view profile)
+{
+    std::string package;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::recursive_directory_iterator(cache))
+    {
+        if (entry.is_regular_file() && entry.path().extension() == ".zenasset")
+        {
+            const asset::SceneAssetFileResult metadata = asset::ReadSceneAssetMetadata(entry.path().string());
+            if (metadata.status == asset::SceneImportStatus::Success && metadata.metadata.profile == profile)
+            {
+                package = entry.path().string();
+                break;
+            }
+        }
+    }
+    return package;
+}
+
 TEST_P(EditorRendering, SourceProfilesRecookSnapshotsAndRollbackPreserveThePublishedScene)
 {
     const std::filesystem::path directory =
@@ -71,6 +89,9 @@ TEST_P(EditorRendering, SourceProfilesRecookSnapshotsAndRollbackPreserveThePubli
     initial.cacheDirectory = (directory / "cache").string();
     ASSERT_TRUE(editor.Load(initial)) << editor.GetError();
     ASSERT_TRUE(asset::WaitForSceneAssetCacheWrites().empty());
+    // Save the published reference package before recooks populate the cache with additional profiles.
+    const std::string referencePackage = FindPublishedPackage(directory / "cache", "reference");
+    ASSERT_FALSE(referencePackage.empty());
     ASSERT_TRUE(editor.CanRecook());
     EXPECT_FALSE(editor.GetSourceProcessing().applied.desktop);
     SceneProcessingSettings desktop;
@@ -159,16 +180,6 @@ TEST_P(EditorRendering, SourceProfilesRecookSnapshotsAndRollbackPreserveThePubli
     EXPECT_TRUE(editor.GetSourceProcessing().applied.desktop);
     EXPECT_TRUE(Frame(*device, editor));
     editor.DismissLoadError();
-    std::string referencePackage;
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory / "cache"))
-    {
-        const asset::SceneAssetFileResult metadata = asset::ReadSceneAssetMetadata(entry.path().string());
-        if (metadata.metadata.profile == "reference")
-        {
-            referencePackage = entry.path().string();
-        }
-    }
-    ASSERT_FALSE(referencePackage.empty());
     ASSERT_TRUE(editor.StageSourceProcessing(desktop));
     ASSERT_TRUE(editor.Load(referencePackage)) << editor.GetError();
     EXPECT_FALSE(editor.CanRecook());
@@ -226,15 +237,10 @@ TEST_P(EditorRendering, BatchPackageMatchesEditorSelectedSourceProfile)
     editor.UpdateSceneLoad();
     ASSERT_EQ(editor.GetLoadState().stage, SceneLoadStage::Complete) << editor.GetError();
     EXPECT_EQ(editor.GetSourceProcessing().applied.settings, desktop.settings);
-    asset::SceneAssetFileResult cached;
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory / "cache"))
-    {
-        const asset::SceneAssetFileResult metadata = asset::ReadSceneAssetMetadata(entry.path().string());
-        if (metadata.metadata.profile == "desktop")
-        {
-            cached = asset::ReadSceneAssetFile(entry.path().string());
-        }
-    }
+    ASSERT_TRUE(asset::WaitForSceneAssetCacheWrites().empty());
+    const std::string desktopPackage = FindPublishedPackage(directory / "cache", "desktop");
+    ASSERT_FALSE(desktopPackage.empty());
+    asset::SceneAssetFileResult cached = asset::ReadSceneAssetFile(desktopPackage);
     ASSERT_TRUE(cached.asset) << cached.error;
     const asset::SceneAssetFileResult batch = asset::ReadSceneAssetFile(batchPath);
     ASSERT_TRUE(batch.asset) << batch.error;
@@ -289,6 +295,8 @@ TEST_P(EditorRendering, BatchPackageMatchesEditorSelectedSourceProfile)
     EXPECT_FALSE(editor.CanRecook());
     EXPECT_TRUE(Frame(*device, editor));
     DestroyDevice(*device, editor);
+    // The directory package's shared readers hold its sidecars open on Windows.
+    cached.asset.Reset();
     std::filesystem::remove_all(directory, fileError);
-    EXPECT_FALSE(fileError);
+    EXPECT_FALSE(fileError) << fileError.message();
 }

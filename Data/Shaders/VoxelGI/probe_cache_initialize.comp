@@ -1,0 +1,50 @@
+#version 460
+
+layout(local_size_x = 256) in;
+layout(std430, set = 1, binding = 151) writeonly buffer ProbeCacheGrid
+{
+    uint cacheGrid[];
+};
+layout(std430, set = 1, binding = 152) writeonly buffer ProbeCacheSlots
+{
+    uvec4 cacheSlots[];
+};
+layout(std430, set = 1, binding = 153) writeonly buffer ProbeCacheWork
+{
+    uint cacheWork[];
+};
+layout(std430, set = 1, binding = 157) writeonly buffer ProbeCacheAtlas
+{
+    uvec2 cacheAtlas[];
+};
+layout(std430, set = 1, binding = 97) writeonly buffer ScreenProbeHits
+{
+    uint probeHits[];
+};
+
+// Subsequent frames update only active slots and rays in these buffers.
+void main()
+{
+    uint first  = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = first; i < cacheGrid.length(); i += stride)
+    {
+        cacheGrid[i] = 0u;
+    }
+    for (uint i = first; i < cacheSlots.length(); i += stride)
+    {
+        cacheSlots[i] = uvec4(~0u, 0u, 0u, 0u);
+    }
+    for (uint i = first; i < cacheWork.length(); i += stride)
+    {
+        cacheWork[i] = 0u;
+    }
+    for (uint i = first; i < cacheAtlas.length(); i += stride)
+    {
+        cacheAtlas[i] = uvec2(0);
+    }
+    for (uint i = first; i < probeHits.length(); i += stride)
+    {
+        probeHits[i] = 0u;
+    }
+}

@@ -60,9 +60,26 @@ VoxelGIRenderer::VoxelGIRenderer(RenderDevice* device, VoxelizerBase* voxelizer,
     }
 }
 
+namespace
+{
+bool ValidPixelGatherControls(const PixelGatherControls& settings)
+{
+    return settings.rayIntensityScale >= 0 && settings.rayIntensityScale <= 65504 && settings.rayIntensityFallback >= 0
+        && settings.rayIntensityFallback <= 65504 && settings.reservoirWeightLimit >= 0
+        && settings.reservoirWeightLimit <= 65504 && settings.youngReceiverSampleCount <= 32 && settings.youngReceiverAge <= 64
+        && settings.diffuseTemporalM >= 1 && settings.diffuseTemporalM <= 120 && settings.reflectionTemporalM >= 1
+        && settings.reflectionTemporalM <= 120 && settings.worldCacheSeedYoungFrames <= 32 && settings.historyFixFrames >= 1
+        && settings.historyFixFrames <= 32 && settings.atrousPasses <= 3 && settings.atrousEdgeStrength >= 0.125
+        && settings.atrousEdgeStrength <= 8 && settings.historyFrames >= 1 && settings.historyFrames <= 256
+        && settings.rayProvider <= VoxelGISettings::RayProvider::Hardware;
+}
+} // namespace
+
 bool ValidateVoxelGISettings(const VoxelGISettings& settings)
 {
-    return std::isfinite(settings.indirectIntensity) && settings.indirectIntensity >= 0 && settings.indirectIntensity <= 10
+    return ValidPixelGatherControls(settings)
+        && (!settings.pixelGather || ValidPixelGatherControls(settings.pixelGatherFallback))
+        && std::isfinite(settings.indirectIntensity) && settings.indirectIntensity >= 0 && settings.indirectIntensity <= 10
         && std::isfinite(settings.normalBiasVoxels) && settings.normalBiasVoxels >= 0.5f && settings.normalBiasVoxels <= 4
         && settings.worldCacheTileSize >= 6 && settings.worldCacheTileSize <= 16 && settings.worldCacheHistory >= 1
         && settings.worldCacheHistory <= 128 && settings.worldCacheUnusedFrames >= 1 && settings.worldCacheUnusedFrames <= 4096
@@ -70,13 +87,21 @@ bool ValidateVoxelGISettings(const VoxelGISettings& settings)
         && (settings.referenceSamples == 0 || settings.referenceSamples == 64 || settings.referenceSamples == 256
             || settings.referenceSamples == 1024 || settings.referenceSamples == 4096)
         && (settings.referenceTileStride == 1 || (settings.referenceTileStride == 8 && settings.referenceSamples != 0))
-        && settings.probeSamplingPattern <= 2u && settings.samplingPhase <= 63u && settings.restirSpatialSamples >= 1
-        && settings.restirSpatialSamples <= 4 && settings.historyFrames >= 1 && settings.historyFrames <= 256
+        && settings.probeRadianceCache <= VoxelGISettings::ProbeRadianceCache::FarField && settings.probeSamplingPattern <= 2u
+        && settings.probePlacement <= VoxelGISettings::ProbePlacement::Reprojected
+        && settings.probeJitterIndex <= VoxelGISettings::kProbeJitterPerFrame && settings.samplingPhase <= 63u
+        && settings.probeNearField <= VoxelGISettings::ProbeNearField::FarNormalized
+        && (settings.nearFieldSpacing == 1 || settings.nearFieldSpacing == 2 || settings.nearFieldSpacing == 4)
+        && settings.probeGatherDiagnostic <= VoxelGISettings::kProbeGatherDiagnostics
+        && settings.probeAnchorOwnership <= VoxelGISettings::ProbeAnchorOwnership::StrictBase
+        && settings.probeGatherSlope <= VoxelGISettings::ProbeGatherSlope::Off
+        && settings.probeAdaptive <= VoxelGISettings::ProbeAdaptive::Stable
+        && settings.probeAnchorRamp <= VoxelGISettings::kProbeAnchorRampFrames && settings.restirSpatialSamples >= 1
+        && settings.restirSpatialSamples <= 4
         && static_cast<uint32_t>(settings.reflections) <= static_cast<uint32_t>(VoxelGISettings::Reflections::On)
         && (settings.fieldResolution == 32 || settings.fieldResolution == 64)
         && (settings.pixelResolutionDivisor == 0 || settings.pixelResolutionDivisor == 1 || settings.pixelResolutionDivisor == 2
-            || settings.pixelResolutionDivisor == 4)
-        && static_cast<uint32_t>(settings.rayProvider) <= static_cast<uint32_t>(VoxelGISettings::RayProvider::Hardware);
+            || settings.pixelResolutionDivisor == 4);
 }
 
 uint32_t ResolvePixelResolutionDivisor(uint32_t requested, uint32_t outputHeight)
@@ -196,6 +221,21 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
               && (!config.HasKey("voxel_gi_pixel_resolution_divisor") || settings.pixelResolutionDivisor != 0);
     }
     valid &= config.ReadBool("voxel_gi_restir", settings.restirGI);
+    valid &= config.ReadNumber("voxel_gi_ray_intensity_scale", settings.rayIntensityScale);
+    valid &= config.ReadNumber("voxel_gi_ray_intensity_fallback", settings.rayIntensityFallback);
+    valid &= config.ReadNumber("voxel_gi_reservoir_weight_limit", settings.reservoirWeightLimit);
+    valid &= config.ReadNumber("voxel_gi_young_receiver_sample_count", settings.youngReceiverSampleCount);
+    valid &= config.ReadNumber("voxel_gi_young_receiver_age", settings.youngReceiverAge);
+    valid &= config.ReadNumber("voxel_gi_diffuse_temporal_m", settings.diffuseTemporalM);
+    valid &= config.ReadNumber("voxel_gi_reflection_temporal_m", settings.reflectionTemporalM);
+    valid &= config.ReadNumber("voxel_gi_world_cache_seed_young_frames", settings.worldCacheSeedYoungFrames);
+    valid &= config.ReadNumber("voxel_gi_history_fix_frames", settings.historyFixFrames);
+    valid &= config.ReadNumber("voxel_gi_atrous_passes", settings.atrousPasses);
+    valid &= config.ReadNumber("voxel_gi_atrous_edge_strength", settings.atrousEdgeStrength);
+    valid &= config.ReadBool("voxel_gi_history_fixed_firefly", settings.historyFixedFirefly);
+    valid &= config.ReadBool("voxel_gi_traced_specular_sky", settings.tracedSpecularSky);
+    valid &= config.ReadBool("voxel_gi_resolution_scaled_history", settings.resolutionScaledHistory);
+    valid &= config.ReadBool("voxel_gi_continuous_reflection_reprojection", settings.continuousReflectionReprojection);
     valid &= config.ReadBool("voxel_gi_restir_spatial", settings.restirSpatial);
     valid &= config.ReadNumber("voxel_gi_restir_spatial_samples", settings.restirSpatialSamples);
     valid &= config.ReadBool("voxel_gi_restir_spatial_visibility", settings.restirSpatialVisibility);
@@ -206,6 +246,7 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadBool("voxel_gi_radiance_cache", settings.radianceCache);
     valid &= config.ReadBool("voxel_gi_native_probe_benchmark", settings.nativeProbeBenchmark);
     valid &= config.ReadBool("voxel_gi_world_radiance_cache", settings.worldRadianceCache);
+    valid &= config.ReadBool("voxel_gi_world_cache_secondary_specular", settings.worldCacheSecondarySpecular);
     valid &= config.ReadBool("voxel_gi_world_cache_feedback", settings.worldCacheFeedback);
     // Removed: every history keeps a constant window. Older configs still load.
     const std::string response  = config.GetString("voxel_gi_history_response", "local");

@@ -16,12 +16,156 @@ layout(std140, set = 1, binding = 80) uniform uScreenProbeData
     // Nonzero when per-pixel rays light the environment's source tiles (screen_probe_sources.comp).
     // Probes then sample and integrate only the residual environment.
     uint  residualEnvironment;
-    uint  padding;
-    uvec4 layoutInfo;                                   // probe lighting vectors, unused, unused, probe sampling pattern
+    uint  placement;  // jitter offset x in bits 0-7, y in bits 8-15; bit 16: re-placed every frame; bit 17: stateless
+    uvec4 layoutInfo; // lighting stride, proposal flags, proposal stride, probe sampling pattern
     vec4  environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]; // effective intensity, rotation, source-tile mask enabled
     vec4  orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES];
+    vec4  nearField;   // fixed scene length, probe spacings, pixel footprint per clip depth, mode (ProbeNearFieldMode)
+    uvec4 diagnostics; // x: tap-set switches, y: count churn this frame, z: anchor ramp frames (ProbeGatherDedupe)
 }
 screenProbe;
+#ifdef SCREEN_PROBE_CHURN_ACCESS
+// Diagnostic: this frame's anchor churn, counted when diagnostics.y is set (ProbeCountChurn in
+// screen_probe_integrate.glsl; ScreenProbeGI::ReadChurnCounts). Words 0-3 base and 4-7 adaptive probes: kept in the
+// same slot, kept from another slot of the last frame, kept from an older frame while no probe of the last frame held
+// it (revived), new. Words 8-11: last frame's anchors that no probe holds now, base, of those still visible, adaptive,
+// still visible. Words 12-15: valid base and adaptive probes now, distinct base and adaptive anchors last frame.
+layout(std430, set = 1, binding = 116) SCREEN_PROBE_CHURN_ACCESS coherent buffer ScreenProbeChurnCounts
+{
+    uint churnCounts[16];
+};
+#endif
+// Diagnostic split of diffuse hits (VoxelGISettings::ProbeNearField): hits nearer than the near-field radius are the
+// near field; the rest and every miss are the far field.
+const uint kProbeNearFieldOff = 0u, kProbeNearFieldFarOnly = 1u, kProbeNearFieldNearOnly = 2u,
+           kProbeNearFieldFarNormalized = 3u;
+uint       ProbeNearFieldMode()
+{
+    return uint(screenProbe.nearField.w);
+}
+// The cosine-weighted share of a probe's hemisphere whose rays pass the near-field radius, as its lighting vector
+// kProbeFarShare keeps it. FarNormalized probes divide their far field by it: the light an open hemisphere would
+// receive from the visible far field. A probe whose rays almost all stay within the radius has too few far rays for
+// that ratio: the filters weight probes by this share, and the division never takes less than kProbeFarShareMinimum.
+const uint  kProbeFarShare        = 12u;
+const float kProbeFarShareMinimum = .05;
+// The near-field radius at a receiver. Shading next to a junction changes over the junction's distance, which can be
+// far below the probe spacing, so a probe cannot resolve light received from nearer than about two of its spacings.
+// The spacing is measured along the surface, where a grazing view spreads the screen-locked grid; a fixed scene length
+// below it keeps the radius steady while the camera walks toward a surface. Probes and pixels evaluate the same radius.
+#ifndef SCREEN_PROBE_CLEAR
+float ProbeNearFieldRadius(vec3 position, vec3 normal)
+{
+    vec4  clip      = screenProbe.projectionView * vec4(position, 1.0);
+    vec3  view      = normalize(position - hybrid.worldOrigin.xyz);
+    float grazing   = max(abs(dot(view, normal)), .25);
+    float footprint = max(clip.w, 0.0) * screenProbe.nearField.z * float(screenProbe.spacing) / grazing;
+    return max(screenProbe.nearField.x, screenProbe.nearField.y * footprint);
+}
+#endif
+// The share of a diffuse sample the probes keep under the near-field mode.
+float ProbeNearFieldShare(bool near)
+{
+    uint  mode  = ProbeNearFieldMode();
+    float share = 1.0;
+    if (mode == kProbeNearFieldFarOnly || mode == kProbeNearFieldFarNormalized)
+    {
+        share = near ? 0.0 : 1.0;
+    }
+    else if (mode == kProbeNearFieldNearOnly)
+    {
+        share = near ? 1.0 : 0.0;
+    }
+    return share;
+}
+// The pixel within each tile that this frame's base probes sit on (Doc/HybridGI/ProbeJitterPlan.md).
+uvec2 ProbePlacementOffset()
+{
+    return uvec2(screenProbe.placement & 0xffu, (screenProbe.placement >> 8u) & 0xffu);
+}
+// Jittered probes are re-placed every frame.
+bool ProbeJittered()
+{
+    return (screenProbe.placement & 0x10000u) != 0u;
+}
+// Stateless probes carry no lighting history: each holds one frame of rays, and the pixel history averages them.
+bool ProbeStateless()
+{
+    return (screenProbe.placement & 0x20000u) != 0u;
+}
+// Diagnostic: the diffuse probes skip their spatial filter (VoxelGISettings::probeSpatialFilter, placement bit 18).
+bool ProbeDiffuseFilterDisabled()
+{
+    return (screenProbe.placement & 0x40000u) != 0u;
+}
+// Diagnostic: the gathered probe quantity that replaces the recorded age (VoxelGISettings::probeGatherDiagnostic,
+// placement bits 20-23).
+uint ProbeGatherDiagnostic()
+{
+    return (screenProbe.placement >> 20u) & 15u;
+}
+// Junction-drift candidates (VoxelGISettings): the diffuse filter measures neighbours by their projected anchors
+// (bit 19); probes keep only anchors they own, 1 strict, 2 by surface, 3 strict for base probes only (bits 24-25);
+// anchors stay where they are on a still camera (bit 26).
+bool ProbeFilterAnchorOffsets()
+{
+    return (screenProbe.placement & 0x80000u) != 0u;
+}
+uint ProbeAnchorOwnership()
+{
+    return (screenProbe.placement >> 24u) & 3u;
+}
+bool ProbeStillRecenter()
+{
+    return (screenProbe.placement & 0x4000000u) == 0u;
+}
+// Junction-drift diagnostics (VoxelGISettings): the gather's slope correction at its measured confidence (0), at full
+// strength (1) or off (2) (bits 27-28); a probe that would be re-placed keeps a still visible anchor of another
+// orientation in its tile instead (bit 29).
+uint ProbeGatherSlope()
+{
+    return (screenProbe.placement >> 27u) & 3u;
+}
+bool ProbeAnchorPersist()
+{
+    return (screenProbe.placement & 0x20000000u) != 0u;
+}
+// Diagnostics of the tap set the gather sees from frame to frame (VoxelGISettings, diagnostics.x): bit 0 counts an
+// anchor that several probes hold once (probeGatherDedupe); bits 1-2 select the adaptive probes, 0 by support deficit,
+// 1 none, 2 stable (probeAdaptive); bit 3 keeps a rotation-stable anchor set (probeStableAnchors).
+bool ProbeGatherDedupe()
+{
+    return (screenProbe.diagnostics.x & 1u) != 0u;
+}
+uint ProbeAdaptiveMode()
+{
+    return (screenProbe.diagnostics.x >> 1u) & 3u;
+}
+bool ProbeStableAnchors()
+{
+    return (screenProbe.diagnostics.x & 8u) != 0u;
+}
+// probeFilterDirect (diagnostics.x bits 4-5): the diffuse filter gathers over anchors by projected distance, 1 for
+// every probe (the reference), 2 for probes whose radius is within the cap (the fast form).
+uint ProbeFilterDirectMode()
+{
+    return (screenProbe.diagnostics.x >> 4u) & 3u;
+}
+// Whether the camera moved since the last frame: its projection changed.
+bool ProbeViewMoved()
+{
+    bool moved = false;
+    for (int column = 0; column < 4; ++column)
+    {
+        moved = moved || any(notEqual(screenProbe.projectionView[column], screenProbe.previousProjectionViews[0][column]));
+    }
+    return moved;
+}
+// Set on frames whose anchor churn is read back (ScreenProbeChurnCounts).
+bool ProbeCountChurn()
+{
+    return screenProbe.diagnostics.y != 0u;
+}
 // Every probe signal blends at most this many frames of history, whatever changed in the scene. A probe's maturity
 // (statistics age) still counts every frame it has been observed.
 const float kProbeHistoryFrames = 32.0;
@@ -102,7 +246,8 @@ layout(std430, set = 1, binding = 91) SPECULAR_ACCESS buffer ScreenProbeSpecular
     uvec2 probeSpecularData[];
 };
 #endif
-#if defined(SCREEN_SPECULAR_WRITE) || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
+#if defined(SCREEN_SPECULAR_WRITE) || defined(PROBE_ATLAS_GUIDE) \
+    || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
 layout(std430, set = 1, binding = 92) PREVIOUS_ACCESS buffer PreviousScreenProbeSpecular
 {
     uvec2 values[];
@@ -156,7 +301,7 @@ vec4 PreviousProbeLighting(uint source, uint item)
 {
     return PreviousLightingAt(source, ProbeLightingAddress(source & 0x3fffffffu, item));
 }
-#    ifdef SCREEN_SPECULAR_WRITE
+#    if defined(SCREEN_SPECULAR_WRITE) || defined(PROBE_ATLAS_GUIDE)
 uvec2 PreviousProbeSpecular(uint source, uint texel)
 {
     uint index = (source & 0x3fffffffu) * ZEN_SCREEN_PROBE_ATLAS_CELLS + texel;
@@ -168,7 +313,7 @@ uvec2 PreviousProbeSpecular(uint source, uint texel)
 #    ifdef SCREEN_CDF_WRITE
 uint PreviousProbeCDF(uint source, uint entry)
 {
-    uint index = (source & 0x3fffffffu) * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + entry;
+    uint index = (source & 0x3fffffffu) * screenProbe.layoutInfo.z + entry;
     return source >> 30u == 0u ? previousProbeCDF[0].values[index]
          : source >> 30u == 1u ? previousProbeCDF[1].values[index]
                                : previousProbeCDF[2].values[index];
@@ -266,6 +411,38 @@ vec2 ProbeProject(vec3 position, mat4 matrix)
     vec4 clip = matrix * vec4(position, 1);
     return clip.w > 0.0 ? (clip.xy / clip.w * .5 + .5) * vec2(hybrid.resolution.xy) : vec2(-1e8);
 }
+// Whether a probe with an index below `limit` holds `anchor`'s world point this frame, or with `previous` in the last
+// frame (with `limit` = grid.z: whether a base probe does). A probe keeps an anchor within 0.75 spacing of its
+// receiver, outside fast motion, so every probe that holds it belongs to the three by three tiles around the tile the
+// anchor projects into. probeGatherDedupe counts an anchor only through its lowest-index holder, the same probe in the
+// gather and in both filter passes.
+bool ProbeAnchorHeldBelow(uint limit, ScreenProbe anchor, bool previous)
+{
+    mat4  view = previous ? screenProbe.previousProjectionViews[0] : screenProbe.projectionView;
+    ivec2 home = ivec2(floor(ProbeProject(anchor.position.xyz, view) / float(screenProbe.spacing)));
+    bool  held = false;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            ivec2 cell = home + ivec2(x, y);
+            if (all(greaterThanEqual(cell, ivec2(0))) && all(lessThan(cell, ivec2(screenProbe.grid.xy))))
+            {
+                uint base = uint(cell.x) + uint(cell.y) * screenProbe.grid.x;
+                for (uint kind = 0u; kind < 2u; ++kind)
+                {
+                    uint other = kind == 0u ? base : screenProbe.grid.z + base / screenProbe.adaptiveTiles;
+                    if (!held && other < limit)
+                    {
+                        ScreenProbe holder = previous ? PreviousProbe(other) : probes[other];
+                        held               = holder.position.w != 0.0 && all(equal(holder.position.xyz, anchor.position.xyz));
+                    }
+                }
+            }
+        }
+    }
+    return held;
+}
 // Average the projected cosine over a finite guide footprint. A lamp at the
 // horizon can illuminate a patch above it, even when its center has zero cosine.
 float ProbeLightProjection(float cosine)
@@ -288,6 +465,42 @@ float ProbePlaneAgreement(vec3 position, vec3 normal, vec3 anchor, vec3 anchorNo
 float ProbePlaneWeight(vec3 position, vec3 normal, ScreenProbe probe)
 {
     return float(probe.position.w != 0.0) * ProbePlaneAgreement(position, normal, probe.position.xyz, probe.normal.xyz);
+}
+// The G-buffer surface at a pixel as a probe receiver: position, geometric normal and surface identity, invalid on the
+// sky.
+ScreenProbe ProbeReceiver(ivec2 pixel)
+{
+    pixel          = clamp(pixel, ivec2(0), ivec2(hybrid.resolution.xy) - 1);
+    uint  identity = texelFetch(receiverSurface, pixel, 0).g;
+    bool  valid    = texelFetch(receiverDepth, pixel, 0).r < 1.0 && identity != 0u;
+    uvec2 tile     = uvec2(pixel) / screenProbe.spacing;
+    float birth    = screenProbe.layoutInfo.w == 2u ? 1.0 + float(tile.y * screenProbe.grid.x + tile.x) : 1.0;
+    return ScreenProbe(vec4(valid ? HybridPosition(pixel) : vec3(0), valid ? birth : 0.0),
+                       vec4(valid ? HybridGeometricNormal(pixel) : vec3(0, 0, 1), 1),
+                       uvec4(0xffffffffu, uvec2(pixel), identity));
+}
+// Whether an old anchor that projects to `pixel` is still visible there: the G-buffer shows its surface.
+bool ProbeAnchorVisible(ivec2 pixel, ScreenProbe old)
+{
+    ScreenProbe surface = ProbeReceiver(pixel);
+    return surface.source.w == old.source.w && ProbePlaneWeight(surface.position.xyz, surface.normal.xyz, old) > .5;
+}
+// A pixel of the two by two around `pixel` whose G-buffer shows an old anchor's surface, or -1. A one-pixel test
+// rejects an anchor within a pixel of an edge whenever the edge's sub-pixel phase changes.
+ivec2 ProbeAnchorVisiblePixel(vec2 pixel, ScreenProbe old)
+{
+    ivec2 own   = ivec2(floor(pixel));
+    ivec2 step  = ivec2(greaterThanEqual(pixel - vec2(own), vec2(.5))) * 2 - 1;
+    ivec2 found = ivec2(-1);
+    for (uint corner = 0u; corner < 4u; ++corner)
+    {
+        ivec2 candidate = own + ivec2(corner & 1u, corner >> 1u) * step;
+        if (found.x < 0 && HybridInView(candidate) && ProbeAnchorVisible(candidate, old))
+        {
+            found = candidate;
+        }
+    }
+    return found;
 }
 uint ProbeBaseTile(uint index)
 {
@@ -326,20 +539,83 @@ uint ProbeOctBin(vec3 direction)
     uvec2 bin = min(uvec2(EncodeGBufferNormal(direction) * 8.0), uvec2(7));
     return bin.x + bin.y * 8u;
 }
+// The spatial filters' largest angle between a neighbour's light and the direction from this probe to the point that
+// light was received from. Lumen limits each traced direction to 10 degrees
+// (r.Lumen.ScreenProbeGather.SpatialFilterMaxRadianceHitAngle); one nearest surface stands for a whole hemisphere
+// here, so the limit is wider.
+const float kProbeFilterMaxHitAngle = radians(20.0);
+// Writing passes cannot read the probes' lighting.
+#    ifndef SCREEN_LIGHT_WRITE
+// Direction along the receiver plane and distance to the nearest detected junction. Zero distance means no junction.
+vec4 ProbeNearSurface(uint index)
+{
+    float surface   = probeLighting[ProbeLightingAddress(index, kProbeSource)].x;
+    uint  direction = floatBitsToUint(probeLighting[ProbeLightingAddress(index, kProbeSource + 1u)].x);
+    return vec4(DecodeGBufferNormal(unpackUnorm2x16(direction)), surface);
+}
+// The far share a probe's lighting divides by (kProbeFarShare); one unless probes normalize their far field.
+float ProbeFarShareOf(uint index)
+{
+    float share = probeLighting[ProbeLightingAddress(index, kProbeFarShare)].x;
+    return ProbeNearFieldMode() == kProbeNearFieldFarNormalized ? max(share, kProbeFarShareMinimum) : 1.0;
+}
+// probeAnchorRamp (diagnostics.z frames): a new anchor's weight in the gather and the diffuse filter rises over that
+// many frames, so an anchor that appears does not pop. kProbeFarShare's y holds the frames the anchor has existed.
+float ProbeAnchorRamp(uint index)
+{
+    float ramp = 1.0;
+    if (screenProbe.diagnostics.z != 0u)
+    {
+        float age = probeLighting[ProbeLightingAddress(index, kProbeFarShare)].y;
+        ramp      = min((age + 1.0) / float(screenProbe.diagnostics.z), 1.0);
+    }
+    return ramp;
+}
+#    endif
+// Lumen's angle test (GatherNeighborRadiance in LumenScreenProbeFiltering.usf): a neighbour's light counts by how
+// closely the point it was received from lines up with this probe. The nearer of the two probes' surfaces stands for
+// that point (Lumen clamps the neighbour's hit distance to its own), and only the separation toward it moves the point
+// off the line, so neighbours along a junction stay while those across the shading next to it drop out.
+float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest)
+{
+    vec4  surface = neighborNearest.w > 0.0 && (nearest.w <= 0.0 || neighborNearest.w < nearest.w) ? neighborNearest : nearest;
+    float weight  = 1.0;
+    if (surface.w > 0.0)
+    {
+        float across = abs(dot(neighborPosition - position, surface.xyz));
+        weight       = 1.0 - clamp(atan(across, surface.w) / kProbeFilterMaxHitAngle, 0.0, 1.0);
+    }
+    return weight;
+}
+// The filters apply the angle test while a probe is young: then its own few samples weigh little against its
+// neighbours, and those across a junction brightened it until it settled, as after a re-placement while moving.
+// A settled probe's own history outweighs its neighbours. Limiting them as well removed the light they average
+// at a junction, and the probe's noise then wandered there as slow shadows on a still camera. The test also
+// phases in over the chain's first frames, as Lumen relaxes it on disoccluded probes (bRelaxAngleWeight), whose
+// few samples need the neighbours, as after a turn. observedFrames is the probe's maturity in frames.
+// Stateless probes take the settled probes' rule: no test. Lumen applies it to every probe at full strength, but a
+// one-frame probe then keeps too few neighbours, and the junction band's still-camera drift rose from 11% to 32%.
+float ProbeHitAngleStrength(ScreenProbe probe, float observedFrames)
+{
+    float strength = smoothstep(3.0, 8.0, probe.normal.w) * (1.0 - smoothstep(32.0, 192.0, observedFrames));
+    return ProbeStateless() ? 0.0 : strength;
+}
 // The frames of history a probe's rays build on, which drive the cold ray layout (screen_probe_trace.glsl). The
 // proposal stores them in the top byte of the first light word; the light indices use the low 24 bits.
 uint ProbePackColdAge(float age)
 {
     return uint(ceil(clamp(age, 0.0, 255.0))) << 24u;
 }
+// High bit of the batch-count word follows the frozen atlas CDF across reprojections.
+const uint kProbeAtlasGuide = 1u << 31u;
 #    ifdef SCREEN_CDF_READ
 uint ProbeScheduledBatches(uint index)
 {
-    return probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 33u] >> 24u;
+    return bitfieldExtract(probeCDF[index * screenProbe.layoutInfo.z + 33u], 24, 7);
 }
 float ProbeColdAge(uint index)
 {
-    return float(probeCDF[index * ZEN_SCREEN_PROBE_PROPOSAL_WORDS + 32u] >> 24u);
+    return float(probeCDF[index * screenProbe.layoutInfo.z + 32u] >> 24u);
 }
 #    endif
 #    ifdef SCREEN_REPROJECT_LANES

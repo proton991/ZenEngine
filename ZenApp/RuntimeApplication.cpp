@@ -54,6 +54,16 @@ const char* GetRayProviderName(const rc::VoxelGIRenderer* gi, rc::VoxelGISetting
     return name;
 }
 
+// The frame summary's anchor churn (rc::ProbeChurnCounts) as a JSON object.
+std::string ProbeChurnJson(const rc::ProbeChurnCounts& churn)
+{
+    return fmt::format("{{\"base\":[{},{},{},{}],\"adaptive\":[{},{},{},{}],\"dropped\":[{},{},{},{}],"
+                       "\"totals\":[{},{},{},{}]}}",
+                       churn.base.x, churn.base.y, churn.base.z, churn.base.w, churn.adaptive.x, churn.adaptive.y,
+                       churn.adaptive.z, churn.adaptive.w, churn.dropped.x, churn.dropped.y, churn.dropped.z, churn.dropped.w,
+                       churn.totals.x, churn.totals.y, churn.totals.z, churn.totals.w);
+}
+
 class RuntimeApplication final
 {
 public:
@@ -679,12 +689,28 @@ private:
 #if defined(ZEN_RUNTIME_DIAGNOSTICS_UI)
         if (!m_options.noUI)
         {
-            const HeapVector<RuntimeLogEntry> logs    = m_log->Snapshot();
-            const std::string&                source  = m_setup.sourcePath.empty() ? m_setup.packagePath : m_setup.sourcePath;
-            const uint64_t                    dropped = m_log->GetDropped();
-            if (m_overlay.Draw(*m_session, logs, source, m_options.logPath, false, dropped))
+            const HeapVector<RuntimeLogEntry> logs     = m_log->Snapshot();
+            const std::string&                source   = m_setup.sourcePath.empty() ? m_setup.packagePath : m_setup.sourcePath;
+            const uint64_t                    dropped  = m_log->GetDropped();
+            rc::VoxelGIRuntimeSettings        editedGI = m_setup.rendering.gi;
+            if (m_overlay.Draw(*m_session, logs, source, m_options.logPath, false, dropped,
+                               m_setup.rendering.algorithm == rc::RenderAlgorithm::eVoxelGI ? &editedGI : nullptr))
             {
                 m_log->Clear();
+            }
+            if (editedGI != m_setup.rendering.gi)
+            {
+                rc::RenderingSettings edited = m_setup.rendering;
+                edited.gi                    = editedGI;
+                std::string error;
+                if (m_rendering->ApplyRenderingSettings(edited, false, error))
+                {
+                    m_setup.rendering.gi = editedGI;
+                }
+                else
+                {
+                    LOGW("ZenApp GI settings change rejected: {}", error);
+                }
             }
         }
 #endif
@@ -964,9 +990,11 @@ private:
                           << " gpu_peak_allocated_bytes=" << memory.peakDeviceLocalBytes << '\n';
             }
             const glm::uvec4 extents(giExtent, view.width, view.height);
-            if (GetSceneFrame() == 1 || extents != m_reportedExtents)
+            const uint32_t probeSlots = activeGI && hybrid->IsHistoryValid() ? hybrid->GetProbeRadianceCache().Capacity() : 0u;
+            if (GetSceneFrame() == 1 || extents != m_reportedExtents || probeSlots != m_reportedProbeSlots)
             {
                 m_reportedExtents             = extents;
+                m_reportedProbeSlots          = probeSlots;
                 const rc::VoxelGIRenderer* gi = server.RequestVoxelGI();
                 LOGI("ZenApp render: {}x{}, async-compute={}, RHI={}, ray-provider={}, ray-query={}, diagnostics={}",
                      view.width, view.height, rc::GetAsyncComputeStatusReason(m_device->GetAsyncComputeStatus()),
@@ -978,6 +1006,11 @@ private:
                                                           : "inactive",
                      gi != nullptr ? gi->GetHardwareFeatureMask() : 0u, gi != nullptr && gi->UsesFieldTraversal(),
                      gi != nullptr && gi->UsesVoxelLighting());
+                const bool cached = gi != nullptr && probeSlots != 0u;
+                LOGI("ZenApp probe cache: mode={}, slots={}, refine={}, mature-mix={}, prefetch={}",
+                     cached ? static_cast<uint32_t>(gi->GetSettings().probeRadianceCache) : 0u, probeSlots,
+                     cached && gi->GetSettings().probeCacheRefine, cached && gi->GetSettings().probeCacheMatureMix,
+                     cached && gi->GetSettings().probeCachePrefetch);
                 LOGI("ZenApp GI extent: {}x{}, output={}x{}", giExtent.x, giExtent.y, view.width, view.height);
             }
             if (GetSceneFrame() == 1)
@@ -1039,12 +1072,19 @@ private:
         const rc::HybridGIRenderer*   hybrid   = server.RequestDeferredLightingRenderer()->GetHybridGI();
         const rc::VoxelGIRenderer*    gi       = server.RequestVoxelGI();
         const glm::uvec2              giExtent = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
-        const bool       probes = hybrid != nullptr && hybrid->GetScreenProbeCount() != 0u && hybrid->IsHistoryValid();
-        const bool       local  = probes && gi->UsesRayTracingPipeline();
-        const bool       seed   = local && gi->GetSettings().worldCacheSeed;
-        const glm::uvec4 seeds  = seed ? hybrid->ReadProbeSeedCounts() : glm::uvec4(0);
-        std::ofstream    summary(std::filesystem::u8path(path));
-        const Mat4       projectionView = m_camera.GetCamera().GetProjectionMatrix() * m_camera.GetCamera().GetViewMatrix();
+        const bool probes = hybrid != nullptr && hybrid->GetScreenProbeCount() != 0u && hybrid->IsHistoryValid();
+        const bool local  = probes && gi->UsesRayTracingPipeline();
+        const rc::VoxelGISettings& recordedSettings =
+            hybrid != nullptr && hybrid->IsHistoryValid() ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.cone;
+        const bool       seed       = hybrid != nullptr && hybrid->GetWorldCacheCapacity() != 0 && gi != nullptr
+                                   && recordedSettings.worldCacheSeed && (!probes || local);
+        const glm::uvec4 seeds      = seed && probes ? hybrid->ReadProbeSeedCounts() : glm::uvec4(0);
+        const uint32_t   probeSlots = probes ? hybrid->GetProbeRadianceCache().Capacity() : 0u;
+        uint32_t         prefetched = 0u;
+        const glm::uvec4 cacheCounts =
+            probeSlots != 0u ? hybrid->GetProbeRadianceCache().ReadCounts(prefetched) : glm::uvec4(0);
+        std::ofstream summary(std::filesystem::u8path(path));
+        const Mat4    projectionView = m_camera.GetCamera().GetProjectionMatrix() * m_camera.GetCamera().GetViewMatrix();
         summary << "{\"projectionViewBits\":[";
         for (uint32_t column = 0; column < 4; ++column)
         {
@@ -1059,45 +1099,75 @@ private:
                 << ",\"framebufferHeight\":" << framebuffer.height
                 << ",\"fullscreen\":" << (window != nullptr && window->IsFullscreen() ? "true" : "false")
                 << ",\"backend\":" << std::quoted(GetRayProviderName(gi, m_setup.rendering.gi.cone.rayProvider))
+                << ",\"giMethod\":"
+                << std::quoted(gi != nullptr ? rc::GetGIMethodName(rc::GetGIMethod(recordedSettings)) : "inactive")
                 << ",\"gather\":"
                 << std::quoted(probes                                          ? "screen_probes"
                                : hybrid != nullptr && hybrid->IsHistoryValid() ? "pixel"
                                                                                : "inactive")
                 << ",\"giWidth\":" << giExtent.x << ",\"giHeight\":" << giExtent.y
-                << ",\"referenceSamples\":" << (gi != nullptr ? gi->GetSettings().referenceSamples : 0u)
-                << ",\"referenceTileStride\":" << (gi != nullptr ? gi->GetSettings().referenceTileStride : 1u)
-                << ",\"samplingPhase\":" << (gi != nullptr ? gi->GetSettings().samplingPhase : 0u) << ",\"giDenoiser\":"
-                << (!probes && gi != nullptr && gi->GetSettings().referenceSamples == 0 ? "true" : "false")
-                << ",\"glossyDenoiser\":" << (probes && gi != nullptr && gi->GetSettings().specularOcclusion ? "true" : "false")
+                << ",\"referenceSamples\":" << (gi != nullptr ? recordedSettings.referenceSamples : 0u)
+                << ",\"referenceTileStride\":" << (gi != nullptr ? recordedSettings.referenceTileStride : 1u)
+                << ",\"samplingPhase\":" << (gi != nullptr ? recordedSettings.samplingPhase : 0u)
+                << ",\"giDenoiser\":" << (!probes && gi != nullptr && recordedSettings.referenceSamples == 0 ? "true" : "false")
+                << ",\"glossyDenoiser\":" << (probes && gi != nullptr && recordedSettings.specularOcclusion ? "true" : "false")
                 << ",\"nativeShadowReuse\":"
-                << (probes && gi != nullptr && gi->GetSettings().nativeShadowReuse && gi->UsesRayTracingPipeline() ? "true"
-                                                                                                                   : "false")
-                << ",\"giSpatialFilter\":" << (gi != nullptr && gi->GetSettings().filter ? "true" : "false")
+                << (probes && gi != nullptr && recordedSettings.nativeShadowReuse && gi->UsesRayTracingPipeline() ? "true"
+                                                                                                                  : "false")
+                << ",\"giSpatialFilter\":" << (gi != nullptr && recordedSettings.filter ? "true" : "false")
                 << ",\"rayTracingPipeline\":" << (gi != nullptr && gi->UsesRayTracingPipeline() ? "true" : "false")
                 << ",\"radianceCacheCapacity\":" << (hybrid != nullptr ? hybrid->GetRadianceCacheCapacity() : 0u)
                 << ",\"nativeProbeRaySlots\":" << (hybrid != nullptr ? hybrid->GetNativeProbeRaySlots() : 0u)
                 << ",\"newProbeCache\":[" << seeds.x << "," << seeds.y << "," << seeds.z << "]"
-                << ",\"worldCacheSeed\":" << (seed ? "true" : "false")
-                << ",\"probeSamplingPattern\":" << (local ? gi->GetSettings().probeSamplingPattern : 0u)
-                << ",\"roughFootprintHistory\":" << (local && gi->GetSettings().roughFootprintHistory ? "true" : "false")
-                << ",\"glossySurfaceHistory\":" << (local && gi->GetSettings().glossySurfaceHistory ? "true" : "false")
+                << ",\"worldCacheSeed\":" << (seed ? "true" : "false") << ",\"probeRadianceCache\":"
+                << (probeSlots != 0u ? static_cast<uint32_t>(recordedSettings.probeRadianceCache) : 0u)
+                << ",\"probeCacheRefine\":" << (probeSlots != 0u && recordedSettings.probeCacheRefine ? "true" : "false")
+                << ",\"probeCacheMatureMix\":" << (probeSlots != 0u && recordedSettings.probeCacheMatureMix ? "true" : "false")
+                << ",\"probeCachePrefetchCount\":" << prefetched
+                << ",\"probeCachePrefetch\":" << (probeSlots != 0u && recordedSettings.probeCachePrefetch ? "true" : "false")
+                << ",\"probeCacheSlots\":" << probeSlots << ",\"probeCacheCounts\":[" << cacheCounts.x << "," << cacheCounts.y
+                << "," << cacheCounts.z << "," << cacheCounts.w << "]"
+                << ",\"probeSamplingPattern\":" << (local ? recordedSettings.probeSamplingPattern : 0u)
+                << ",\"probePlacement\":" << (local ? static_cast<uint32_t>(recordedSettings.probePlacement) : 0u)
+                << ",\"probeJitterIndex\":"
+                << (local ? recordedSettings.probeJitterIndex : rc::VoxelGISettings::kProbeJitterPerFrame)
+                << ",\"probeNearField\":" << (local ? static_cast<uint32_t>(recordedSettings.probeNearField) : 0u)
+                << ",\"nearFieldSpacing\":" << (local ? recordedSettings.nearFieldSpacing : 0u)
+                << ",\"probeSpatialFilter\":" << (local && !recordedSettings.probeSpatialFilter ? "false" : "true")
+                << ",\"probeGatherDiagnostic\":" << (local ? recordedSettings.probeGatherDiagnostic : 0u)
+                << ",\"probeAnchorOwnership\":" << (local ? static_cast<uint32_t>(recordedSettings.probeAnchorOwnership) : 0u)
+                << ",\"probeFilterAnchors\":" << (local && recordedSettings.probeFilterAnchors ? "true" : "false")
+                << ",\"probeStillRecenter\":" << (local && !recordedSettings.probeStillRecenter ? "false" : "true")
+                << ",\"probeGatherSlope\":" << (local ? static_cast<uint32_t>(recordedSettings.probeGatherSlope) : 0u)
+                << ",\"probeAnchorPersist\":" << (local && recordedSettings.probeAnchorPersist ? "true" : "false")
+                << ",\"probeGatherDedupe\":" << (local && recordedSettings.probeGatherDedupe ? "true" : "false")
+                << ",\"probeAdaptive\":" << (local ? static_cast<uint32_t>(recordedSettings.probeAdaptive) : 0u)
+                << ",\"probeStableAnchors\":" << (local && recordedSettings.probeStableAnchors ? "true" : "false")
+                << ",\"probeFilterDirect\":" << (local && recordedSettings.probeFilterDirect ? "true" : "false")
+                << ",\"probeFilterFast\":" << (local && recordedSettings.probeFilterFast ? "true" : "false")
+                << ",\"probeStableGather\":" << (local && recordedSettings.probeStableGather ? "true" : "false")
+                << ",\"probeAnchorRamp\":" << (local ? recordedSettings.probeAnchorRamp : 0u)
+                << ",\"probeChurn\":" << ProbeChurnJson(probes ? hybrid->ReadProbeChurnCounts() : rc::ProbeChurnCounts{})
+                << ",\"giSamplingFrame\":" << (hybrid != nullptr ? hybrid->GetSamplingFrame() : 0u)
+                << ",\"roughFootprintHistory\":" << (local && recordedSettings.roughFootprintHistory ? "true" : "false")
+                << ",\"glossySurfaceHistory\":" << (local && recordedSettings.glossySurfaceHistory ? "true" : "false")
                 << ",\"historyResetReason\":" << std::quoted(hybrid != nullptr ? hybrid->GetResetReason() : "inactive")
                 << ",\"radianceGeneration\":" << (gi != nullptr ? gi->GetRadianceGeneration() : 0u)
                 << ",\"worldCacheCapacity\":" << (hybrid != nullptr ? hybrid->GetWorldCacheCapacity() : 0u)
                 << ",\"screenProbeCount\":" << (hybrid != nullptr ? hybrid->GetScreenProbeCount() : 0u)
-                << ",\"nativeProbeBenchmark\":" << (gi != nullptr && gi->GetSettings().nativeProbeBenchmark ? "true" : "false")
+                << ",\"nativeProbeBenchmark\":" << (gi != nullptr && recordedSettings.nativeProbeBenchmark ? "true" : "false")
                 << ",\"radianceCacheKeyBits\":" << (m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32)
-                << ",\"bicubicHistory\":" << (!probes && gi != nullptr && gi->GetSettings().bicubicHistory ? "true" : "false")
+                << ",\"bicubicHistory\":" << (!probes && gi != nullptr && recordedSettings.bicubicHistory ? "true" : "false")
                 << ",\"dataDrivenAntiLag\":"
-                << (!probes && gi != nullptr && gi->GetSettings().dataDrivenAntiLag ? "true" : "false")
+                << (!probes && gi != nullptr && recordedSettings.dataDrivenAntiLag ? "true" : "false")
                 << ",\"youngReceiverSamples\":"
-                << (!probes && gi != nullptr && gi->GetSettings().youngReceiverSamples ? "true" : "false")
-                << ",\"antiFirefly\":" << (!probes && gi != nullptr && gi->GetSettings().antiFirefly ? "true" : "false")
+                << (!probes && gi != nullptr && recordedSettings.youngReceiverSamples ? "true" : "false")
+                << ",\"antiFirefly\":" << (!probes && gi != nullptr && recordedSettings.antiFirefly ? "true" : "false")
                 << ",\"footprintReceivers\":"
-                << (!probes && gi != nullptr && gi->GetSettings().footprintReceivers ? "true" : "false")
-                << ",\"restirSpatialSamples\":" << (!probes && gi != nullptr ? gi->GetSettings().restirSpatialSamples : 0u)
+                << (!probes && gi != nullptr && recordedSettings.footprintReceivers ? "true" : "false")
+                << ",\"restirSpatialSamples\":" << (!probes && gi != nullptr ? recordedSettings.restirSpatialSamples : 0u)
                 << ",\"restirSpatialVisibility\":"
-                << (!probes && gi != nullptr && gi->GetSettings().restirSpatialVisibility ? "true" : "false")
+                << (!probes && gi != nullptr && recordedSettings.restirSpatialVisibility ? "true" : "false")
                 << ",\"hardwareFeatureMask\":" << (gi != nullptr ? gi->GetHardwareFeatureMask() : 0u)
                 << ",\"deviceMemoryLimitMB\":" << m_options.deviceMemoryLimitMB << ",\"tierFallback\":"
                 << std::quoted(gi != nullptr && gi->GetTierFallbackReason() != nullptr ? gi->GetTierFallbackReason() : "")
@@ -1139,6 +1209,7 @@ private:
     bool                             m_logReady{false};
     bool                             m_cullingReported{false};
     glm::uvec4                       m_reportedExtents{0};
+    uint32_t                         m_reportedProbeSlots{0};
     rc::SceneCullingResult           m_lastSceneCulling;
     RHIBuffer*                       m_captureBuffers[4]{};
     RHIBuffer*                       m_rayCountBuffers[2]{};

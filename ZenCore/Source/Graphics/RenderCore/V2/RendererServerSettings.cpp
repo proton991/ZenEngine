@@ -34,9 +34,10 @@ VoxelGIRuntimeSettings RendererServer::GetVoxelGISettings() const
 
 VoxelGIRuntimeSettings RendererServer::GetRequestedVoxelGISettings() const
 {
-    VoxelGIRuntimeSettings settings = m_giRequested.optimal ? m_giRequested : GetVoxelGISettings();
+    VoxelGIRuntimeSettings settings =
+        (m_giRequested.optimal || m_giRequested.cone.pixelGather) ? m_giRequested : GetVoxelGISettings();
 
-    settings.asyncCompute           = m_pRenderDevice->GetAsyncComputeMode();
+    settings.asyncCompute = m_pRenderDevice->GetAsyncComputeMode();
 
     return settings;
 }

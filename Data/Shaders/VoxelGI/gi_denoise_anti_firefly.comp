@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gi_denoise_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 6) uniform sampler2D inputSky;
+layout(set = 1, binding = 7) uniform sampler2D inputBounce;
+layout(set = 1, binding = 8) uniform sampler2D inputSpecular;
+layout(set = 1, binding = 9) uniform sampler2D historyLength;
+layout(set = 1, binding = 10) uniform sampler2D reflectionHistory;
+layout(set = 1, binding = 11, rgba32f) uniform writeonly image2D outputSky;
+layout(set = 1, binding = 12, rgba32f) uniform writeonly image2D outputBounce;
+layout(set = 1, binding = 13, rgba16f) uniform writeonly image2D outputSpecular;
+
+void LimitYoungSample(inout vec3 value, float age, float bound)
+{
+    float luma = HybridLuminance(value);
+    if (age > 0.0 && age < 4.0 && bound >= 0.0 && luma > bound)
+    {
+        value *= bound / luma;
+    }
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!HybridInView(p))
+    {
+        return;
+    }
+    GIDenoiseGuide center   = DenoiseGuide(p);
+    vec4           sky      = DenoiseSkySignal(inputSky, p);
+    vec4           bounce   = texelFetch(inputBounce, p, 0);
+    vec4           specular = texelFetch(inputSpecular, p, 0);
+    vec2 age = vec2(texelFetch(historyLength, p, 0).x, hybrid.reflection.x != 0u ? texelFetch(reflectionHistory, p, 0).w : 0.0);
+    if (center.identity != 0u && ((age.x > 0.0 && age.x < 4.0) || (age.y > 0.0 && age.y < 4.0)))
+    {
+        // The prior pass has completed pyramid repair for every neighbour, including across workgroups.
+        vec3 bound = vec3(-1);
+        for (int y = -2; y <= 2; ++y)
+        {
+            for (int x = -2; x <= 2; ++x)
+            {
+                ivec2 q = p + ivec2(x, y);
+                if ((x != 0 || y != 0) && HybridInView(q))
+                {
+                    GIDenoiseGuide neighbour = DenoiseGuide(q);
+                    if (DenoiseHistoryRejection(center, neighbour, false) == 0.0 && texelFetch(historyLength, q, 0).x > 0.0)
+                    {
+                        if (DENOISE_SKY_ENABLED)
+                        {
+                            bound.x = max(bound.x, HybridLuminance(texelFetch(inputSky, q, 0).rgb));
+                        }
+                        bound.y = max(bound.y, HybridLuminance(texelFetch(inputBounce, q, 0).rgb));
+                    }
+                    if (age.y > 0.0 && DenoiseHistoryRejection(center, neighbour, true) == 0.0
+                        && DenoiseLobeWeight(center, neighbour) > .5 && texelFetch(reflectionHistory, q, 0).w > 0.0)
+                    {
+                        bound.z = max(bound.z, HybridLuminance(texelFetch(inputSpecular, q, 0).rgb));
+                    }
+                }
+            }
+        }
+        LimitYoungSample(sky.rgb, age.x, bound.x);
+        LimitYoungSample(bounce.rgb, age.x, bound.y);
+        LimitYoungSample(specular.rgb, age.y, bound.z);
+    }
+    if (all(lessThan(p, imageSize(outputSky))))
+    {
+        imageStore(outputSky, p, sky);
+    }
+    imageStore(outputBounce, p, bounce);
+    imageStore(outputSpecular, p, specular);
+}

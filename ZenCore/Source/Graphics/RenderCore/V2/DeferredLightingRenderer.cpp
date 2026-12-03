@@ -1079,7 +1079,7 @@ RDGTexture DeferredLightingRenderer::BuildLightVisibility(const RenderView& view
     desc.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
     const RDGTexture visibility = graph->GetResourceManager()->CreateTexture(desc);
     const bool       counts     = m_captureOutput == nullptr && voxelGI.CountsRays();
-    const bool       reuse      = voxelGI.GetSettings().UsesShadowReuse() && !counts;
+    const bool       reuse      = m_hybrid->GetRecordedSettings().UsesShadowReuse() && !counts;
     RDGTexture       coarse;
     if (reuse)
     {

@@ -7,7 +7,8 @@
 #define WORLD_DIRECT_RECORD 6u
 #define WORLD_SEED_RECORD   12u
 #define GI_CACHE_RECORDS    max(12u, worldCache.lightCount.y)
-#define WORLD_HAS_SEED      (GI_CACHE_RECORDS == 13u)
+#define WORLD_HAS_SEED      (GI_CACHE_RECORDS >= 13u)
+#define WORLD_NORMAL_RECORD 13u
 #include "../Common/gbuffer.glsl"
 #include "gi_radiance_cache.glsl"
 // A cell's indirect history is a running mean over at most giCache.limits.y resolves, Lumen's world-cache window

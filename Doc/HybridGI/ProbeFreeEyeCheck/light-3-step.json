@@ -1,0 +1,10 @@
+{
+  "target": "light",
+  "lightId": 3,
+  "keys": [
+    {"frame": 1, "intensity": 1.0, "enabled": true, "position": [0.37910265, -0.15276358, -0.09375586], "color": [1, 0.45601436, 0.11401355]},
+    {"frame": 314, "intensity": 1.0, "enabled": true, "position": [0.37910265, -0.15276358, -0.09375586], "color": [1, 0.45601436, 0.11401355]},
+    {"frame": 315, "intensity": 0.0, "enabled": true, "position": [0.37910265, -0.15276358, -0.09375586], "color": [1, 0.45601436, 0.11401355]},
+    {"frame": 341, "intensity": 0.0, "enabled": true, "position": [0.37910265, -0.15276358, -0.09375586], "color": [1, 0.45601436, 0.11401355]}
+  ]
+}

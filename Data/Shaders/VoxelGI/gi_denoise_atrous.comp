@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "gi_denoise_common.glsl"
+#include "gi_denoise_settings.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const uint FILTER_STEP = 1u;
 layout(set = 1, binding = 6) uniform sampler2D inputSky;
@@ -164,7 +165,8 @@ void main()
                                             : y != 0    ? innerWeight
                                                         : vec3(1));
                     // Multiply independent edge stops by adding their exponents, keeping all 25 taps.
-                    vec3 selected = kernelWeight * normalWeight * exp(-stopExponent - colorDistance);
+                    vec3 selected =
+                        kernelWeight * normalWeight * exp(-denoise.atrousEdgeStrength * (stopExponent + colorDistance));
                     if (DENOISE_SKY_ENABLED)
                     {
                         result.sky += sampleSignals.sky * selected.x;

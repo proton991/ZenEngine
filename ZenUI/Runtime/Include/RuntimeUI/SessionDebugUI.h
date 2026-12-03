@@ -1,5 +1,6 @@
 #pragma once
 #include "Runtime/RuntimeLogEntry.h"
+#include "ImGui/LightingBackendControls.h"
 #include "Graphics/RenderCore/V2/RenderGraph/RDGMetrics.h"
 #include "ZenRHI/RHIGPUMemoryStats.h"
 
@@ -45,11 +46,12 @@ struct SessionDebugUIState
     int                    nextSample{0};
 };
 
-// Diagnostics only. Scene authoring and renderer configuration live in the editor.
 void DrawRuntimeMemoryStats(const RHIGPUMemoryStats& memory, uint64_t capacityBytes);
 
 SessionDebugCommand DrawSessionDebugUI(const SessionDebugSnapshot&                snapshot,
                                        VectorView<const runtime::RuntimeLogEntry> logs,
                                        bool&                                      visible,
-                                       SessionDebugUIState&                       state);
+                                       SessionDebugUIState&                       state,
+                                       rc::VoxelGIRuntimeSettings*                editableGI,
+                                       const GIControlsContext&                   giContext);
 } // namespace zen::ui

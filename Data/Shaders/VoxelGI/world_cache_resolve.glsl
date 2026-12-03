@@ -49,11 +49,7 @@ void main()
             bool  inherit  = old.z == 0u && parentAge != 0u;
             uint  age      = min(direct ? min(cap, kWorldDirectHistory) : cap, 1u + (inherit ? parentAge : old.w));
             vec3  previous = inherit ? HybridUnpackSignedRGBE(sums.w) : CacheUnpack(old);
-            vec3  fine     = vec3(sums.xyz) / kWorldScale;
-            // Bright samples' part above kWorldFineBound takes the fine sum's colour (world_cache_accumulate.glsl). A new
-            // cell's w holds its parent's records instead.
-            vec3 bright  = old.z != 0u ? float(sums.w) * fine / max(dot(fine, vec3(1)), 1e-20) : vec3(0);
-            vec3 current = (fine + bright) / float(samples);
+            vec3  current  = vec3(sums.xyz) / (kWorldScale * float(samples));
             // Directional records retain the sampling ordinal; preserve maturity when it wraps in a long-lived hot cell.
             uint count = old.z + samples;
             if (count < old.z)

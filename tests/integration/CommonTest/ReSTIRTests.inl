@@ -34,14 +34,16 @@ TEST_P(ConeVoxelGIIntegrationTest, ReSTIRStreamingPackingJacobianAndEmissiveDisk
     EXPECT_EQ(result[6], Vec4(0, 1, 65408, 0));
     EXPECT_GT(result[7].x, 0.99999f);
     EXPECT_EQ(result[7].y, 1.0f);
+    EXPECT_EQ(result[8], Vec4(16, 32, 8, 128));
+    EXPECT_EQ(result[9], Vec4(15, 4, 1, 0));
     double mean = 0;
-    for (uint32_t i = 8; i < count; ++i)
+    for (uint32_t i = 10; i < count; ++i)
     {
         ASSERT_TRUE(std::isfinite(result[i].x));
         EXPECT_EQ(result[i].w, 64.0f);
         mean += result[i].x;
     }
-    EXPECT_NEAR(mean / (count - 8), 2.0, 0.01);
+    EXPECT_NEAR(mean / (count - 10), 2.0, 0.01);
 }
 
 TEST_P(ConeVoxelGIIntegrationTest, ReSTIRGGXLobePreservesNormalizedReflectionEnergy)

@@ -19,6 +19,9 @@ layout(set = 1, binding = 20) uniform sampler2D previousPosition;
 layout(set = 1, binding = 21) uniform sampler2D previousNormal;
 layout(set = 1, binding = 22) uniform usampler2D previousReceiver;
 layout(set = 1, binding = 23) uniform sampler2D previousReflection;
+// Pixel gather: environment light its reflection rays saw, kept apart from the reuse that replaces hit radiance.
+layout(constant_id = 2) const bool DENOISE_SPECULAR_SKY = false;
+layout(set = 1, binding = 47) uniform sampler2D rawSpecularSky;
 
 shared vec4  signalSky[DENOISE_SKY_ENABLED ? 64 : 1];
 shared float skyObservation[DENOISE_SKY_ENABLED ? 1 : 64];
@@ -27,12 +30,21 @@ shared vec4  signalSpecular[64];
 shared uvec4 guidePosition[64];
 shared uvec4 guideNormal[64];
 
+vec4 RawSpecular(ivec2 p)
+{
+    vec4 specular = texelFetch(rawSpecular, p, 0);
+    if (DENOISE_SPECULAR_SKY)
+    {
+        specular.rgb += texelFetch(rawSpecularSky, p, 0).rgb;
+    }
+    return specular;
+}
+
 GIDenoiseSignals RawSignals(ivec2 p)
 {
     vec4 sky = texelFetch(rawSky, p, 0);
     // A disabled sky still carries the per-receiver traversal-availability flag used by temporal accumulation.
-    return GIDenoiseSignals(DENOISE_SKY_ENABLED ? sky : vec4(0, 0, 0, sky.a), texelFetch(rawBounce, p, 0),
-                            texelFetch(rawSpecular, p, 0));
+    return GIDenoiseSignals(DENOISE_SKY_ENABLED ? sky : vec4(0, 0, 0, sky.a), texelFetch(rawBounce, p, 0), RawSpecular(p));
 }
 
 GIDenoiseGuide SharedGuide(uint index)
@@ -165,7 +177,7 @@ GIDenoiseSignals Preblur(ivec2 p, GIDenoiseGuide center)
                     guide  = DenoiseGuide(specularQ);
                     weight = DenoiseSurfaceWeight(center, guide);
                 }
-                sampleSignals.specular = texelFetch(rawSpecular, specularQ, 0);
+                sampleSignals.specular = RawSpecular(specularQ);
                 specularWeight = weight * tapWeight * DenoiseLobeWeight(center, guide)
                                * exp(-dot(vec2(specularQ - p), vec2(specularQ - p)) / (specularRadius * specularRadius));
                 reflected      = hybrid.reflection.x == 0u || texelFetch(rawReflection, specularQ, 0).y >= 0.0;

@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define PROBE_CACHE_WORK_ACCESS
+#include "probe_cache.glsl"
+#include "probe_cache_schedule_layout.glsl"
+
+layout(local_size_x = 64) in;
+void main()
+{
+    uint cell = gl_GlobalInvocationID.x;
+    if (cell < ZEN_PROBE_CACHE_GRID_CELLS && cacheGrid[cell] == kCacheMarked)
+    {
+        uint rank = atomicAdd(cacheWork[kCacheMissing], 1u);
+        if (rank < probeCache.control.y)
+        {
+            cacheWork[ProbeCacheRequests() + rank] = cell;
+        }
+    }
+}

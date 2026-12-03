@@ -10,7 +10,6 @@
 #define ZEN_HYBRID_BOUNDED_HISTORY 4.0
 #define ZEN_HYBRID_SAMPLE_BOUND    8.0
 // World-cache records sum in fixed point, so each sample's irradiance/pi is bounded to this
-// (world_record_bound.glsl, world_cache_accumulate.glsl). Light beyond it is clipped; MaxLightIntensity bounds
-// editor lights by it.
-#define ZEN_WORLD_IRRADIANCE_BOUND 65536.0
+// (world_record_bound.glsl). Light beyond it is clipped; MaxLightIntensity bounds editor lights by it.
+#define ZEN_WORLD_IRRADIANCE_BOUND 40.0
 #endif

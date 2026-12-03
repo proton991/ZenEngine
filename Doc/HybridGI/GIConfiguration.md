@@ -11,7 +11,7 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 |---|---|---|---|
 | `voxel_gi_enabled` | `--gi-enabled` | Enable GI | `true`, `false` |
 | `voxel_gi_preset` | `--gi-preset` | Optimal / Custom | `optimal`, `custom`, older presets |
-| `voxel_gi_method` | `--gi-method` | Method, All combinations | `per-pixel`, `per-pixel-restir`, `per-pixel-cache`, `per-pixel-restir-cache`, `screen-probes` |
+| `voxel_gi_method` | `--gi-method` | Method, All combinations | `per-pixel`, `per-pixel-restir`, `per-pixel-cache`, `per-pixel-restir-cache`, `screen-probes`, `pixel-gather` |
 | `voxel_gi_tracing` | `--gi-tracing` | Tracing, All combinations | `auto`, `compute`, `ray-queries`, `rt-pipeline` |
 | `voxel_gi_pixel_resolution_divisor` | `--gi-pixel-resolution-divisor` | GI resolution | `auto`, `1`, `2`, `4` |
 | `voxel_gi_restir_spatial`, `voxel_gi_restir_spatial_samples` | `--gi-restir-spatial(-samples)` | Spatial reuse, Reuse neighbors | `true`/`false`, `1`–`4` |
@@ -25,7 +25,7 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 - **Copy engine.cfg lines** and **Copy ZenApp arguments** export the panel's values.
   **Save as startup defaults** replaces the GI lines of `Data/engine.cfg` (older GI keys included)
   and keeps every other line and comment.
-- A test round-trips all 240 method × tracing × denoiser × shadow combinations through engine.cfg
+- A test round-trips method × tracing × denoiser × shadow combinations through engine.cfg
   text and through ZenApp arguments (`EveryCombinationRoundTripsThroughEngineConfigAndZenAppArguments`).
 - The older `voxel_gi_mode`, `voxel_gi_restir`, `voxel_gi_temporal`, `voxel_gi_filter`,
   `voxel_gi_rt_shadows`, `voxel_gi_backend` and similar keys still load in engine.cfg. ZenApp accepts
@@ -71,6 +71,7 @@ resolution_divisor=1 denoiser=spatiotemporal shadows=ray-traced-reuse`.
 | Per-pixel ReSTIR | no: reuse needs HW RT | yes | yes |
 | Per-pixel + world cache | yes | no: the cache needs the RT pipeline or Compute | yes |
 | Per-pixel ReSTIR + world cache | no | no | yes |
+| Pixel gather | per-pixel cache fallback | per-pixel ReSTIR fallback | per-pixel ReSTIR, world-cache hit shading and gather denoiser |
 | Screen probes + world cache | **optimal without RT pipeline** | no | **optimal** |
 
 When the world cache has zero capacity (including when Vulkan memory-budget reporting is unavailable),
@@ -84,6 +85,29 @@ optimal cell. Selecting a cell sets both the method and the tier.
 **Shadow reuse for per-pixel methods.** The coarse 4x4 visibility grid with exact refinement was
 reachable only from screen probes. The new `shadowReuse` setting applies it to per-pixel methods.
 `nativeShadowReuse` keeps its meaning for screen probes. `voxel_gi_shadows` sets both.
+
+### Pixel gather
+
+Select **Pixel gather** in the Method list or launch with `--gi-method=pixel-gather`. On a usable
+RT pipeline it selects per-pixel diffuse and reflection ReSTIR, world-cache hit shading, spatial
+visibility and shadow reuse. The method uses the selected pixel resolution divisor.
+
+| ZenApp setting | Pixel gather | Effect |
+|---|---:|---|
+| `--gi-ray-intensity-scale` / `--gi-ray-intensity-fallback` | 8 / 32 | Limit each weighted ray sample relative to the shaded cache estimate, or in absolute luminance when that estimate is unavailable. |
+| `--gi-reservoir-weight-limit` | 16 | Bound the selected sample's contribution during reuse. |
+| `--gi-young-receiver-sample-count` / `--gi-young-receiver-age` | 12 / 4 | Use extra diffuse samples until the receiver has four accepted frames. |
+| `--gi-diffuse-temporal-m` / `--gi-reflection-temporal-m` | 4 / 8 | Limit the sample count carried forward by each reservoir. |
+| `--gi-world-cache-seed-young-frames` | 4 | Seed young bounce histories from the world cache. Cell maturity and normal agreement set the weight. Nearby observations on the same surface bound the seed's brightness. |
+| `--gi-world-cache-secondary-specular` | true | Include the secondary surface's specular reflectance in cache hit shading, including metallic surfaces. |
+| `--gi-history-frames` / `--gi-resolution-scaled-history` | 60 / false | Use the same temporal window at every GI resolution. |
+| `--gi-data-driven-anti-lag` / `--gi-history-fix-frames` | false / 4 | Keep the temporal window constant and repair young histories. |
+| `--gi-history-fixed-firefly` | true | Bound young outliers using neighbouring values after history repair. |
+| `--gi-atrous-passes` / `--gi-atrous-edge-strength` | 2 / 2 | Control spatial filtering after history repair and outlier removal. |
+| `--gi-continuous-reflection-reprojection` | true | Blend surface and virtual-hit histories over one GI texel of projected separation as the camera starts or stops. |
+| `--gi-traced-specular-sky` | true | Denoise the environment light that reflection rays reach along with their hit radiance. The output keeps the signed difference from the material's unoccluded environment term, as screen probes do, so occluded glossy surfaces stop reflecting the sun. Needs ReSTIR reflections and sky light. |
+
+The [eye-check instructions](ProbeFreeGatherPlan.md#e-the-users-eye-check) include scripted motion for New Sponza.
 
 ## Historical per-pixel measurements (2026-11-18)
 

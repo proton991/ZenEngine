@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define PROBE_CACHE_GRID_ACCESS
+#define PROBE_CACHE_WORK_ACCESS
+#include "probe_cache.glsl"
+
+layout(local_size_x = 64) in;
+void main()
+{
+    uint cell = gl_GlobalInvocationID.x;
+    if (cell < ZEN_PROBE_CACHE_GRID_CELLS)
+    {
+        cacheGrid[cell] = 0u;
+    }
+    if (cell < 128u)
+    {
+        cacheWork[cell] = 0u;
+    }
+}

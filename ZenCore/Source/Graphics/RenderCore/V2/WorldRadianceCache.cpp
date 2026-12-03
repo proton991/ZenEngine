@@ -45,7 +45,12 @@ void WorldRadianceCache::Destroy()
     m_lightingPolicy = UINT32_MAX;
 }
 
-bool WorldRadianceCache::Allocate(RenderScene& scene, bool reset, uint32_t records, uint64_t pathBytes, uint32_t unusedFrames)
+bool WorldRadianceCache::Allocate(RenderScene& scene,
+                                  bool         reset,
+                                  uint32_t     records,
+                                  uint64_t     pathBytes,
+                                  uint32_t     unusedFrames,
+                                  uint64_t     probeCacheBytes)
 {
     // A changed record count changes every cell's layout: start an empty cache.
     if (records != m_records)
@@ -60,8 +65,9 @@ bool WorldRadianceCache::Allocate(RenderScene& scene, bool reset, uint32_t recor
         const uint32_t          strides[] = {8, 16u * m_records, 16u * m_records, kCellStateBytes};
         const RHIGPUMemoryStats memory    = m_device->GetGPUMemoryStats();
         // The anchor-free identity has six geometric faces per spatial patch.
-        const uint32_t planned = PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(),
-                                                     GetRequiredBytes(), strides, WorldCacheLightingBytes + pathBytes, 600, 6);
+        const uint32_t planned =
+            PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(),
+                                GetRequiredBytes() + probeCacheBytes, strides, WorldCacheLightingBytes + pathBytes, 600, 6);
         // A live cache keeps its size while device memory is not under pressure and free headroom is at least its own
         // size (ChooseGIRadianceCacheCapacity). Shrinking it whenever the plan fell below half its size cleared New
         // Sponza's 4K cache a second after startup, with 1.5 GB still free.
@@ -132,6 +138,12 @@ void WorldRadianceCache::Bind(RDGPassDescBase& pass) const
     }
 }
 
+void WorldRadianceCache::BindRecordedPaths(RDGPassDescBase& pass) const
+{
+    Bind(pass);
+    pass.BindStorageBuffer("WorldCachePaths", m_paths);
+}
+
 void WorldRadianceCache::CopySeedCounts()
 {
     // One readback buffer serves every frame, so copying into it each frame makes each frame wait for the
@@ -165,19 +177,23 @@ void WorldRadianceCache::BindLighting(RDGPassDescBase& pass) const
     pass.BindStorageBuffer(kNames[4], m_buffers[4]);
 }
 
-bool WorldRadianceCache::Prepare(VoxelGIRenderer& voxelGI, RenderScene& scene, glm::uvec2 extent, bool reset)
+bool WorldRadianceCache::Prepare(VoxelGIRenderer&       voxelGI,
+                                 const VoxelGISettings& cacheSettings,
+                                 RenderScene&           scene,
+                                 glm::uvec2             extent,
+                                 bool                   reset,
+                                 uint64_t               probeCacheBytes)
 {
-    m_recorded                           = false;
-    const VoxelGISettings& cacheSettings = voxelGI.GetSettings();
+    m_recorded      = false;
     const bool seed = cacheSettings.worldCacheSeed && (!cacheSettings.screenProbeGI || voxelGI.UsesRayTracingPipeline());
-    // Six indirect and six direct directional records (world_cache.glsl), plus the optional seed record.
-    const uint32_t   records   = 12u + uint32_t(seed);
+    // The confidence-weighted pixel prior also records its sampled shading normals.
+    const uint32_t   records   = 12u + uint32_t(seed) + uint32_t(seed && cacheSettings.worldCacheSeedYoungFrames != 0);
     const uint32_t   tileSize  = cacheSettings.worldCacheTileSize;
     const glm::uvec2 tiles     = (extent + (tileSize - 1u)) / tileSize;
     const uint64_t   pathBytes = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
     bool             ready     = (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal()) && pathBytes > 0
                               && pathBytes <= m_device->GetGPUInfo().maxStorageBufferRange
-                              && Allocate(scene, reset, records, pathBytes, cacheSettings.worldCacheUnusedFrames);
+                              && Allocate(scene, reset, records, pathBytes, cacheSettings.worldCacheUnusedFrames, probeCacheBytes);
     if (ready && seed && cacheSettings.screenProbeGI && m_seedReadback == nullptr)
     {
         RHIBufferCreateInfo info{};
@@ -197,12 +213,12 @@ bool WorldRadianceCache::Prepare(VoxelGIRenderer& voxelGI, RenderScene& scene, g
 }
 
 void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
+                                const VoxelGISettings&     settings,
                                 RenderScene&               scene,
                                 const HybridGIUniformData& receiver,
                                 RHISampler*                sampler)
 {
     VERIFY_EXPR(m_capacity != 0);
-    const VoxelGISettings&  settings   = voxelGI.GetSettings();
     const glm::uvec2        tiles      = m_tiles;
     RenderGraph&            graph      = *m_device->GetCurrentFrameRDG();
     const uint32_t          bits       = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32;
@@ -234,7 +250,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     m_frameData.lightCount.x = 0;
     m_frameData.lightCount.y = m_records;
     m_frameData.lightCount.z = std::bit_cast<uint32_t>(settings.indirectIntensity);
-    m_frameData.lightCount.w = 0;
+    m_frameData.lightCount.w = settings.worldCacheSecondarySpecular ? 1u : 0u;
     const uint32_t count     = uint32_t(lighting.lightInfo.x);
     for (uint32_t index = 0; index <= count && settings.analyticLighting; ++index)
     {
@@ -276,7 +292,8 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     pathDesc.name = "world_cache_paths";
     pathDesc.size = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
     pathDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    const RDGBuffer    paths = graph.GetResourceManager()->CreateBuffer(pathDesc);
+    const RDGBuffer paths = graph.GetResourceManager()->CreateBuffer(pathDesc);
+    m_paths               = paths;
     RDGComputePassDesc start;
     start.SetShaderProgramName(NameID(fmt::format("WorldCacheStart{}SP", bits)));
     start.SetPassTag("WorldCacheStart");
