@@ -1,0 +1,306 @@
+# Lumen-mirror screen probes (plan, 2026-12-03)
+
+A second mode of the screen-probe method that follows Lumen's screen probe gather: probes re-placed on a jittered
+grid every frame with no probe lighting history, a wide probe filter, a per-ray clamp, per-pixel short-range AO, and
+one 10-frame per-pixel history. Today's world-anchored probes stay the default until the user's eye check decides.
+
+Status: plan only. Nothing is implemented. It waits for the user's go and for the cleanup on branch `gi-cleanup` to be
+committed (stage P).
+
+## Plan progress
+
+| Stage | Status | Notes |
+|---|---|---|
+| P · Commit the cleanup, record the anchored SPIR-V | Waiting for the user | The cleanup to two GI methods is uncommitted on `gi-cleanup` |
+| L1–L7 · Code stages, no measurements | Not started | |
+| Code-finished checks | Not started | Builds, tests, validation launches, anchored SPIR-V unchanged |
+| E · The user's eye check | Not started | |
+| M · Captures for problems the user names | Not started | |
+| D · Default decision | Not started | The user decides |
+
+## Working rule
+
+- Code first, then the user's eye check, then captures only for a problem the user names. No captures, image dumps
+  or profiling runs while the code stages are open.
+- One ZenApp job at a time. The world cache is sized from free VRAM, so concurrent runs change each other's results.
+- The hardware RT tier is the target (devices with a ray-tracing pipeline). Other tiers keep anchored probes.
+- The anchored mode stays byte-identical: its SPIR-V and its pass list do not change.
+- Performance is reported from reasoning only. No FPS, `--profile` or Nsight runs unless the user asks.
+
+## Why
+
+**Anchored probes draw a band that drifts along concave junctions while the camera turns.** Re-measured on
+2026-12-03 after the cleanup (`build/sra-near/cleanup-post-dense.txt`, five sampling phases, after the pixel
+history). The values are the change that repeats across phases, in percent RMS of the band's level:
+
+| Measure | Wall–floor | Bench foot |
+|---|---:|---:|
+| 30-frame turn (300 → 330) | 3.06 | 4.10 |
+| Still camera, 30 frames | 0.73 | 1.34 |
+| 30 frames after the camera stops | 6.86 (mean −3.9%) | 7.40 (mean −3.7%) |
+
+Each anchored probe keeps its world position and a 32-frame light history for hundreds of frames. The error that
+comes from where a probe sits therefore persists, and it moves only when the layout slowly changes during a turn.
+
+**Lumen has no persistent layout.** Its probes move to a new jittered position every frame, keep no lighting history,
+and each pixel reads one probe picked at random. The layout error is redrawn at random every frame and becomes noise
+that the 10-frame per-pixel history averages away.
+
+**The 2026-12-02 attempt copied only the placement.** It moved probes every frame and dropped their history, but kept
+our 8-px spacing, our narrow filter and our gather, and it had no short-range AO
+([ProbeJitterPlan.md in checkpoint e4898fe7](#references)). One-frame probes stayed about 50% noisy in the dark
+junction band, and pixels whose history reset during motion showed that noise:
+
+| Gate | Anchored | Jittered (E7 / E10) |
+|---|---|---|
+| Still junction band, pixels drifting > 5% over 64 frames | 10.95–12.43% | 9.23% / 7.78% |
+| Wall pan blotch, continuous / stop-go | 0.488% / 0.459% | 0.872% / 0.653% |
+| Walk band, arrival / +50 frames | 1.062 / 0.991 | 1.169 / 1.040 (E10: 1.016 / 0.999) |
+| 4K turn, bright specks at landing (first visit / return / revisit) | 60 / 23 / 20 | 1,132 / 896 / 1,102 |
+
+Lumen keeps one-frame probes quiet with two parts we did not copy: a filter about ±48 px wide and a per-ray clamp.
+That filter blurs contact shading, which Lumen restores per pixel with short-range AO. This plan copies all of it.
+
+## What Lumen does
+
+Source: the local UE5 checkout, `E:\Dev\UE5`. Shader paths are under `Engine/Shaders/Private/Lumen`, C++ paths under
+`Engine/Source/Runtime/Renderer/Private/Lumen`. Defaults are the console-variable values in that checkout.
+
+| Part | Lumen default | Where |
+|---|---|---|
+| Uniform placement | One probe per 16 × 16 tile (`DownsampleFactor` 16). One offset for the whole grid each frame: `Hammersley16(frame % 8, 8) × 16`. Re-placed every frame, also on a still camera (`FixedJitterIndex` −1) | `LumenScreenProbeCommon.ush` `GetScreenTileJitter`; `LumenScreenProbeGather.cpp` |
+| Adaptive placement | 8 candidate points per uniform probe (`NumAdaptiveProbes`). A probe is spawned where the uniform probes' summed interpolation weight is below 0.01. At most 50% of the uniform count (`AdaptiveProbeAllocationFraction`) | `LumenScreenProbeGather.usf` `ScreenProbeAdaptivePlacementMarkCS`, `MIN_PROBE_INTERPOLATION_WEIGHT` |
+| Probe lighting history | None (`TemporalFilterProbes` 0) | `LumenScreenProbeGather.cpp` |
+| Ray directions | 64 rays on an 8 × 8 octahedral grid (`TracingOctahedronResolution` 8). Importance sampled from a BRDF PDF (SH of the tile's pixel normals) times a lighting PDF (luminance of last frame's probe radiance at the reprojected position, or the radiance cache). Directions below PDF 0.1 are dropped and their rays refine the highest-PDF directions | `LumenScreenProbeImportanceSampling.usf`, `LumenScreenProbeGatherScreenData.usf` |
+| Composite | One frame of rays per octahedral texel. Each ray's luminance is clamped to 10 after pre-exposure (`MaxRayIntensity`). The minimum hit distance per texel is kept for the filter | `LumenScreenProbeFiltering.usf` `ScreenProbeCompositeTracesWithScatterCS`; `.cpp` |
+| Spatial filter | 3 passes (`SpatialFilterNumPasses`). Per octahedral texel: self plus the 4 cross neighbours. Position weight `exp2(−1000 · (Δdepth / depth)²)`. Angle weight `1 − angle / 10°`, where the angle is between this texel's direction and the neighbour's hit point, with the neighbour's hit distance clamped to our own. Relaxed angle test where the probe was disoccluded; wider kernel where traced lighting moves | `LumenScreenProbeFiltering.usf` `GatherNeighborRadiance`, `ScreenProbeFilterGatherTracesCS` |
+| Irradiance | Preintegrated per probe: octahedral irradiance (`IrradianceFormat` 1) or SH3 (0) | `LumenScreenProbeGather.cpp` |
+| Per-pixel gather | 2 × 2 nearest uniform probes, bilinear weights over a tile expanded by one pixel, times `exp2(−10000 · (plane distance / depth)²)`. Adaptive probes in the tile add their own weights. A fallback weight (−1000) fills pixels with no support. One probe is picked at random by weight (`StochasticInterpolation` 1). The lookup position is jittered by up to one tile with blue noise (`FullResolutionJitterWidth` 1). Diffuse from the preintegrated irradiance at the normal; rough specular from the probe at the off-specular reflection direction | `LumenScreenProbeGather.usf` `CalculateUniformUpsampleInterpolationWeights`, `ScreenProbeIntegrateCS` |
+| Short-range AO | On (`ShortRangeAO` 1), half resolution (`DownsampleFactor` 2), bent normal on. Default tracer: screen-space horizon search. Option: hardware rays (`ShortRangeAO.HardwareRayTracing` 1), 4 cosine rays per pixel (8 or 16 at higher quality), first-hit visibility, length `2 × MaxScreenTraceFraction` projected at the pixel's depth, with `MaxScreenTraceFraction = 2 × 16 / view size`. Bent normal = sum of visible directions / length of the sum of all directions; AO = its length | `LumenScreenSpaceBentNormal.cpp`, `LumenShortRangeAOHardwareRayTracing.usf` |
+| AO application | After the temporal filter, in the composite: diffuse × `AOMultiBounce(albedo, AO)`, specular × occlusion from the bent normal (`ApplyDuringIntegration` 0) | `DiffuseIndirectComposite.usf` `GetShadingOcclusion` |
+| Pixel history | Diffuse, rough specular and AO in one pass. Bilinear 2 × 2 reprojection with per-tap validity. `α = 1 / (1 + n)`, `n ≤ 10` (`MaxFramesAccumulated`). If this frame's lighting is invalid, `α = 1 / (1 + 4n)`. No neighbourhood clamp on lighting (the fast-update clamp is off); the AO history has its own clamp. Fast-update mode shortens `n` where traced lighting moves (hits on moving geometry) | `LumenScreenProbeGatherTemporal.usf` `ScreenProbeTemporalReprojectionCS` |
+| Not used by default | Short-range GI (experimental, off), probe temporal filter, extra AO | `LumenScreenSpaceBentNormal.cpp`, `LumenScreenProbeGather.cpp` |
+
+## What we keep, reuse, replace and add
+
+**Kept from today's renderer, shared by both modes:**
+- The hit trace and shading passes (`ScreenProbeSampleHits`, `ScreenProbeTraceHits`, `ScreenProbeShadeHits`) with
+  the world cache at hits. They take Lumen's hardware hit-lighting role.
+- Per-pixel rays for compact environment sources (`RecordSources`, `residualEnvironment`). The probes keep leaving
+  those sources out, so nothing is counted twice.
+- `GlossyReflections` below roughness 0.4, which matches Lumen's split between traced and probe reflections.
+- The outputs: sky, bounce and specular images plus the raw sky and bounce, so `HybridGIRenderer`, deferred lighting,
+  debug views 7 and 8 and the capture tools work unchanged.
+
+**Reused from checkpoint e4898fe7** (the 2026-12-02 attempt; ported, not restored as switches):
+- `ProbeJitterOffset` and `ProbePlacementWord` (`ScreenProbeGI.cpp`), and the placement branches of
+  `screen_probe_place.comp`: the per-frame Hammersley offset. Only the spacing changes, from 8 to 16 px.
+- Stateless probes: one frame of rays, no predecessor.
+- `ProbeJitteredGuide` (`screen_probe_proposal.comp`): last frame's radiance from the 2 × 2 probes around the
+  reprojected position, with a binary plane test. It becomes the lighting PDF.
+- No neighbourhood clamp on validly reprojected pixel history, and rough reflections inside the pixel history
+  (`screen_probe_history.glsl`).
+
+**Replaced: rules the old attempt changed to pass gates under the narrow filter:**
+
+| Old attempt | This plan |
+|---|---|
+| 8-px spacing, 48 rays | 16-px spacing, 64 rays |
+| One 24–40 px filter, junction angle test removed | Lumen's 3-pass filter with the 10° angle test |
+| Our outlier limit | Per-ray clamp |
+| Cubic B-spline gather with slope fit | Lumen's plane-weighted bilinear gather, random pick, lookup jitter |
+| Two pixel-history stages (32 then 10 frames) | One 10-frame stage |
+| Translation cap on pixel history | Not ported. It fixed the walk band; it returns only if M shows the walk-band lag |
+| Proposal held through the 64-frame block | Fresh directions every frame |
+
+**New:** BRDF PDF per probe, the composite with clamp and hit distance, the filter, SH irradiance, the gather, the
+short-range AO pass, the Lumen pixel history and the AO application.
+
+## Design
+
+### 1. Switch and scope
+
+- Setting `probeMode` in `rendering.gi.cone`: `anchored` (default) or `lumen`. Command line `--gi-probe-mode=`.
+  An editor combo under the screen-probe method.
+- It applies only with `--gi-method=screen-probes` on the RT pipeline tier. Elsewhere the mode reads as anchored,
+  chosen by device capability, never by device or driver IDs.
+- Older setups without the field load as anchored.
+
+### 2. Code structure
+
+- `ScreenProbeGI::Record` branches to a second record path for the Lumen mode. It owns its buffers and programs,
+  named `LumenProbe*` with shaders `lumen_probe_*.comp` / `.glsl`, and shares `Bind`, `BindTrace`, `AddTracePass`,
+  `RecordSources` and the hit passes.
+- The anchored programs are not edited. Shared shader includes that need a change get a define the anchored
+  programs do not set, so their SPIR-V stays byte-identical.
+- The spacing is a compile-time constant of the Lumen programs (`ZEN_LUMEN_PROBE_SPACING` 16). The anchored
+  `ZEN_SCREEN_PROBE_SPACING` stays 8.
+
+### 3. Placement
+
+- Uniform probes at `tile × 16 + Hammersley16(frame % 8, 8) × 16`, one offset for the whole grid. The frame counter
+  advances on a still camera too.
+- Depth and normal come from the jittered pixel. A tile with no geometry there has no probe.
+- Adaptive probes: 8 candidate points per tile. A candidate becomes a probe where the uniform probes' summed gather
+  weight (section 7) is below 0.01. The cap is 50% of the uniform count.
+
+### 4. Ray directions
+
+- 64 rays per probe, as four of today's 16-ray batches (`MAX_BATCHES` 4 for the Lumen programs).
+- BRDF PDF: SH of the cosine lobes of the tile's pixel normals.
+- Lighting PDF: luminance of last frame's probe radiance read at the reprojected position (`ProbeJitteredGuide`).
+  Where no previous probe passes the plane test, the world cache supplies the radiance; failing that, uniform.
+- Directions whose combined PDF is below 0.1 are dropped; their rays subdivide the highest-PDF directions, as in
+  `ScreenProbeGenerateRaysCS`.
+- Today's lamp lobes and learned lobes are not used: Lumen's lighting PDF covers the same bright directions.
+
+### 5. Composite
+
+- One frame only. Per 8 × 8 octahedral texel: the mean radiance of its rays for two signals (sky and bounce, the
+  split our deferred lighting needs) and the minimum hit distance.
+- Per-ray luminance clamp, setting `lumenMaxRayIntensity`, default 10. Our renderer applies no exposure before its
+  Reinhard tone map, so Lumen's pre-exposure is 1 here and its value carries over directly.
+
+### 6. Spatial filter
+
+- 3 passes, each per texel over the probe and its 4 cross neighbours, with Lumen's position and angle weights.
+- Relaxed angle test for probes with no valid reprojection last frame (Lumen's disocclusion rule).
+- The wider kernel for moving traced lighting needs hit velocity. Our scenes move lights, not geometry, so this
+  starts as an unused hook (see section 9).
+
+### 7. Irradiance and gather
+
+- SH3 per probe and signal from the filtered radiance (Lumen's `IrradianceFormat` 0). SH3 also serves rough specular.
+- Per pixel: Lumen's plane-weighted bilinear 2 × 2 over the uniform probes, adaptive probes in the tile, fallback
+  weights, one probe picked at random by weight, and blue-noise lookup jitter of up to one tile.
+- Diffuse sky and bounce from SH3 at the normal. Rough specular from SH3 at the off-specular reflection direction,
+  written in the convention the anchored probes use for the specular image (`rgb` plus the escape fraction `a`);
+  the exact mapping is settled in L4.
+- Outputs go to the raw sky, bounce and specular images, as the anchored gather writes them.
+
+### 8. Short-range AO
+
+- Lumen's hardware-ray option, on our RT pipeline: half resolution, 4 cosine rays per pixel, first-hit visibility,
+  Lumen's length rule with 16-px tiles, bent normal and AO as in Lumen. Lumen's default tracer is a screen-space
+  horizon search; the hardware option needs no thickness heuristics here.
+- The AO is accumulated in the pixel history (section 9) with its own neighbourhood clamp (scale 1).
+- Applied after the history inside the Lumen path's last pass: sky and bounce × `AOMultiBounce(albedo, AO)`,
+  specular (`rgb` and `a`) × the bent-normal specular occlusion. Deferred lighting is not changed.
+
+### 9. Pixel history
+
+- Lumen's rule for diffuse sky, bounce, rough specular and AO in one pass: bilinear 2 × 2 reprojection with per-tap
+  depth and normal validity, `α = 1 / (1 + n)` with `n ≤ 10`, `α = 1 / (1 + 4n)` when this frame's lighting is
+  invalid, and no neighbourhood clamp on lighting.
+- Fast-update mode is ported with its rule, driven by hit velocity. Our hits carry no velocity yet, so it stays at
+  zero; light edits rely on the 10-frame window, as in Lumen.
+
+### 10. Deliberate differences from Lumen
+
+| Lumen | Here | Why |
+|---|---|---|
+| One radiance signal | Sky and bounce kept apart | Deferred lighting and the compact environment sources need the split |
+| Screen traces, radiance cache shortening, surface cache | Full hardware rays shaded with the world cache | Our tracer; these are Lumen performance features |
+| Screen-space horizon AO by default | Lumen's hardware-ray AO option | Simpler in our engine, no thickness tuning |
+| AO applied in the final composite | Applied in the Lumen path's last pass | Keeps deferred lighting and the anchored path unchanged |
+| Octahedral irradiance by default | SH3 | One representation for diffuse and rough specular |
+| Fast update from moving geometry | Hook without velocity | Our scenes have no moving geometry yet |
+
+## Stages
+
+### P · Prerequisites (the user's go)
+
+- Commit the cleanup on `gi-cleanup` (ZenTest's test edit on ZenTest main), so the mode builds on a clean tree.
+- Record hashes of the anchored screen-probe SPIR-V and the anchored pass list for the code-finished check.
+
+### L · Code stages (no measurements)
+
+Each stage builds and leaves the anchored mode untouched.
+
+| Stage | Content |
+|---|---|
+| L1 | `probeMode` setting, command line, editor combo and setup round-trip test. Lumen record path skeleton with its buffers sized for 16-px tiles plus 50% adaptive probes. Placement and adaptive placement |
+| L2 | BRDF PDF, lighting PDF from last frame's probes, direction refinement, 64 rays through the shared hit passes, composite with clamp and hit distance |
+| L3 | The 3-pass spatial filter |
+| L4 | SH3 irradiance, the per-pixel gather, rough specular, raw outputs |
+| L5 | The Lumen pixel history |
+| L6 | Short-range AO pass and its application |
+| L7 | Pass-list pin for the Lumen mode (`HybridGIPassListTests.inl`), `GIConfiguration.md` section, editor help text |
+
+### Code-finished checks
+
+- Release and debug builds through `tools/check_common.build`.
+- RenderCore, Common, RuntimeLaunch, ConfigLoader, EditorRendering and UIDrawPacket tests.
+- `--validation=required` launches of both modes. Every declared descriptor must be bound, which mock-RHI tests miss.
+- Anchored screen-probe SPIR-V and pass list identical to stage P.
+- Repository line endings stay LF.
+
+### E · The user's eye check
+
+The launch command and a checklist go here when the code is done:
+- concave junctions during turns (wall–floor lines, bench feet);
+- bright specks and flashes when a turn lands, and on lantern trim;
+- wall pan blotches, walking toward a wall;
+- the still camera: any 8-frame shimmer from the jitter cycle;
+- softness against anchored probes, and how dark the lantern surroundings get under the clamp.
+
+### M · Captures, only for a problem the user names
+
+| Problem | Measure | Anchored now | Target |
+|---|---|---|---|
+| Junction band moves while turning | `build/sra-near/pan.py stopdense` five phases, `redraw_dense.py` with the 300 → 330 pair | 3.06 / 4.10 | Near the still level, 0.73 / 1.34 |
+| Still junction band | `bandflicker.py` | 10.95–12.43% | ≤ anchored |
+| Wall pan blotches | `wallpan.py` | 0.488% / 0.459% | ≤ anchored |
+| Walk band | `score2.py` walk | 1.062 / 0.991 | ≤ anchored |
+| Specks at turn landings | `tools/gi_turn_noise.py` | 60 / 23 / 20 | ≤ anchored |
+
+Misses within 1% of a limit count as passes.
+
+### D · Default decision
+
+The user decides after E and any M rounds. Removing the anchored mode is not part of this plan.
+
+## Cost, reasoned (no profiling)
+
+- Probe rays per pixel: 64 / 256 = 0.25, up to 0.375 with adaptive probes, against 0.5–0.75 for anchored probes.
+- Short-range AO: 4 visibility rays at half resolution, one per pixel, with first-hit termination.
+- Filter: 3 passes × 5 taps × 64 texels × 2 signals per probe, on a quarter of the anchored probe count.
+- Hit records at 4K, adaptive slots included: about 48,600 probes × 64 rays × 24 bytes, about 75 MB, against
+  194,400 × 48 × 24 bytes, about 224 MB, for anchored probes with reflections.
+
+## Risks and abandon criteria
+
+- **The premise.** If the eye check still sees the junction band move, M measures it. If the 30-frame turn drift
+  stays above two thirds of anchored (2.0 / 2.7), placement is not the visible cause here: stop.
+- **Motion noise, the old failure.** If wall pan or landing specks stay worse than anchored beyond the 1% tolerance
+  after M rounds with Lumen's own controls (passes, clamp, AO rays), stop and keep anchored probes.
+- **Remaining turn drift.** About 2.4% of the mid-turn deviation appeared with anchored and jittered probes alike in
+  the 2026-12-02 work, so placement does not cause it. It may remain.
+- **Softer GI.** 16-px probes and the wide filter blur bounce light. The AO restores contact shadow, not contact
+  colour bleeding.
+- **Darker bright bounce.** The clamp of 10 removes specks and also loses energy near the lanterns. The user has
+  accepted darker results when an artifact goes, but the eye check decides.
+- **Jitter cycle.** The 8-frame placement cycle is shorter than the 10-frame history; a still camera may shimmer
+  where probes disagree.
+
+## Open decisions for the user
+
+1. Start: commit the cleanup (stage P) and begin L1.
+2. Clamp: Lumen's 10, as planned, or another value.
+3. AO tracer: hardware rays, as planned, or Lumen's default screen-space horizon search.
+
+## References
+
+- Lumen: `E:\Dev\UE5\Engine\Shaders\Private\Lumen\` (`LumenScreenProbeCommon.ush`, `LumenScreenProbeGather.usf`,
+  `LumenScreenProbeImportanceSampling.usf`, `LumenScreenProbeGatherScreenData.usf`, `LumenScreenProbeFiltering.usf`,
+  `LumenShortRangeAOHardwareRayTracing.usf`, `LumenScreenProbeGatherTemporal.usf`, `../DiffuseIndirectComposite.usf`)
+  and `E:\Dev\UE5\Engine\Source\Runtime\Renderer\Private\Lumen\` (`LumenScreenProbeGather.cpp`,
+  `LumenScreenProbeImportanceSampling.cpp`, `LumenScreenProbeFiltering.cpp`, `LumenScreenSpaceBentNormal.cpp`,
+  `LumenShortRangeAOHardwareRayTracing.cpp`).
+- The 2026-12-02 attempt: `git show e4898fe7:Doc/HybridGI/ProbeJitterPlan.md` (design, gates, E7–E10).
+- Junction drift findings: [GIConfiguration.md](GIConfiguration.md#screen-probe-junction-drift-investigated-2026-12-02).
+- Screen probes today: [ScreenProbeGI.cpp](../../ZenCore/Source/Graphics/RenderCore/V2/ScreenProbeGI.cpp),
+  [ScreenProbeGI.h](../../ZenCore/Include/Graphics/Shared/ScreenProbeGI.h),
+  [HybridGIRenderer.cpp](../../ZenCore/Source/Graphics/RenderCore/V2/HybridGIRenderer.cpp),
+  [deferred_lighting.glsl](../../Data/Shaders/SceneRenderer/deferred_lighting.glsl).
+- Pixel gather, the other method: [ProbeFreeGatherPlan.md](ProbeFreeGatherPlan.md).
