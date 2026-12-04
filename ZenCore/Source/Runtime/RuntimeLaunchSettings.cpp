@@ -148,6 +148,11 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("worldCacheUnusedFrames", value.worldCacheUnusedFrames, false);
     archive.Field("screenProbeGI", value.screenProbeGI, false);
     archive.Field("probeMode", value.probeMode, false);
+    archive.Field("anchoredProbeHistoryFrames", value.anchoredProbeHistoryFrames, false);
+    archive.LegacyField("anchoredJunctionPlaneDiagnostic");
+    archive.LegacyField("anchoredJunctionStart");
+    archive.LegacyField("anchoredJunctionEnd");
+    archive.LegacyField("anchoredSurfaceBounceCache");
     archive.Field("lumenMaxRayIntensity", value.lumenMaxRayIntensity, false);
     archive.Field("nativeShadowReuse", value.nativeShadowReuse, false);
     archive.Field("denoiserValidation", value.denoiserValidation, false);

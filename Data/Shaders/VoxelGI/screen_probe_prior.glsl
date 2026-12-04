@@ -14,9 +14,11 @@ void main()
         ScreenProbe probe   = probes[index];
         bool        fresh   = probe.source.x == 0xffffffffu;
         float       missing = fresh ? 1.0 : 0.0;
+        vec4        nearest = vec4(0);
         if (probe.position.w != 0.0 && !fresh && probe.position.xyz != PreviousProbe(probe.source.x).position.xyz)
         {
-            ProbeHistoryFootprint(probe, lane);
+            nearest = ProbeNearSurface(index);
+            ProbeHistoryFootprint(probe, nearest, lane);
             missing = 1.0 - pastSupport;
         }
         if (lane == 0u && probe.position.w != 0.0 && missing > 0.0)
@@ -40,6 +42,18 @@ void main()
             }
             if (warm)
             {
+                if (fresh)
+                {
+                    nearest = ProbeNearSurface(index);
+                }
+                // A coarse cell averages over the darkening at a concave junction. Near the contact
+                // rely on the probe's own traced bounce, fading the seed in over its sampling footprint.
+                if (nearest.w > 0.0)
+                {
+                    vec4  clip     = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
+                    float spacing  = ProbeDirectionSpacing(clip, probe.normal.xyz, nearest.xyz);
+                    missing       *= smoothstep(1.0, 4.0, nearest.w / max(spacing, 1e-6));
+                }
                 uint  base    = index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS);
                 vec4  current = probeLighting[base + 7u];
                 float batches = missing * min(1.0, current.w / 3.0);

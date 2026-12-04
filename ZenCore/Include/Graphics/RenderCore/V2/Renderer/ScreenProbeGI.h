@@ -237,7 +237,8 @@ private:
         uint32_t   adaptiveTiles{0};
         uint32_t   residualEnvironment{0};
         uint32_t   placement{0}; // The Lumen probes' jitter frame; zero for the anchored probes.
-        glm::uvec4 layoutInfo{}; // lighting stride, proposal flags, proposal stride, unused
+        // Lighting stride, proposal flags, proposal stride, Anchored history frames or Lumen sampling phase.
+        glm::uvec4 layoutInfo{};
         Vec4       environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
         Vec4       orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     } m_uniforms;

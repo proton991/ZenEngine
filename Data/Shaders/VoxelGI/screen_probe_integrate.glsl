@@ -173,7 +173,7 @@ void main()
         bool relocated = history && any(notEqual(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
         if (relocated)
         {
-            ProbeHistoryFootprint(probe, lane);
+            ProbeHistoryFootprint(probe, nearest, lane);
             history = pastWeightSum > 1e-4;
         }
         barrier();
@@ -205,7 +205,7 @@ void main()
                 statistics.z         *= retained;
             }
             // `maturity` counts the frames this probe has been observed, up to its lifetime cap; the spatial filter,
-            // gather and pixel history read it as before. The blend keeps at most kProbeHistoryFrames of them.
+            // gather and pixel history read that age. The blend only uses the configured history window.
             float maturity  = history && (lane == 0u || hybrid.bounce.y != 0u) ? min(statistics.z + 1.0, probe.normal.w) : 1.0;
             float luminance = dot(sum[0][lane * 4u + 3u].rgb, vec3(.2126, .7152, .0722));
             float variance  = max((float(ZEN_SCREEN_PROBE_RAYS) * sum[0][lane * 4u + 3u].w - luminance * luminance)
@@ -213,8 +213,8 @@ void main()
                                   0.0);
             // A window that shortened on an observed change made its probe's noise jump for a few frames, which showed
             // as flicker. The window is constant: any change fades through it.
-            float window         = min(maturity, kProbeHistoryFrames);
-            float previousWindow = min(max(statistics.z, 1e-6), kProbeHistoryFrames);
+            float window         = ProbeHistoryWindow(maturity);
+            float previousWindow = min(max(statistics.z, 1e-6), ProbeHistoryLimit());
             // Each batch carries an independent estimate. The history's accumulated batches cover its own window.
             float previousBatches = 0.0;
             if (history && relocated)

@@ -126,6 +126,10 @@ struct VoxelGISettings : PixelGatherControls
         Lumen
     };
     ScreenProbeMode probeMode{ScreenProbeMode::Anchored};
+    // Maximum number of frames averaged at an anchored screen probe.
+    static constexpr uint32_t kMinAnchoredProbeHistoryFrames = 1u;
+    static constexpr uint32_t kMaxAnchoredProbeHistoryFrames = 128u;
+    uint32_t                  anchoredProbeHistoryFrames{32u};
     // The Lumen probes clamp each ray's radiance to this maximum channel value before compositing it
     // (r.Lumen.ScreenProbeGather.MaxRayIntensity). No exposure precedes the tone map here, so Lumen's value applies.
     float lumenMaxRayIntensity{10.0f};

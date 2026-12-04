@@ -4,6 +4,7 @@
 #include "Platform/InputController.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace zen::runtime
 {
@@ -11,6 +12,12 @@ namespace
 {
 // Keeps the view direction away from the world up vector used by the view matrix.
 constexpr float kMaxPitch = 1.55f;
+
+float EyeTargetDistance(const Vec3& eye, const Vec3& target)
+{
+    const float distance = glm::length(target - eye);
+    return IsFinite(eye) && IsFinite(target) && IsFinite(distance) && distance > 0.000001f ? distance : 0.0f;
+}
 } // namespace
 
 float ClampNavigationCameraMoveSpeed(float speed)
@@ -51,13 +58,11 @@ CameraInput ReadNavigationCameraInput(float seconds, float moveSpeed, float whee
 
 bool ValidateNavigationCameraState(const NavigationCameraState& state)
 {
-    const Vec3  direction = state.target - state.eye;
-    const float distance  = glm::length(direction);
-    return IsFinite(state.eye) && IsFinite(state.target) && IsFinite(distance) && distance > 0.000001f
-        && std::abs(direction.y / distance) <= std::sin(kMaxPitch) + 0.000001f && IsFinite(state.sceneScale)
-        && state.sceneScale > 0.0f && IsFinite(state.aspect) && state.aspect > 0.0f && IsFinite(state.verticalFovDegrees)
-        && state.verticalFovDegrees > 0.0f && state.verticalFovDegrees < 179.0f && IsFinite(state.nearPlane)
-        && state.nearPlane > 0.0f && IsFinite(state.farPlane) && state.farPlane > state.nearPlane;
+    const float distance = EyeTargetDistance(state.eye, state.target);
+    return distance > 0.0f && std::abs((state.target.y - state.eye.y) / distance) <= std::sin(kMaxPitch) + 0.000001f
+        && IsFinite(state.sceneScale) && state.sceneScale > 0.0f && IsFinite(state.aspect) && state.aspect > 0.0f
+        && IsFinite(state.verticalFovDegrees) && state.verticalFovDegrees > 0.0f && state.verticalFovDegrees < 179.0f
+        && IsFinite(state.nearPlane) && state.nearPlane > 0.0f && IsFinite(state.farPlane) && state.farPlane > state.nearPlane;
 }
 
 NavigationCameraState NavigationCamera::GetState() const
@@ -78,13 +83,8 @@ bool NavigationCamera::SetState(const NavigationCameraState& state)
     const bool valid = ValidateNavigationCameraState(state);
     if (valid)
     {
-        m_eye                = state.eye;
-        m_target             = state.target;
-        m_distance           = glm::length(m_target - m_eye);
-        const Vec3 direction = (m_target - m_eye) / m_distance;
-        m_yaw                = std::atan2(direction.z, direction.x);
-        m_pitch              = std::asin(std::clamp(direction.y, -1.0f, 1.0f));
-        m_scale              = state.sceneScale;
+        SetNavigationPose(state.eye, state.target, glm::length(state.target - state.eye));
+        m_scale = state.sceneScale;
         m_camera.SetProjectionType(state.orthographic ? sg::CameraProjectionType::eOrthographic
                                                       : sg::CameraProjectionType::ePerspective);
         m_camera.SetNearPlane(state.nearPlane);
@@ -95,6 +95,33 @@ bool NavigationCamera::SetState(const NavigationCameraState& state)
         Publish();
     }
     return valid;
+}
+
+bool NavigationCamera::SetEyeTarget(const Vec3& eye, const Vec3& target)
+{
+    const float distance = EyeTargetDistance(eye, target);
+    if (distance > 0.0f)
+    {
+        SetNavigationPose(eye, target, distance);
+        Publish();
+    }
+    return distance > 0.0f;
+}
+
+void NavigationCamera::SetNavigationPose(const Vec3& eye, const Vec3& target, float distance)
+{
+    m_eye                  = eye;
+    m_target               = target;
+    m_distance             = distance;
+    const Vec3  direction  = (target - eye) / distance;
+    const float horizontal = glm::length(Vec2(direction.x, direction.z));
+    // An authored vertical camera can retain a horizontal component from float rotation.
+    if (horizontal > std::numeric_limits<float>::epsilon())
+    {
+        m_yaw = std::atan2(direction.z, direction.x);
+    }
+    // Preserve the pitch arithmetic of saved navigation states. Near a pole, Y can round to one.
+    m_pitch = std::abs(direction.y) < 1.0f ? std::asin(direction.y) : std::atan2(direction.y, horizontal);
 }
 
 NavigationCamera::NavigationCamera() : m_camera(Vec3(0, 0, 2), Vec3(0), 1.0f) {}

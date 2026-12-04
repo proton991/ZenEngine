@@ -521,9 +521,7 @@ private:
                     if (rc::IsOptimalVoxelGIConfiguration(settings))
                     {
                         // A custom configuration starts from the resolved one, like the other controls.
-                        const rc::VoxelGIRuntimeSettings content = settings;
-                        settings                                 = snapshot.effectiveSettings;
-                        rc::CopyVoxelGIContent(content, settings);
+                        settings         = ui::GetEditableGISettings(settings, snapshot.effectiveSettings);
                         settings.optimal = false;
                     }
                     settings.shadowMapResolution = static_cast<uint32_t>(size);

@@ -26,6 +26,8 @@ TEST(VoxelGIRuntimeSettings, ReloadRejectsInvalidValuesWithoutPartiallyApplying)
                               "voxel_gi_ray_provider=legacy",
                               "voxel_gi_probe_radiance_cache=invalid",
                               "voxel_gi_probe_mode=invalid",
+                              "voxel_gi_anchored_probe_history_frames=0",
+                              "voxel_gi_anchored_probe_history_frames=129",
                               "voxel_gi_lumen_max_ray_intensity=0",
                               "voxel_gi_lumen_max_ray_intensity=inf",
                               "voxel_gi_rt_shadows=invalid",
@@ -705,6 +707,7 @@ TEST(VoxelGIRuntimeSettings, EveryCombinationRoundTripsThroughEngineConfigAndZen
     VoxelGIRuntimeSettings optimal;
     ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, optimal));
     optimal.cone.emissiveLighting = false;
+    optimal.cone.anchoredProbeHistoryFrames = 128u;
     const std::string text        = FormatGIConfig(optimal, false);
     EXPECT_NE(text.find("voxel_gi_preset=optimal\n"), std::string::npos);
     EXPECT_NE(text.find("voxel_gi_enabled=false\n"), std::string::npos);

@@ -1017,6 +1017,7 @@ void ScreenProbeGI::RecordAnchored(VoxelGIRenderer&           voxelGI,
     }
     m_uniforms.control = Vec4(scene.GetVoxelSceneBounds().GetMaxExtent(), reset ? 0 : m_validHistory, settings.temporal ? 1 : 0,
                               settings.filter ? 1 : 0);
+    m_uniforms.layoutInfo.w = settings.anchoredProbeHistoryFrames;
     // Hardware probes leave the environment's compact sources to per-pixel rays (RecordSources).
     const bool recordedHits          = voxelGI.UsesRayTracingPipeline();
     m_uniforms.residualEnvironment   = recordedHits && skyLight ? 1u : 0u;

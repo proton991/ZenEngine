@@ -74,6 +74,7 @@ constexpr GIConfigOption kOptions[] = {
     ZEN_PIXEL_OPTION("footprint_receivers", "true|false"),
     {"voxel_gi_probe_radiance_cache", "off|guide|farField", false},
     {"voxel_gi_probe_mode", "anchored|lumen", false},
+    {"voxel_gi_anchored_probe_history_frames", "1..128", false},
     {"voxel_gi_lumen_max_ray_intensity", "0..65504", false},
     ZEN_PIXEL_OPTION("world_cache_secondary_specular", "true|false"),
     ZEN_PIXEL_OPTION("world_cache_feedback", "true|false"),
@@ -165,6 +166,7 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
     optimal.cone.probeCacheMatureMix  = settings.cone.probeCacheMatureMix;
     optimal.cone.probeRadianceCache   = settings.cone.probeRadianceCache;
     optimal.cone.probeMode            = settings.cone.probeMode;
+    optimal.cone.anchoredProbeHistoryFrames = settings.cone.anchoredProbeHistoryFrames;
     optimal.cone.lumenMaxRayIntensity = settings.cone.lumenMaxRayIntensity;
     optimal.optimal                   = true;
     optimal.resolution                = 128;
@@ -379,6 +381,10 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     else if (key == "voxel_gi_probe_mode")
     {
         value = kProbeModeNames[static_cast<uint32_t>(cone.probeMode)];
+    }
+    else if (key == "voxel_gi_anchored_probe_history_frames")
+    {
+        value = std::to_string(cone.anchoredProbeHistoryFrames);
     }
     else if (key == "voxel_gi_lumen_max_ray_intensity")
     {

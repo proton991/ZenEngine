@@ -15,10 +15,11 @@ struct GIControlsContext
     bool                              rayTracingPipeline{false}; // The device supports the RT pipeline.
 };
 
-// The GI settings shared by the editor and the runtime UI. Each control edits one GIConfigOption, so
-// FormatGIConfig and ZenApp's --gi-* arguments reproduce what is shown. In the optimal configuration
-// the controls show the resolved choice; editing one of them switches to a custom configuration.
-// Returns true when settings changed.
+// Resolve the Optimal display from the last renderer frame while retaining the latest editable settings.
+rc::VoxelGIRuntimeSettings GetEditableGISettings(const rc::VoxelGIRuntimeSettings& settings,
+                                                 const rc::VoxelGIRuntimeSettings& effective);
+// Shared editor and runtime GI controls. Returns true on a settings edit. Choices specific to Anchored
+// probes remain editable under Optimal; method and tracing changes select Custom.
 bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContext& context);
 
 const char* GetGIMethodLabel(rc::GIMethod method);

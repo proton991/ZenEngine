@@ -26,20 +26,23 @@ layout(std140, set = 1, binding = 80) uniform uScreenProbeData
 #else
     uint padding;
 #endif
-    uvec4 layoutInfo;                                   // lighting stride, proposal flags, proposal stride, unused
+    uvec4 layoutInfo; // lighting stride, proposal flags, proposal stride, Anchored history frames or Lumen sampling phase
     vec4  environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]; // effective intensity, rotation, source-tile mask enabled
     vec4  orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES];
 }
 screenProbe;
-// Every probe signal blends at most this many frames of history, whatever changed in the scene. A probe's maturity
-// (statistics age) still counts every frame it has been observed.
-const float kProbeHistoryFrames = 32.0;
-const uint  kProbeSource        = 10u;
-// The frames a probe's mean averages: its observed frames up to the window.
+const uint kProbeSource = 10u;
+#ifndef SCREEN_PROBE_LUMEN
+// All Anchored lighting means share this window. Probe maturity still counts the frames the probe has been observed.
+float ProbeHistoryLimit()
+{
+    return float(screenProbe.layoutInfo.w);
+}
 float ProbeHistoryWindow(float maturity)
 {
-    return clamp(maturity, 1.0, kProbeHistoryFrames);
+    return clamp(maturity, 1.0, ProbeHistoryLimit());
 }
+#endif
 // How far a probe chain of this age trusts junction distances when it inherits history: a newly exposed probe still
 // needs whatever its footprint offers, while an older one should not take light from across a junction's shading.
 float ProbeContactConfidence(float age)
@@ -200,6 +203,25 @@ float ProbeSampleAge(float age, float batches)
     float mature = float(ProbeMatureBatches());
     return max(age, batches / mature);
 }
+#    ifndef SCREEN_PROBE_LUMEN
+// Outlier clipping only suppresses cold-probe spikes; by 16 sample frames a probe has already averaged
+// hundreds of rays and keeping the limit active until 192 frames leaves newly exposed areas too dark.
+float ProbeYoungOutlierStrength(float sampleAge)
+{
+    return 1.0 - smoothstep(4.0, 16.0, sampleAge);
+}
+// Temporal mean-squared error of a probe signal's raw running mean.
+float ProbeMeanNoise(vec4 statistics)
+{
+    return max(max(statistics.w, statistics.y - statistics.x * statistics.x), 0.0) / ProbeHistoryWindow(statistics.z);
+}
+// Squared coefficient of variation of a probe signal's mean: near 1 for a single-lane spike, small once
+// several lanes observe a consistent bright source.
+float ProbeMeanNoiseRatio(vec4 statistics, float meanNoise)
+{
+    return statistics.x > 0.0 ? meanNoise / max(statistics.x * statistics.x, 1e-20) : 1.0;
+}
+#    endif
 // A young probe without coplanar support may exceed its brightest adjacent probe by this factor.
 const float kIsolatedProbeSlack = 2.0;
 // Limit a young estimate only when three independently weighted groups of taps support the comparison.
@@ -281,6 +303,31 @@ vec2 ProbeProject(vec3 position, mat4 matrix)
     vec4 clip = matrix * vec4(position, 1);
     return clip.w > 0.0 ? (clip.xy / clip.w * .5 + .5) * vec2(hybrid.resolution.xy) : vec2(-1e8);
 }
+#    ifndef SCREEN_PROBE_LUMEN
+// Screen-space pixel velocity (dPixel / dWorld) of a unit world-space direction at a projected clip point.
+vec2 ProbeProjectDirection(vec4 clip, vec3 direction)
+{
+    vec4 dClip = screenProbe.projectionView * vec4(direction, 0.0);
+    return (dClip.xy * clip.w - clip.xy * dClip.w) / (clip.w * clip.w) * (.5 * vec2(hybrid.resolution.xy));
+}
+// World-space distance spanned by one probe spacing along an in-plane direction, capped at 10:1 foreshortening.
+float ProbeDirectionSpacing(vec4 clip, vec3 normal, vec3 direction)
+{
+    float spacing = 0.0;
+    if (clip.w > 0.0)
+    {
+        vec3  ortho        = cross(normal, direction);
+        float orthoLength2 = dot(ortho, ortho);
+        float orthoPixels  = orthoLength2 > 1e-4 ? length(ProbeProjectDirection(clip, ortho * inversesqrt(orthoLength2))) : 0.0;
+        float dirPixels    = max(length(ProbeProjectDirection(clip, direction)), .1 * orthoPixels);
+        if (dirPixels > 1e-6)
+        {
+            spacing = float(screenProbe.spacing) / dirPixels;
+        }
+    }
+    return spacing;
+}
+#    endif
 // Average the projected cosine over a finite guide footprint. A lamp at the
 // horizon can illuminate a patch above it, even when its center has zero cosine.
 float ProbeLightProjection(float cosine)
@@ -360,26 +407,28 @@ vec4 ProbeNearSurface(uint index)
 // closely the point it was received from lines up with this probe. The nearer of the two probes' surfaces stands for
 // that point (Lumen clamps the neighbour's hit distance to its own), and only the separation toward it moves the point
 // off the line, so neighbours along a junction stay while those across the shading next to it drop out.
-float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest)
+float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest, float minimumReach)
 {
     vec4  surface = neighborNearest.w > 0.0 && (nearest.w <= 0.0 || neighborNearest.w < nearest.w) ? neighborNearest : nearest;
     float weight  = 1.0;
     if (surface.w > 0.0)
     {
         float across = abs(dot(neighborPosition - position, surface.xyz));
-        weight       = 1.0 - clamp(atan(across, surface.w) / kProbeFilterMaxHitAngle, 0.0, 1.0);
+        weight       = 1.0 - clamp(atan(across, max(surface.w, minimumReach)) / kProbeFilterMaxHitAngle, 0.0, 1.0);
     }
     return weight;
 }
-// The filters apply the angle test while a probe is young: then its own few samples weigh little against its
-// neighbours, and those across a junction brightened it until it settled, as after a re-placement while moving.
-// A settled probe's own history outweighs its neighbours. Limiting them as well removed the light they average
-// at a junction, and the probe's noise then wandered there as slow shadows on a still camera. The test also
-// phases in over the chain's first frames, as Lumen relaxes it on disoccluded probes (bRelaxAngleWeight), whose
-// few samples need the neighbours, as after a turn. observedFrames is the probe's maturity in frames.
+float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest)
+{
+    return ProbeHitAngleWeight(position, nearest, neighborPosition, neighborNearest, 0.0);
+}
+// The specular 2D filter applies the angle test while its footprint is widened from 3 x 3 to 7 x 7; the
+// diffuse filter aligns its first pass with the crease tangent and keeps the angle test on at every age.
+// ProbeNearSurface comes from the current frame's G-buffer, so newly uncovered seam probes do not wait for
+// chain age before blocking cross-junction light.
 float ProbeHitAngleStrength(ScreenProbe probe, float observedFrames)
 {
-    return smoothstep(3.0, 8.0, probe.normal.w) * (1.0 - smoothstep(32.0, 192.0, observedFrames));
+    return 1.0 - smoothstep(16.0, 64.0, observedFrames);
 }
 // The frames of history a probe's rays build on, which drive the cold ray layout (screen_probe_trace.glsl). The
 // proposal stores them in the top byte of the first light word; the light indices use the low 24 bits.
@@ -414,11 +463,12 @@ shared float pastWeights[18];
 shared vec2  pastOffsets[18];
 shared float pastSupport;
 shared float pastWeightSum;
-void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
+void         ProbeHistoryFootprint(ScreenProbe probe, vec4 nearest, uint lane)
 {
     uint  frame = probe.source.x >> 30u;
     vec2  pixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[frame]);
     ivec2 tile  = ivec2(floor(pixel / float(screenProbe.spacing)));
+    vec4  clip  = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
     // How far this probe's chain trusts the taps' junction distances (ProbeContactConfidence).
     float contactConfidence = ProbeContactConfidence(probe.normal.w);
     for (uint tap = lane; tap < 18u; tap += SCREEN_REPROJECT_LANES)
@@ -442,15 +492,20 @@ void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
                 weight    = tent.x * tent.y * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old);
                 if (weight > 0.0 && contactConfidence > 0.0)
                 {
-                    float reach = PreviousProbeLighting(index, kProbeSource).x;
-                    if (reach > 0.0)
+                    float oldReach = PreviousProbeLighting(index, kProbeSource).x;
+                    vec4  surface  = nearest;
+                    if (oldReach > 0.0 && (surface.w <= 0.0 || oldReach < surface.w))
                     {
-                        uint  packed        = floatBitsToUint(PreviousProbeLighting(index, kProbeSource + 1u).x);
-                        vec3  towardContact = DecodeGBufferNormal(unpackUnorm2x16(packed));
-                        float across        = abs(dot(probe.position.xyz - old.position.xyz, towardContact));
-                        // Repeated relocations can carry bright history into a concavity. Halve its
-                        // weight for each 1/32 of the contact distance crossed. Motion along the edge keeps it.
-                        weight *= exp2(-32.0 * contactConfidence * across / reach);
+                        uint packed = floatBitsToUint(PreviousProbeLighting(index, kProbeSource + 1u).x);
+                        surface     = vec4(DecodeGBufferNormal(unpackUnorm2x16(packed)), oldReach);
+                    }
+                    if (surface.w > 0.0)
+                    {
+                        float across       = abs(dot(probe.position.xyz - old.position.xyz, surface.xyz));
+                        float minimumReach = .5 * ProbeDirectionSpacing(clip, probe.normal.xyz, surface.xyz);
+                        // Reject cross-seam relocations symmetrically using the closer contact distance,
+                        // floored at half a probe spacing so sub-tile shifts along a sloping crease keep history.
+                        weight *= exp2(-8.0 * contactConfidence * across / max(surface.w, minimumReach));
                     }
                 }
             }
@@ -476,6 +531,10 @@ void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
         pastSupport = min(total, 1.0) * max(1.0 - max(offset.x, offset.y), 0.0);
     }
     barrier();
+}
+void ProbeHistoryFootprint(ScreenProbe probe, uint lane)
+{
+    ProbeHistoryFootprint(probe, vec4(0), lane);
 }
 // radianceVariance is the error variance of the footprint's value as this probe's prior. The spread of the
 // taps around their mean also counts a smooth gradient, which the tent-weighted value follows, and each tap's

@@ -5,6 +5,9 @@
 //   1 / (1 + 4n) where this frame's gather found no probe support (its bounce age -1).
 // - No neighbourhood clamp: Lumen clamps only in fast-update mode with FastUpdateModeUseNeighborhoodClamp, off by default.
 // - Fast-update mode keeps Lumen's rule, driven by the share of moving hits (LumenLightingMoving), zero for now.
+// - The lighting history keeps fewer frames where the probe footprint it was gathered at differs from this frame's
+//   (LumenFootprintFrames): the probes' lighting depends on how far away they are seen from, so a history from farther
+//   away would carry that bias to a nearer view, and the reverse.
 // - Rough specular blends with its history only above the glossy reflections' band, which keep their own history; a
 //   receiver marked for the uncovered trace (alpha -1) neither blends nor serves as history.
 // With per-pixel environment sources the history keeps the sky without them, as the anchored history keeps the residual
@@ -75,6 +78,26 @@ const float kLumenMaxFastUpdate         = .9;
 float LumenLightingMoving(ivec2 pixel)
 {
     return 0.0;
+}
+// The footprint mismatch the lighting history may carry (LumenProbeModePlan.md section 10). The junction walk's band
+// grows by about 0.2 to 0.45 times the log footprint ratio, so 4% keeps it under 2%.
+const float kLumenFootprintTolerance = .04;
+// A pixel's probe footprint. The probes sit at a fixed pixel spacing, so the surface each one covers grows with the
+// distance from the eye: the Euclidean distance, which a pure rotation leaves unchanged. An orthographic view's probes
+// cover the same area at any distance.
+float LumenFootprint(vec3 position)
+{
+    return sceneUbo.viewPosition.w < .5 ? 1.0 : distance(sceneUbo.viewPosition.xyz, position);
+}
+// The most frames the lighting history may hold when its footprint is `ratio` times this frame's. Blending with
+// alpha = 1 / (1 + n) leaves the history a mismatch of (1 - alpha) |ratio - 1|, which stays within the tolerance for
+// n <= tolerance / (|ratio - 1| - tolerance), in either direction. As NRD cuts a history's accumulation speed by its
+// footprint quality and keeps the cut speed (REBLUR_TemporalAccumulation.hlsli, sizeQuality), the cut count is stored.
+float LumenFootprintFrames(float ratio)
+{
+    float mismatch = abs(ratio - 1.0);
+    return mismatch > kLumenFootprintTolerance ? kLumenFootprintTolerance / (mismatch - kLumenFootprintTolerance)
+                                               : kLumenMaxFramesAccumulated;
 }
 // Lumen's WeightedAverage of a history image over the valid taps.
 vec4 LumenHistoryRead(sampler2D history, LumenReprojection reprojection)
@@ -234,6 +257,8 @@ void main()
         uint              storedAO          = LumenPackAO(kLumenUnoccluded);
         vec3              diffuseOcclusion  = vec3(1);
         float             specularOcclusion = 1.0;
+        // The history images' alphas: the lighting history's frame count and its footprint.
+        float lightingFrames = sky.a, blendedFootprint = bounce.a;
 #ifndef SCREEN_PROBE_DIFFUSE_ONLY
         vec4 specular    = texelFetch(lumenInputSpecular, pixel, 0);
         vec4 outSpecular = specular;
@@ -259,16 +284,26 @@ void main()
             fastUpdate = max(fastUpdate, min(LumenHistoryAverage(reprojection, reprojection.fastUpdate), kLumenMaxFastUpdate));
             float accumulated =
                 anyHistory ? min(LumenHistoryFrames(reprojection), (1.0 - fastUpdate) * kLumenMaxFramesAccumulated) : 0.0;
-            float alpha = 1.0 / (1.0 + accumulated);
+            // The lighting history holds at most as many frames, fewer where its footprint differs from this frame's.
+            // Its own count and footprint ride in the sky and bounce histories' alphas, through the same taps; the
+            // stored count stays the surface's, which the generate pass's disocclusion test reads.
+            vec4  oldSky           = LumenHistoryRead(lumenPreviousSky, reprojection);
+            vec4  oldBounce        = LumenHistoryRead(lumenPreviousBounce, reprojection);
+            float footprint        = LumenFootprint(HybridPosition(pixel));
+            float historyFootprint = anyHistory ? oldBounce.a : footprint;
+            lightingFrames         = anyHistory ? min(min(oldSky.a + 1.0, accumulated),
+                                                      LumenFootprintFrames(historyFootprint / max(footprint, 1e-6)))
+                                                : 0.0;
+            float alpha            = 1.0 / (1.0 + lightingFrames);
             // Without this frame's lighting, rely on the history.
-            if (!lightingValid && accumulated >= 1.0)
+            if (!lightingValid && lightingFrames >= 1.0)
             {
-                alpha = 1.0 / (1.0 + 4.0 * accumulated);
+                alpha = 1.0 / (1.0 + 4.0 * lightingFrames);
             }
-            outSky = vec4(max(mix(LumenHistoryRead(lumenPreviousSky, reprojection).rgb, sky.rgb, alpha), vec3(0)), accumulated);
-            outBounce = vec4(max(mix(LumenHistoryRead(lumenPreviousBounce, reprojection).rgb, bounce.rgb, alpha), vec3(0)),
-                             accumulated);
-            storedAO  = LumenPackAO(LumenAccumulateAO(traced, reprojection, alpha));
+            outSky           = vec4(max(mix(oldSky.rgb, sky.rgb, alpha), vec3(0)), accumulated);
+            outBounce        = vec4(max(mix(oldBounce.rgb, bounce.rgb, alpha), vec3(0)), accumulated);
+            blendedFootprint = mix(historyFootprint, footprint, alpha);
+            storedAO         = LumenPackAO(LumenAccumulateAO(traced, reprojection, alpha));
             LumenShadingOcclusion(pixel, storedAO, diffuseOcclusion, specularOcclusion);
 #ifndef SCREEN_PROBE_DIFFUSE_ONLY
             // The specular image keeps the escape fraction in alpha and may hold negative rgb (the environment term is
@@ -286,8 +321,8 @@ void main()
                                         packUnorm2x16(texelFetch(receiverNormal, pixel, 0).rg),
                                         packHalf2x16(vec2(accumulated, writtenFastUpdate)));
         }
-        imageStore(lumenHistorySky, pixel, outSky);
-        imageStore(lumenHistoryBounce, pixel, outBounce);
+        imageStore(lumenHistorySky, pixel, vec4(outSky.rgb, lightingFrames));
+        imageStore(lumenHistoryBounce, pixel, vec4(outBounce.rgb, blendedFootprint));
         imageStore(lumenHistoryAO, pixel, uvec4(storedAO));
         imageStore(lumenFinalSky, pixel, vec4(outSky.rgb * diffuseOcclusion + sourceSky, outSky.a));
         imageStore(lumenFinalBounce, pixel, vec4(outBounce.rgb * diffuseOcclusion, outBounce.a));

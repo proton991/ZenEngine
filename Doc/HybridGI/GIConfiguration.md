@@ -15,6 +15,7 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 | `voxel_gi_tracing` | `--gi-tracing` | Tracing, All combinations | `auto`, `compute`, `rt-pipeline` (`ray-queries` also loads) |
 | `voxel_gi_pixel_resolution_divisor` | `--gi-pixel-resolution-divisor` | GI resolution | `auto`, `1`, `2`, `4` |
 | `voxel_gi_probe_mode`, `voxel_gi_lumen_max_ray_intensity` | `--gi-probe-mode`, `--gi-lumen-max-ray-intensity` | Probe layout ([screen-probe layout](#screen-probe-layout)); the clamp has no control | `anchored`, `lumen`; above `0` up to `65504` (default `10`) |
+| `voxel_gi_anchored_probe_history_frames` | `--gi-anchored-probe-history-frames` | Probe history frames | `1`–`128` (default `32`) |
 | `voxel_gi_restir_spatial`, `voxel_gi_restir_spatial_samples` | `--gi-restir-spatial(-samples)` | Spatial reuse, Reuse neighbors | `true`/`false`, `1`–`4` |
 | `voxel_gi_field_resolution`, `voxel_resolution` | `--gi-field-resolution`, `--gi-voxel-resolution` | Compute: distance field cells, material voxels | `32`/`64`, `64`/`128`/`256` |
 | `voxel_gi_denoiser` | `--gi-denoiser` | Denoiser | `spatiotemporal`, `temporal`, `spatial`, `off` |
@@ -151,15 +152,18 @@ the screen-probe method.
   (`r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget`). `probeRadianceCache`
   (`--gi-probe-radiance-cache`) applies to anchored probes only. Without the memory for the cache, the Lumen probes
   trace full-length rays and their lighting PDF reads the world cache.
-- **Preset.** Neither option is a configuration key: the optimal configuration keeps the chosen layout and clamp.
-  Setups written before the field existed load as `anchored`.
+- **Probe history frames** sets the maximum accumulation window for anchored diffuse and specular probe lighting.
+  Set it to 1 to use the current frame's probe samples. The final gather has a separate per-pixel history.
+  Changing the window resets the screen histories for the comparison.
+- **Preset.** The optimal configuration keeps the chosen layout, anchored history length and Lumen ray clamp.
+  Older setups default to anchored probes with a 32-frame window.
 - **Temporal accumulation.** The Lumen layout's pixel history and its short-range AO follow `temporal`. Without it,
   the raw gather is final and has no AO (a debug configuration).
 - **Status.** The Lumen layout is complete in code and awaits the user's eye check against anchored probes. The
   [plan](LumenProbeModePlan.md) records its design, its deliberate differences from Lumen, the stages and the
   eye-check commands.
 
-## Screen-probe junction drift (investigated 2026-12-02)
+## Screen-probe junction drift
 
 **The artifact.** Soft dark shading drifts along concave junctions (wall–floor lines, the foot of a bench) while the
 camera turns from a fixed eye. It disappears with Diffuse GI off and starts in the screen probes' gathered diffuse
@@ -180,8 +184,27 @@ the receiver instead ([ProbeFreeGatherPlan.md](ProbeFreeGatherPlan.md)).
 **Ruled out** (scored against a same-age held view at frame 330): gather interpolation, the probe filter's age
 rules, the history discount when probes are re-placed, the sampling sequence and proposal, world-cache bounce
 feedback and contents, anchor re-placement, adaptive probes, near-field light, the 64-frame sampling-block restart,
-and the filter's tile-index geometry and shared anchors. Never isolated: the screen-space search for each probe's
-junction distance (`ProbeNearSurfaceSample` in `screen_probe_integrate.glsl`).
+and the filter's tile-index geometry and shared anchors.
+
+**New Sponza comparison, December 3.** On the last frame of a 10° pan at 1920×1080, switching from Anchored
+probes to Pixel Gather reduced repeatable variation in final HDR
+luminance from 0.955% to 0.408%. That comparison also changes the denoiser and world-cache capacity.
+
+Disabling the Anchored spatial filter reduced repeatable raw bounce variation on the wall but increased standing-camera
+variation. Over 64 stationary frames, retaining wide support only for newly sampled probes also increased final HDR
+variation, from 2.03% to 2.65% on the wall and from 1.88% to 2.97% on the floor. Both experiments retained the
+32-frame probe history. A motion-only comparison misses this regression.
+
+On the same turn, an offline equal blend of the completed Anchored and Lumen frames reduced final HDR movement on
+the wall (2.28% to 1.83%) and at the bench (7.93% to 5.92%), but increased it on the floor (1.76% to 2.75%).
+Mixing raw diffuse bounce increased variation on all three regions. Enabling the shared far-field probe cache on
+Anchored also increased floor movement to 4.07%. These comparisons used two sampling phases. The percentages here
+measure spatial RMS variation over the entire turn, normalized by the held region's mean luminance.
+
+To isolate the diffuse contribution, a separate experiment held the low-frequency bounce fixed in world space on
+just the two measured faces. It learned the field from 512 ray samples per visible receiver under fixed lighting.
+Wall movement fell to 0.91% and floor movement to 0.79%. This experiment establishes a target for live GI under
+camera motion. It requires a new field when the lighting changes.
 
 **Kept in the default path:**
 - **Eight-frame re-centring.** On a still camera, each displaced coplanar anchor returns to its tile centre on one of

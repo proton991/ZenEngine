@@ -225,10 +225,11 @@ void LoadPixelHistory(ivec2                   pixel,
             return;
         }
     }
-    ivec2 base     = ivec2(floor(previousPixel));
-    vec2  fraction = fract(previousPixel);
-    float support  = 0.0;
-    bool  complete = !stationary;
+    ivec2 base      = ivec2(floor(previousPixel));
+    vec2  fraction  = fract(previousPixel);
+    float support   = 0.0;
+    vec2  tapMoment = vec2(0);
+    bool  complete  = !stationary;
     for (int tap = 0; tap < (stationary ? 1 : 4); ++tap)
     {
         ivec2 offset = ivec2(tap & 1, tap >> 1);
@@ -249,9 +250,10 @@ void LoadPixelHistory(ivec2                   pixel,
         complete = complete && valid;
         if (valid && weight > 0.0)
         {
-            sky     += weight * texelFetch(previousSky, p, 0);
-            bounce  += weight * texelFetch(previousBounce, p, 0);
-            support += weight;
+            sky       += weight * texelFetch(previousSky, p, 0);
+            bounce    += weight * texelFetch(previousBounce, p, 0);
+            support   += weight;
+            tapMoment += weight * vec2(offset);
         }
     }
     if (complete && PixelHistoryCubicValid(base, extent, guide))
@@ -264,6 +266,29 @@ void LoadPixelHistory(ivec2                   pixel,
     {
         sky    /= support;
         bounce /= support;
+        // Repeated bilinear fallback at a geometry edge transports the brighter interior
+        // into its contact line. Limit feedback when the cubic footprint lost its surface.
+        if (!stationary)
+        {
+            // Renormalized taps near a silhouette sample the interior side of the pixel.
+            // Extrapolate its local slope back to the requested subpixel position before
+            // reusing it. An edge with no second same-surface sample starts with less history.
+            vec2  shift    = tapMoment / support - fraction;
+            bool  alongX   = abs(shift.x) > abs(shift.y);
+            float distance = alongX ? shift.x : shift.y;
+            if (abs(distance) > .01)
+            {
+                ivec2 nearPixel = base + ivec2(round(tapMoment / support));
+                ivec2 farPixel  = nearPixel + (alongX ? ivec2(int(sign(distance)), 0) : ivec2(0, int(sign(distance))));
+                if (PixelHistoryTapValid(nearPixel, extent, guide) && PixelHistoryTapValid(farPixel, extent, guide))
+                {
+                    vec3 slope = texelFetch(previousBounce, farPixel, 0).rgb - texelFetch(previousBounce, nearPixel, 0).rgb;
+                    bounce.rgb = max(bounce.rgb - abs(distance) * slope, vec3(0));
+                }
+            }
+            sky.w    = min(sky.w, support);
+            bounce.w = min(bounce.w, support);
+        }
     }
     else
     {
@@ -319,14 +344,15 @@ vec3 ClampPixelHistory(vec3 history, vec3 current, float difference, float toler
 
 void main()
 {
-    ivec2                   pixel  = ivec2(gl_GlobalInvocationID.xy);
-    ivec2                   extent = imageSize(outputSky);
-    bool                    inView = PixelHistoryInView(pixel, extent);
-    ivec2                   p      = min(pixel, extent - 1);
-    vec3                    sky    = PixelResidualSky(p);
-    vec3                    bounce = texelFetch(inputBounce, p, 0).rgb;
-    vec2                    age    = vec2(0);
-    PackedProbeHistoryGuide packed = PackedProbeHistoryGuide(0u, 0u, 0u);
+    ivec2                   pixel          = ivec2(gl_GlobalInvocationID.xy);
+    ivec2                   extent         = imageSize(outputSky);
+    bool                    inView         = PixelHistoryInView(pixel, extent);
+    ivec2                   p              = min(pixel, extent - 1);
+    vec3                    sky            = PixelResidualSky(p);
+    vec4                    gatheredBounce = texelFetch(inputBounce, p, 0);
+    vec3                    bounce         = gatheredBounce.rgb;
+    vec2                    age            = vec2(0);
+    PackedProbeHistoryGuide packed         = PackedProbeHistoryGuide(0u, 0u, 0u);
     vec4                    oldSky = vec4(0), oldBounce = vec4(0);
     vec2                    current    = vec2(HybridLuminance(sky), HybridLuminance(bounce));
     vec2                    difference = vec2(0), noise = vec2(0);
@@ -365,8 +391,18 @@ void main()
                 if (oldSky.w > 0.0 || oldBounce.w > 0.0)
                 {
                     noise      = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy));
-                    age        = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), vec2(kPixelHistoryLimit));
                     difference = abs(vec2(HybridLuminance(oldSky.rgb), HybridLuminance(oldBounce.rgb)) - current);
+                    // A stationary, mature footprint has no resampling error. Average its residual
+                    // sampling noise longer only while the new observation agrees with the history.
+                    vec2 limit = vec2(kPixelHistoryLimit);
+                    if (hybrid.resolution.w != 0u && gatheredBounce.w > kPixelHistoryLimit)
+                    {
+                        float stationaryLimit =
+                            clamp(ProbeHistoryWindow(gatheredBounce.w), kPixelHistoryLimit, 2.0 * kPixelHistoryLimit);
+                        limit = mix(limit, vec2(stationaryLimit),
+                                    lessThanEqual(difference, max(3.0 * sqrt(noise), floorTolerance)));
+                    }
+                    age = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), limit);
                     if (any(bvec2(age.x > 1.0 && difference.x > max(3.0 * sqrt(noise.x), floorTolerance.x),
                                   age.y > 1.0 && difference.y > max(3.0 * sqrt(noise.y), floorTolerance.y))))
                     {

@@ -1,16 +1,106 @@
 #include "Panels/EditorPanels.h"
 #include "EditorWidgets.h"
+#include "misc/cpp/imgui_stdlib.h"
+#include <locale>
+#include <sstream>
 
 namespace zen::editor
 {
 namespace
 {
+std::string FormatPoint(Vec3 point)
+{
+    return fmt::format("{}, {}, {}", point.x, point.y, point.z);
+}
+
+bool ReadPoint(const std::string& text, Vec3& point)
+{
+    std::istringstream input(text);
+    input.imbue(std::locale::classic());
+    input >> std::ws;
+    const bool bracketed = input.peek() == '[';
+    if (bracketed)
+    {
+        input.get();
+    }
+    char first = 0, second = 0, end = 0;
+    bool valid = static_cast<bool>(input >> point.x >> first >> point.y >> second >> point.z) && first == ',' && second == ',';
+    if (bracketed)
+    {
+        valid = valid && (input >> end) && end == ']';
+    }
+    input >> std::ws;
+    return valid && input.eof();
+}
+
 class CameraSettingsPanel final : public EditorPanel
 {
 public:
-    CameraSettingsPanel() : EditorPanel({"CameraSettings", "Camera Settings", EditorDockArea::Right, false}) {}
+    CameraSettingsPanel() : EditorPanel({"CameraSettings", "Camera Settings", EditorDockArea::Right, true}) {}
 
 private:
+    void DrawPose(EditorCamera& camera)
+    {
+        const runtime::NavigationCameraState state = camera.GetState();
+        if (state.eye != m_lastEye || state.target != m_lastTarget)
+        {
+            m_lastEye    = state.eye;
+            m_lastTarget = state.target;
+            m_position   = FormatPoint(state.eye);
+            m_lookAt     = FormatPoint(state.target);
+            m_poseFrame  = ImGui::GetFrameCount();
+            m_edited     = false;
+            m_poseError  = nullptr;
+        }
+
+        // End any active text edit when navigation replaces its underlying pose.
+        ImGui::PushID(m_poseFrame);
+        ImGui::TextUnformatted("Position (X, Y, Z)");
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool positionEdited = ImGui::InputText("##Position", &m_position);
+        ImGui::TextUnformatted("Look at (X, Y, Z)");
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool targetEdited = ImGui::InputText("##LookAt", &m_lookAt);
+        ImGui::PopID();
+        if (positionEdited || targetEdited)
+        {
+            m_edited    = true;
+            m_poseError = nullptr;
+        }
+
+        ImGui::BeginDisabled(!m_edited);
+        if (ImGui::Button("Apply view"))
+        {
+            Vec3 eye, target;
+            if (!ReadPoint(m_position, eye) || !ReadPoint(m_lookAt, target))
+            {
+                m_poseError = "Enter three comma-separated numbers in each field.";
+            }
+            else if (!camera.SetEyeTarget(eye, target))
+            {
+                m_poseError = "Use distinct, finite points for the position and look at.";
+            }
+            else
+            {
+                m_edited = false;
+            }
+        }
+        ImGui::EndDisabled();
+
+        SameLineIfFits(ImGui::CalcTextSize("Copy camera pose").x + 2 * ImGui::GetStyle().FramePadding.x);
+        if (ImGui::Button("Copy camera pose"))
+        {
+            const std::string pose =
+                fmt::format(R"({{"eye": [{}], "target": [{}]}})", FormatPoint(state.eye), FormatPoint(state.target));
+            ImGui::SetClipboardText(pose.c_str());
+        }
+        ImGui::SetItemTooltip("Copy the current Scene view's eye and target in scene coordinates.");
+        if (m_poseError != nullptr)
+        {
+            DrawStatusText(GetEditorPalette().warning, m_poseError);
+        }
+    }
+
     void DrawSpeed(EditorPreferences& preferences)
     {
         ImGui::TextUnformatted("Move speed");
@@ -88,13 +178,20 @@ private:
 
     void DrawContents(EditorContext& context) override
     {
+        const float width = EditorControlWidth(360);
+        ImGui::TextUnformatted("Scene camera");
+        if (ImGui::BeginChild("Pose", ImVec2(width, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY))
+        {
+            DrawPose(context.editor.GetCamera());
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
         ImGui::TextColored(GetEditorPalette().brand, "CAMERA NAVIGATION");
 
         ImGui::TextDisabled("Shared across all scenes");
 
         ImGui::Spacing();
-
-        const float width = EditorControlWidth(360);
 
         if (ImGui::BeginChild("Movement", ImVec2(width, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY))
         {
@@ -120,10 +217,19 @@ private:
 
         ImGui::Spacing();
 
-        ImGui::TextDisabled("Changes apply immediately. Saved between sessions.");
+        ImGui::TextDisabled("Move speed is saved between sessions.");
 
         ImGui::PopTextWrapPos();
     }
+
+    // Resizing the dock can change the projection while the user is typing a point.
+    Vec3        m_lastEye{0.0f};
+    Vec3        m_lastTarget{0.0f};
+    int         m_poseFrame{0};
+    std::string m_position;
+    std::string m_lookAt;
+    bool        m_edited{false};
+    const char* m_poseError{nullptr};
 };
 } // namespace
 

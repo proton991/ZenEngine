@@ -11,10 +11,9 @@
 #endif
 layout(local_size_x = 64) in;
 // Each sample's radiance atlas cell and its inverse PDF (zero below the probe's horizon).
-shared uint  sampleCells[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-shared float sampleWeights[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-shared vec4  radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
-shared float densities[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
+shared uint sampleCells[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
+shared vec4 sampleDirections[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
+shared vec4 radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 #include "stochastic_half.glsl"
 void main()
 {
@@ -50,23 +49,12 @@ void main()
             bool sky      = blueDensity.y < 0.0;
             vec3 incoming = vec3(rg, blueDensity.x);
 #endif
-            float nl                   = max(dot(probe.normal.xyz, ray.xyz), 0.0);
-            sampleCells[sampleIndex]   = ProbeOctBin(ray.xyz);
-            sampleWeights[sampleIndex] = nl > 0.0 ? 1.0 / ray.w : 0.0;
-            radiance[sampleIndex]      = vec4(incoming * (sky ? 1.0 : hitGain), float(sky));
-            densities[sampleIndex]     = nl / ray.w;
+            float nl                      = max(dot(probe.normal.xyz, ray.xyz), 0.0);
+            sampleCells[sampleIndex]      = ProbeOctBin(ray.xyz);
+            sampleDirections[sampleIndex] = vec4(ray.xyz, nl > 0.0 ? 1.0 / ray.w : 0.0);
+            radiance[sampleIndex]         = vec4(incoming * (sky ? 1.0 : hitGain), float(sky));
         }
         barrier();
-        // The cosine-weighted mean radiance of this frame's samples, the probe's irradiance over pi. It stands
-        // in for atlas cells that have no samples yet.
-        vec4  meanRadiance = vec4(0);
-        float meanWeight   = 0.0;
-        for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
-        {
-            meanRadiance += radiance[sampleIndex] * densities[sampleIndex];
-            meanWeight   += densities[sampleIndex];
-        }
-        meanRadiance /= max(meanWeight, 1e-20);
         // The radiance atlas: the 64 cells of the octahedral direction map that the proposal CDF also bins
         // (ProbeOctBin), one per lane. The cells above the probe's horizon keep their mean incoming radiance and
         // sky share as history, in place of the sharpest reflection level. Probe rays are drawn for the
@@ -85,7 +73,7 @@ void main()
             {
                 if (sampleCells[sampleIndex] == cell)
                 {
-                    float inverse  = sampleWeights[sampleIndex];
+                    float inverse  = sampleDirections[sampleIndex].w;
                     sum           += radiance[sampleIndex] * inverse;
                     weight        += inverse;
                 }
@@ -101,21 +89,33 @@ void main()
                 vec4  history = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
                 // The source holds radiance only for cells above its own horizon.
                 float supported = float(dot(axis, PreviousProbe(probe.source.x).normal.xyz) > 0.0);
-                // The atlas keeps the probe's constant window (kProbeHistoryFrames) of its observed frames.
-                float age    = min(min(probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 8u].z,
-                                       probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 9u].z),
-                                   kProbeHistoryFrames);
-                float prior  = (max(age, 1.0) - 1.0) * supported;
+                // Both signals contribute to this atlas. The younger signal sets how much history it can use.
+                float age    = min(probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 8u].z,
+                                   probeLighting[index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS) + 9u].z);
+                float prior  = (ProbeHistoryWindow(age) - 1.0) * supported;
                 current     += history * prior;
                 totalWeight += prior;
             }
-            // Until a cell has one expected frame of weight, the missing weight takes the probe's mean radiance.
-            // A cell sampled at or above its expected weight keeps its ratio, which cannot exceed its brightest
-            // sample.
-            float missing  = max(1.0 - totalWeight, 0.0);
-            current       += meanRadiance * missing;
-            totalWeight   += missing;
-            vec4 value     = clamp(current / max(totalWeight, 1e-20), vec4(0), vec4(65504, 65504, 65504, 1));
+            // Fill only the unsampled fraction of an upper cell. Use nearby directions
+            // first, with a weak cosine-hemisphere prior for cells far from every ray.
+            float missing = max(1.0 - totalWeight, 0.0);
+            if (upper && missing > 0.0)
+            {
+                vec4  sumRadiance = vec4(0);
+                float sumWeight   = 0.0;
+                for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
+                {
+                    vec4  direction      = sampleDirections[sampleIndex];
+                    float cosine         = max(dot(axis, direction.xyz), 0.0);
+                    float prior          = max(dot(probe.normal.xyz, direction.xyz), 0.0) / 16.0;
+                    float angularWeight  = (cosine * cosine + prior) * direction.w;
+                    sumRadiance         += radiance[sampleIndex] * angularWeight;
+                    sumWeight           += angularWeight;
+                }
+                current     += (sumRadiance / max(sumWeight, 1e-20)) * missing;
+                totalWeight += missing;
+            }
+            vec4 value = clamp(current / max(totalWeight, 1e-20), vec4(0), vec4(65504, 65504, 65504, 1));
             // Cells below the horizon receive few or no rays and are not read as radiance. The specular spatial
             // filter integrates the reflection levels from the cells above it.
             uint address               = index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell;

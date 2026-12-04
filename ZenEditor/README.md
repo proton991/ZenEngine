@@ -289,7 +289,12 @@ editor. Native macOS behavior is untested.
 - Hold right mouse over the focused Scene view to look and fly with WASD/QE;
   Shift increases speed. Alt + left mouse orbits; middle mouse pans; wheel dollies.
   Scene-image drags retain navigation ownership when the panel is floating.
-- **View → Panels → Camera Settings** configures fly movement speed from 0.001 to
+- The right-hand **Camera Settings** tab shows the Scene camera's **Position** and
+  **Look at** point in normalized scene coordinates. Use **Copy camera pose** to
+  share both as the `eye` and `target` arrays used in ZenApp camera paths. To
+  restore a view in the same scene, paste each triple into its field and click
+  **Apply view**. Open the tab from **View → Panels → Camera Settings** if hidden.
+- **Camera Settings** also configures fly movement speed from 0.001 to
   100 scene units per second (default 1). Type a value in the text box or use the
   **−/+** buttons to change it by 0.1 (hold Ctrl for steps of 1);
   **Reset** restores the default. Imported models have a longest extent of
@@ -345,8 +350,8 @@ reset layouts size the docks from preferred widths scaled by DPI; in small windo
 each dock takes at most 35% of the space it splits. Input widths are capped and scale with DPI; toolbar controls
 wrap. Rendering properties keep their labels in a left column and stack them above
 their fields when panels become narrow; help text is muted, and warnings and
-errors use amber and red. Camera Settings groups its compact speed input, boost
-readout and navigation shortcuts into cards. The Inspector keeps its read-only XYZ
+errors use amber and red. Camera Settings groups the Scene camera pose, fly speed,
+and navigation shortcuts into cards. The Inspector keeps its read-only XYZ
 fields and full-height dock. Save remains disabled in this viewer.
 
 ### Rendering configuration, lighting and diagnostics

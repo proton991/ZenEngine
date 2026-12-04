@@ -52,6 +52,10 @@ public:
     // Invalid input leaves the current camera unchanged.
     bool SetState(const NavigationCameraState& state);
 
+    // Changes the world-space eye and orbit target while retaining the current lens and roll.
+    // A vertical direction keeps the current heading. Invalid input leaves the camera unchanged.
+    bool SetEyeTarget(const Vec3& eye, const Vec3& target);
+
     // Adopt a pose written by scene animation without republishing or changing its projection.
     void SynchronizeFromCamera();
 
@@ -82,6 +86,8 @@ public:
     void MakeRay(Vec2 normalized, Vec3& origin, Vec3& direction) const;
 
 private:
+    void SetNavigationPose(const Vec3& eye, const Vec3& target, float distance);
+
     void Publish();
 
     Vec3 Forward() const;

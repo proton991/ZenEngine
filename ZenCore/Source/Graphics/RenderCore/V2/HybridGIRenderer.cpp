@@ -1014,6 +1014,8 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                  || settings.probeCacheMatureMix != m_previousSettings.probeCacheMatureMix
                  || settings.probeRadianceCache != m_previousSettings.probeRadianceCache
                  || settings.probeMode != m_previousSettings.probeMode
+                 || (probes && !lumenProbes
+                     && settings.anchoredProbeHistoryFrames != m_previousSettings.anchoredProbeHistoryFrames)
                  || settings.samplingPhase != m_previousSettings.samplingPhase || settings.samples != m_previousSettings.samples
                  || settings.rayProvider != m_previousSettings.rayProvider
                  || settings.normalBiasVoxels != m_previousSettings.normalBiasVoxels
@@ -1094,7 +1096,12 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
             // Only enabled reflections store intensity-scaled hit radiance in the probe history.
             const bool probeReset = !m_valid || reflections != m_previousReflections
                                  || (reflections && settings.indirectIntensity != m_previousSettings.indirectIntensity);
-            const bool pixelReset = settings != m_previousSettings;
+            VoxelGISettings previousPixelSettings = m_previousSettings;
+            if (lumenProbes)
+            {
+                previousPixelSettings.anchoredProbeHistoryFrames = settings.anchoredProbeHistoryFrames;
+            }
+            const bool pixelReset = settings != previousPixelSettings;
             m_screenProbes.Record(voxelGI, *m_scene, m_worldCache, m_uniforms, m_recordedProjectionView, m_sampler, probeReset,
                                   pixelReset, skyLight);
             m_outputSky            = m_screenProbes.GetSky();

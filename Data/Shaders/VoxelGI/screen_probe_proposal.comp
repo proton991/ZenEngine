@@ -114,8 +114,8 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge, out
     {
         young = age <= 16.0;
     }
-    // A mature probe keeps the mature budget for as long as it lives: its mean averages at most kProbeHistoryFrames
-    // frames (screen_probe.glsl), so a further cut to one batch raised a held view's noise floor.
+    // A mature probe keeps the mature budget for as long as it lives. Its mean uses a bounded window,
+    // so a further cut to one batch raised a held view's noise floor.
     uint batches = hybrid.rejection.y != 0.0 && young ? ZEN_SCREEN_PROBE_MAX_BATCHES : ProbeMatureBatches();
     return batches;
 }

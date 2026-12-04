@@ -32,14 +32,17 @@ void               ProbeLoadBaseSupport(uint firstTile, uint lane)
         supportPixels[lane] = ProbeProject(base.position.xyz, screenProbe.projectionView);
     }
 }
-float ProbeBaseSupport(ScreenProbe candidate, uint owner)
+float ProbeBaseSupport(ScreenProbe candidate, uint owner, out float creaseDeficit)
 {
     // The base probes have already reprojected their world anchors. Measure the
     // weight and centroid of their actual footprint at this receiver. On a fully
     // covered regular grid the tent weights sum to one and its centroid is zero.
-    vec2  receiver = vec2(candidate.source.yz) + .5;
-    float support  = 0.0;
-    vec2  moment   = vec2(0);
+    vec2  receiver     = vec2(candidate.source.yz) + .5;
+    float support      = 0.0;
+    vec2  moment       = vec2(0);
+    float pointSupport = 0.0;
+    vec4  nearest      = vec4(0, 0, 0, 1e20);
+    uint  nearestBase  = 0u;
     for (uint i = owner * 9u; i < (owner + 1u) * 9u; ++i)
     {
         ScreenProbe base = supportBases[i];
@@ -50,6 +53,58 @@ float ProbeBaseSupport(ScreenProbe candidate, uint owner)
             float weight  = tent.x * tent.y * ProbePlaneWeight(candidate.position.xyz, candidate.normal.xyz, base);
             support      += weight;
             moment       += weight * offset;
+            pointSupport  = max(pointSupport, weight * max(1.0 - 2.0 * length(offset), 0.0));
+        }
+        if (base.position.w != 0.0)
+        {
+            vec3  delta   = base.position.xyz - candidate.position.xyz;
+            float cosine  = dot(base.normal.xyz, candidate.normal.xyz);
+            vec3  tangent = base.normal.xyz - cosine * candidate.normal.xyz;
+            float slope2  = dot(tangent, tangent);
+            float gap     = -dot(delta, base.normal.xyz);
+            if (slope2 > .25 && gap > 0.0 && dot(delta, candidate.normal.xyz) > 0.0)
+            {
+                vec3  toCrease  = -tangent * (gap / slope2);
+                float distance2 = dot(toCrease, toCrease);
+                if (distance2 < nearest.w)
+                {
+                    nearest     = vec4(toCrease, distance2);
+                    nearestBase = i;
+                }
+            }
+        }
+    }
+    creaseDeficit = 0.0;
+    if (nearest.w < 1e20)
+    {
+        vec3 junction = candidate.position.xyz + nearest.xyz;
+        vec4 clip     = screenProbe.projectionView * vec4(junction, 1.0);
+        if (clip.w > 0.0)
+        {
+            vec2  junctionPixel = (.5 * clip.xy / clip.w + .5) * vec2(hybrid.resolution.xy);
+            float reach         = length(junctionPixel - receiver) / float(screenProbe.spacing);
+            if (reach < .5)
+            {
+                // Confirm the finite adjacent face just across the projected intersection. An
+                // arbitrarily close contact still qualifies even when its nearest base is a tile away.
+                ScreenProbe adjacent = supportBases[nearestBase];
+                vec2        along    = ProbeProjectDirection(clip, cross(candidate.normal.xyz, adjacent.normal.xyz));
+                float       l2       = dot(along, along);
+                if (l2 > 1e-8)
+                {
+                    vec2 across  = vec2(-along.y, along.x) * inversesqrt(l2);
+                    across      *= sign(dot(across, supportPixels[nearestBase] - junctionPixel));
+                    ivec2 p      = ivec2(floor(junctionPixel + 1.5 * across));
+                    if (HybridInView(p) && texelFetch(receiverSurface, p, 0).g == adjacent.source.w)
+                    {
+                        vec3 position = HybridPosition(p);
+                        if (ProbePlaneAgreement(position, HybridGeometricNormal(p), junction, adjacent.normal.xyz) > .5)
+                        {
+                            creaseDeficit = (1.0 - smoothstep(0.0, .5, reach)) * (1.0 - pointSupport);
+                        }
+                    }
+                }
+            }
         }
     }
     vec2 displacement = abs(moment) / max(support, 1e-20);
@@ -62,7 +117,7 @@ shared ScreenProbe candidates[64];
 shared float       deficits[64];
 shared float       gains[64];
 shared uint        winners[64];
-ScreenProbe        ProbeAdaptiveReceiver(uint tile)
+ScreenProbe        ProbeAdaptiveReceiver(uint tile, out bool creaseReceiver)
 {
     uint lane = gl_LocalInvocationID.x;
     ProbeLoadBaseSupport(tile, lane);
@@ -85,9 +140,12 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
             candidate = ProbeReceiver(ivec2(pixel));
         }
     }
-    candidates[lane] = candidate;
-    deficits[lane] =
-        candidate.position.w != 0.0 ? clamp(1.0 - ProbeBaseSupport(candidate, lane / candidatesPerTile), 0.0, 1.0) : 0.0;
+    candidates[lane]    = candidate;
+    float creaseDeficit = 0.0;
+    deficits[lane]      = candidate.position.w != 0.0
+                            ? clamp(1.0 - ProbeBaseSupport(candidate, lane / candidatesPerTile, creaseDeficit), 0.0, 1.0)
+                            : 0.0;
+    deficits[lane]      = max(deficits[lane], creaseDeficit);
     barrier();
     float gain = 0.0;
     if (lane < count && deficits[lane] > .1)
@@ -104,7 +162,9 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
             }
         }
     }
-    gains[lane]   = gain;
+    // A crease needs a sample on the contact even when the ordinary coplanar footprint
+    // would favour the middle of the face. Once a base probe covers it, use this slot elsewhere.
+    gains[lane]   = mix(gain, float(count), creaseDeficit);
     winners[lane] = lane;
     barrier();
     for (uint stride = 32u; stride != 0u; stride /= 2u)
@@ -116,6 +176,9 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
         }
         barrier();
     }
+    deficits[lane] = creaseDeficit;
+    barrier();
+    creaseReceiver        = deficits[winners[0]] > .5;
     candidate             = candidates[winners[0]];
     candidate.position.w *= float(gains[0] > 0.0);
     return candidate;
@@ -125,10 +188,11 @@ void main()
     uint index = kAdaptive ? ProbeGroupIndex() + screenProbe.grid.z : ProbeInvocationIndex(64u);
     if (index < (kAdaptive ? screenProbe.grid.w : screenProbe.grid.z))
     {
-        uint        tile   = ProbeBaseTile(index);
-        ivec2       center = ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x) * screenProbe.spacing
-                                   + (screenProbe.spacing / 2u));
-        ScreenProbe probe  = kAdaptive ? ProbeAdaptiveReceiver(tile) : ProbeReceiver(center);
+        uint        tile           = ProbeBaseTile(index);
+        ivec2       center         = ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x) * screenProbe.spacing
+                                           + (screenProbe.spacing / 2u));
+        bool        creaseReceiver = false;
+        ScreenProbe probe          = kAdaptive ? ProbeAdaptiveReceiver(tile, creaseReceiver) : ProbeReceiver(center);
         if (kAdaptive && gl_LocalInvocationID.x != 0u)
         {
             return;
@@ -200,24 +264,20 @@ void main()
                 float       distanceSquared = dot(displacement, displacement);
                 // When an anchor travels farther than one probe spacing, it stays (up to about 1.4 spacings of drift) only
                 // while the tile's current receiver lies on its plane. Large walls and floors then keep their probes and
-                // histories through fast motion: re-placing every fast anchor left the probes at a junction too young,
-                // and the junction too bright until the camera stopped. On a thin surface the receiver leaves the
-                // anchor's plane and is used at once; keeping that drifted position until the first held frame switched
-                // the gather footprint just after landing. A turn moves anchors by more than eight spacings a frame:
-                // kept anchors then all re-centred on the landing frame, which flickered, so they re-place at once.
+                // histories through fast motion, including close-up forward/backward motion past eight spacings per frame.
+                // Once stationary, keep a coplanar anchor already held by this slot within the fast-motion drift bound
+                // instead of re-centring it onto the tile centre or uprooting it when motion drops to zero.
                 vec2 previousPixel = ProbeProject(old.position.xyz, screenProbe.previousProjectionViews[probe.source.x >> 30u]);
                 vec2 motion        = pixel - previousPixel;
                 float motionSquared = dot(motion, motion);
                 bool  fast          = motionSquared > float(screenProbe.spacing * screenProbe.spacing);
+                bool  stationary    = motionSquared < 1e-4;
                 bool  coplanar      = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) > .5;
-                bool  turning       = motionSquared > 64.0 * float(screenProbe.spacing * screenProbe.spacing);
-                // Returning every displaced anchor to its tile centre on the first stationary frame makes a
-                // junction's whole gather footprint change at once. Spread those moves over eight sampling frames.
-                bool  recenterSlot = (HybridHash(index) & 7u) == (hybrid.sampling.x & 7u);
-                bool  recenter     = coplanar && (turning || (recenterSlot && motionSquared < 1e-4 && distanceSquared >= 1.0));
-                float drift        = fast ? 2.0 : .5625;
-                if (distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing) && !recenter
-                    && (!fast || coplanar))
+                bool  keepDrifted   = !kAdaptive && stationary && coplanar && probe.source.x == index;
+                // Adaptive placement fills a measured hole in base coverage. Retain its world anchor
+                // only within half a spacing of the selected receiver, even during fast motion.
+                float drift = kAdaptive ? (creaseReceiver ? .015625 : .25) : (fast || keepDrifted ? 2.0 : .5625);
+                if (distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing) && (!fast || coplanar))
                 {
                     probe.position = old.position;
                     probe.normal   = vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0));
@@ -226,7 +286,7 @@ void main()
                 {
                     // When the anchored sample leaves this tile, initialize its replacement
                     // from compatible nearby lighting instead of a single noisy frame.
-                    probe.normal.w = min(old.normal.w + 1.0, recenter ? 256.0 : 64.0);
+                    probe.normal.w = min(old.normal.w + 1.0, 64.0);
                 }
             }
         }

@@ -106,6 +106,7 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     source.rendering.gi.cone.probeCachePrefetch     = true;
     source.rendering.gi.cone.probeCacheMatureMix    = true;
     source.rendering.gi.cone.probeMode              = rc::VoxelGISettings::ScreenProbeMode::Lumen;
+    source.rendering.gi.cone.anchoredProbeHistoryFrames = 1u;
     source.rendering.gi.cone.lumenMaxRayIntensity   = 4.0f;
     source.rendering.gi.cone.rayProvider            = rc::VoxelGISettings::RayProvider::Hardware;
     source.rendering.gi.reflectanceBudgetBytes      = 4294967296ull;
@@ -195,7 +196,7 @@ TEST(RuntimeLaunch, OlderSetupsKeepAnchoredScreenProbes)
     std::string json;
     std::string error;
     ASSERT_TRUE(EncodeRuntimeLaunchSettings(Fixture(), json, error));
-    for (const char* field : {"\"probeMode\":0,", "\"lumenMaxRayIntensity\":10,"})
+    for (const char* field : {"\"probeMode\":0,", "\"anchoredProbeHistoryFrames\":32,", "\"lumenMaxRayIntensity\":10,"})
     {
         const size_t position = json.find(field);
         ASSERT_NE(position, std::string::npos) << field;
@@ -203,27 +204,32 @@ TEST(RuntimeLaunch, OlderSetupsKeepAnchoredScreenProbes)
     }
     RuntimeLaunchSettings loaded;
     loaded.rendering.gi.cone.probeMode            = rc::VoxelGISettings::ScreenProbeMode::Lumen;
+    loaded.rendering.gi.cone.anchoredProbeHistoryFrames = 1u;
     loaded.rendering.gi.cone.lumenMaxRayIntensity = 1.0f;
     ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
     EXPECT_EQ(loaded.rendering.gi.cone.probeMode, rc::VoxelGISettings::ScreenProbeMode::Anchored);
+    EXPECT_EQ(loaded.rendering.gi.cone.anchoredProbeHistoryFrames, 32u);
     EXPECT_EQ(loaded.rendering.gi.cone.lumenMaxRayIntensity, 10.0f);
 }
 
-// Archived setups name GI fields that the 2026-12-03 cleanup removed; they load and the fields are ignored.
+// Loading and saving an archived setup drops its retired GI fields.
 TEST(RuntimeLaunch, OlderSetupsWithRemovedGIFieldsLoad)
 {
     std::string json;
     std::string error;
     ASSERT_TRUE(EncodeRuntimeLaunchSettings(Fixture(), json, error));
-    const std::string field    = "\"worldCacheFeedback\":true,";
-    const size_t      position = json.find(field);
+    const std::string canonical = json;
+    const std::string field     = "\"worldCacheFeedback\":true,";
+    const size_t      position  = json.find(field);
     ASSERT_NE(position, std::string::npos);
-    json.insert(position, "\"radianceCache\":true,\"probePlacement\":1,\"probeNearField\":3,\"probeAdaptive\":0,");
+    json.insert(position, "\"radianceCache\":true,\"probePlacement\":1,\"probeNearField\":3,\"probeAdaptive\":0,"
+                          "\"anchoredSurfaceBounceCache\":true,\"anchoredJunctionPlaneDiagnostic\":true,"
+                          "\"anchoredJunctionStart\":[1,2,3],\"anchoredJunctionEnd\":[4,5,6],");
     RuntimeLaunchSettings loaded;
     ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
     std::string encoded;
     ASSERT_TRUE(EncodeRuntimeLaunchSettings(loaded, encoded, error)) << error;
-    EXPECT_EQ(encoded.find("probePlacement"), std::string::npos);
+    EXPECT_EQ(encoded, canonical);
 }
 
 TEST(RuntimeLaunch, OlderSetupsGiveLightsFullIndirectIntensity)
@@ -502,8 +508,39 @@ TEST(RuntimeCamera, AnimatedCameraKeepsProjectionAndPoseThroughResizeAndNavigati
                     EXPECT_NEAR(movedView[column][row], animatedView[column][row], 0.00001f);
                 }
             }
+            const NavigationCameraState saved = navigation.GetState();
+            ASSERT_TRUE(navigation.SetEyeTarget(Vec3(-2, 4, 1), Vec3(3, 0, -1)));
+            ExpectSameMatrix(navigation.GetCamera().GetProjectionMatrix(), projection);
+            ASSERT_TRUE(navigation.SetEyeTarget(saved.eye, saved.target));
+            ExpectSameMatrix(navigation.GetCamera().GetViewMatrix(), movedView);
+            ExpectSameMatrix(navigation.GetCamera().GetProjectionMatrix(), projection);
         }
     }
+}
+
+TEST(RuntimeCamera, EyeTargetKeepsHeadingAtBothPolesAndRejectsInvalidPositions)
+{
+    NavigationCamera camera;
+    const Vec3       eye(2, 3, 4);
+    ASSERT_TRUE(camera.SetEyeTarget(eye, eye + Vec3(1, 0, -2)));
+    const float heading = camera.GetCamera().GetViewAngles().x;
+    for (float vertical : {-1.0f, 1.0f})
+    {
+        const Vec3 target = eye + Vec3(0, 4 * vertical, 0);
+        ASSERT_TRUE(camera.SetEyeTarget(eye, target));
+        EXPECT_EQ(camera.GetState().target, target);
+        EXPECT_FLOAT_EQ(camera.GetCamera().GetViewAngles().x, heading);
+        const Mat4 view = camera.GetCamera().GetViewMatrix();
+        EXPECT_LT(glm::distance(-Vec3(view[0][2], view[1][2], view[2][2]), Vec3(0, vertical, 0)), 0.00001f);
+    }
+    const uint64_t revision = camera.GetRevision();
+    const Mat4     view     = camera.GetCamera().GetViewMatrix();
+    const float    largest  = std::numeric_limits<float>::max();
+    EXPECT_FALSE(camera.SetEyeTarget(Vec3(0), Vec3(0, 0.0000005f, 0)));
+    EXPECT_FALSE(camera.SetEyeTarget(eye, Vec3(std::numeric_limits<float>::quiet_NaN())));
+    EXPECT_FALSE(camera.SetEyeTarget(Vec3(-largest, 0, 0), Vec3(largest, 0, 0)));
+    EXPECT_EQ(camera.GetRevision(), revision);
+    ExpectSameMatrix(camera.GetCamera().GetViewMatrix(), view);
 }
 
 TEST(RuntimeCamera, AnimatedPoleCameraDoesNotSnapOnTranslation)

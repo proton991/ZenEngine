@@ -1,0 +1,1104 @@
+diff --git a/Data/Shaders/VoxelGI/screen_probe.glsl b/Data/Shaders/VoxelGI/screen_probe.glsl
+index 9df3dc28f85e6bae30b198c5c8af738aed01b360..89a8594c9ebdb0acc4a15a96276591e660078528 100644
+--- a/Data/Shaders/VoxelGI/screen_probe.glsl
++++ b/Data/Shaders/VoxelGI/screen_probe.glsl
+@@ -203,6 +203,25 @@ float ProbeSampleAge(float age, float batches)
+     float mature = float(ProbeMatureBatches());
+     return max(age, batches / mature);
+ }
++#    ifndef SCREEN_PROBE_LUMEN
++// Outlier clipping only suppresses cold-probe spikes; by 16 sample frames a probe has already averaged
++// hundreds of rays and keeping the limit active until 192 frames leaves newly exposed areas too dark.
++float ProbeYoungOutlierStrength(float sampleAge)
++{
++    return 1.0 - smoothstep(4.0, 16.0, sampleAge);
++}
++// Temporal mean-squared error of a probe signal's raw running mean.
++float ProbeMeanNoise(vec4 statistics)
++{
++    return max(max(statistics.w, statistics.y - statistics.x * statistics.x), 0.0) / ProbeHistoryWindow(statistics.z);
++}
++// Squared coefficient of variation of a probe signal's mean: near 1 for a single-lane spike, small once
++// several lanes observe a consistent bright source.
++float ProbeMeanNoiseRatio(vec4 statistics, float meanNoise)
++{
++    return statistics.x > 0.0 ? meanNoise / max(statistics.x * statistics.x, 1e-20) : 1.0;
++}
++#    endif
+ // A young probe without coplanar support may exceed its brightest adjacent probe by this factor.
+ const float kIsolatedProbeSlack = 2.0;
+ // Limit a young estimate only when three independently weighted groups of taps support the comparison.
+@@ -284,6 +303,31 @@ vec2 ProbeProject(vec3 position, mat4 matrix)
+     vec4 clip = matrix * vec4(position, 1);
+     return clip.w > 0.0 ? (clip.xy / clip.w * .5 + .5) * vec2(hybrid.resolution.xy) : vec2(-1e8);
+ }
++#    ifndef SCREEN_PROBE_LUMEN
++// Screen-space pixel velocity (dPixel / dWorld) of a unit world-space direction at a projected clip point.
++vec2 ProbeProjectDirection(vec4 clip, vec3 direction)
++{
++    vec4 dClip = screenProbe.projectionView * vec4(direction, 0.0);
++    return (dClip.xy * clip.w - clip.xy * dClip.w) / (clip.w * clip.w) * (.5 * vec2(hybrid.resolution.xy));
++}
++// World-space distance spanned by one probe spacing along an in-plane direction, capped at 10:1 foreshortening.
++float ProbeDirectionSpacing(vec4 clip, vec3 normal, vec3 direction)
++{
++    float spacing = 0.0;
++    if (clip.w > 0.0)
++    {
++        vec3  ortho        = cross(normal, direction);
++        float orthoLength2 = dot(ortho, ortho);
++        float orthoPixels  = orthoLength2 > 1e-4 ? length(ProbeProjectDirection(clip, ortho * inversesqrt(orthoLength2))) : 0.0;
++        float dirPixels    = max(length(ProbeProjectDirection(clip, direction)), .1 * orthoPixels);
++        if (dirPixels > 1e-6)
++        {
++            spacing = float(screenProbe.spacing) / dirPixels;
++        }
++    }
++    return spacing;
++}
++#    endif
+ // Average the projected cosine over a finite guide footprint. A lamp at the
+ // horizon can illuminate a patch above it, even when its center has zero cosine.
+ float ProbeLightProjection(float cosine)
+@@ -363,26 +407,28 @@ vec4 ProbeNearSurface(uint index)
+ // closely the point it was received from lines up with this probe. The nearer of the two probes' surfaces stands for
+ // that point (Lumen clamps the neighbour's hit distance to its own), and only the separation toward it moves the point
+ // off the line, so neighbours along a junction stay while those across the shading next to it drop out.
+-float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest)
++float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest, float minimumReach)
+ {
+     vec4  surface = neighborNearest.w > 0.0 && (nearest.w <= 0.0 || neighborNearest.w < nearest.w) ? neighborNearest : nearest;
+     float weight  = 1.0;
+     if (surface.w > 0.0)
+     {
+         float across = abs(dot(neighborPosition - position, surface.xyz));
+-        weight       = 1.0 - clamp(atan(across, surface.w) / kProbeFilterMaxHitAngle, 0.0, 1.0);
++        weight       = 1.0 - clamp(atan(across, max(surface.w, minimumReach)) / kProbeFilterMaxHitAngle, 0.0, 1.0);
+     }
+     return weight;
+ }
+-// The filters apply the angle test while a probe is young: then its own few samples weigh little against its
+-// neighbours, and those across a junction brightened it until it settled, as after a re-placement while moving.
+-// A settled probe's own history outweighs its neighbours. Limiting them as well removed the light they average
+-// at a junction, and the probe's noise then wandered there as slow shadows on a still camera. The test also
+-// phases in over the chain's first frames, as Lumen relaxes it on disoccluded probes (bRelaxAngleWeight), whose
+-// few samples need the neighbours, as after a turn. observedFrames is the probe's maturity in frames.
++float ProbeHitAngleWeight(vec3 position, vec4 nearest, vec3 neighborPosition, vec4 neighborNearest)
++{
++    return ProbeHitAngleWeight(position, nearest, neighborPosition, neighborNearest, 0.0);
++}
++// The specular 2D filter applies the angle test while its footprint is widened from 3 x 3 to 7 x 7; the
++// diffuse filter aligns its first pass with the crease tangent and keeps the angle test on at every age.
++// ProbeNearSurface comes from the current frame's G-buffer, so newly uncovered seam probes do not wait for
++// chain age before blocking cross-junction light.
+ float ProbeHitAngleStrength(ScreenProbe probe, float observedFrames)
+ {
+-    return smoothstep(3.0, 8.0, probe.normal.w) * (1.0 - smoothstep(32.0, 192.0, observedFrames));
++    return 1.0 - smoothstep(16.0, 64.0, observedFrames);
+ }
+ // The frames of history a probe's rays build on, which drive the cold ray layout (screen_probe_trace.glsl). The
+ // proposal stores them in the top byte of the first light word; the light indices use the low 24 bits.
+@@ -417,11 +463,12 @@ shared float pastWeights[18];
+ shared vec2  pastOffsets[18];
+ shared float pastSupport;
+ shared float pastWeightSum;
+-void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
++void         ProbeHistoryFootprint(ScreenProbe probe, vec4 nearest, uint lane)
+ {
+     uint  frame = probe.source.x >> 30u;
+     vec2  pixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[frame]);
+     ivec2 tile  = ivec2(floor(pixel / float(screenProbe.spacing)));
++    vec4  clip  = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
+     // How far this probe's chain trusts the taps' junction distances (ProbeContactConfidence).
+     float contactConfidence = ProbeContactConfidence(probe.normal.w);
+     for (uint tap = lane; tap < 18u; tap += SCREEN_REPROJECT_LANES)
+@@ -445,15 +492,20 @@ void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
+                 weight    = tent.x * tent.y * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old);
+                 if (weight > 0.0 && contactConfidence > 0.0)
+                 {
+-                    float reach = PreviousProbeLighting(index, kProbeSource).x;
+-                    if (reach > 0.0)
++                    float oldReach = PreviousProbeLighting(index, kProbeSource).x;
++                    vec4  surface  = nearest;
++                    if (oldReach > 0.0 && (surface.w <= 0.0 || oldReach < surface.w))
+                     {
+-                        uint  packed        = floatBitsToUint(PreviousProbeLighting(index, kProbeSource + 1u).x);
+-                        vec3  towardContact = DecodeGBufferNormal(unpackUnorm2x16(packed));
+-                        float across        = abs(dot(probe.position.xyz - old.position.xyz, towardContact));
+-                        // Repeated relocations can carry bright history into a concavity. Halve its
+-                        // weight for each 1/32 of the contact distance crossed. Motion along the edge keeps it.
+-                        weight *= exp2(-32.0 * contactConfidence * across / reach);
++                        uint packed = floatBitsToUint(PreviousProbeLighting(index, kProbeSource + 1u).x);
++                        surface     = vec4(DecodeGBufferNormal(unpackUnorm2x16(packed)), oldReach);
++                    }
++                    if (surface.w > 0.0)
++                    {
++                        float across       = abs(dot(probe.position.xyz - old.position.xyz, surface.xyz));
++                        float minimumReach = .5 * ProbeDirectionSpacing(clip, probe.normal.xyz, surface.xyz);
++                        // Reject cross-seam relocations symmetrically using the closer contact distance,
++                        // floored at half a probe spacing so sub-tile shifts along a sloping crease keep history.
++                        weight *= exp2(-8.0 * contactConfidence * across / max(surface.w, minimumReach));
+                     }
+                 }
+             }
+@@ -480,6 +532,10 @@ void         ProbeHistoryFootprint(ScreenProbe probe, uint lane)
+     }
+     barrier();
+ }
++void ProbeHistoryFootprint(ScreenProbe probe, uint lane)
++{
++    ProbeHistoryFootprint(probe, vec4(0), lane);
++}
+ // radianceVariance is the error variance of the footprint's value as this probe's prior. The spread of the
+ // taps around their mean also counts a smooth gradient, which the tent-weighted value follows, and each tap's
+ // own sampling noise, which averaging the taps reduces. Count only what a plane through the taps leaves
+diff --git a/Data/Shaders/VoxelGI/screen_probe_filter.glsl b/Data/Shaders/VoxelGI/screen_probe_filter.glsl
+index ab0f95622bd9b57bcf41375a72beb60a97bf0162..360e45e1e4a76da7a89a8613ccebce14537ec6b4 100644
+--- a/Data/Shaders/VoxelGI/screen_probe_filter.glsl
++++ b/Data/Shaders/VoxelGI/screen_probe_filter.glsl
+@@ -16,6 +16,11 @@ layout(std430, set = 1, binding = 99) writeonly buffer ScreenProbeClipped
+     vec4 clippedProbeLighting[];
+ };
+ #endif
++#ifdef PROBE_FILTER_VERTICAL
++// Keep the six directional coefficient sums out of the perpendicular pass's tap-loop registers.
++// Every invocation owns its column, so accumulation needs no inter-lane barriers.
++shared vec4 directionSums[6][64];
++#endif
+ #define PROBE_SIGNALS 2u
+ #define SignalValues  vec2
+ 
+@@ -84,18 +89,21 @@ void main()
+     uint index = ProbeInvocationIndex(64u);
+     if (index < screenProbe.grid.w)
+     {
+-        ScreenProbe probe = probes[index];
+-        vec4        result[4u * PROBE_SIGNALS];
+-        vec4        statistics[PROBE_SIGNALS];
++        ScreenProbe  probe = probes[index];
++        vec4         result[4u * PROBE_SIGNALS];
++        SignalValues centerLuma;
+ #ifdef PROBE_FILTER_VERTICAL
+-        SignalValues gatherNoise;
++        // Brightest nearest probe on any surface, evaluated at this probe's normal (negative: none).
++        SignalValues nearestPeak = SignalValues(-1.0);
+ #endif
+         SignalValues total;
++#ifdef PROBE_FILTER_VERTICAL
++        float age = probe.normal.w;
++#endif
++        SignalValues sampleAge, centerNoise, rawResolved;
+         SignalValues groupLuma[3], groupWeight[3];
+         SignalValues firstOffset = SignalValues(0), secondOffset = SignalValues(0);
+         vec3         offsetIrradiance[PROBE_SIGNALS];
+-        // Brightest nearest probe on any surface, evaluated at this probe's normal (negative: none).
+-        SignalValues nearestPeak = SignalValues(-1.0);
+         for (int group = 0; group < 3; ++group)
+         {
+             groupLuma[group] = groupWeight[group] = SignalValues(0);
+@@ -103,44 +111,87 @@ void main()
+         for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
+         {
+             offsetIrradiance[signal] = vec3(0);
+-            statistics[signal]       = probeLighting[ProbeLightingAddress(index, SignalStatistics(signal))];
++            vec4 raw                 = probeLighting[ProbeLightingAddress(index, SignalStatistics(signal))];
+ #ifdef PROBE_FILTER_VERTICAL
+-            // Gather needs the temporal moments before the spatial filter replaces their mean.
+-            vec4 raw            = statistics[signal];
+-            gatherNoise[signal] = max(raw.w, raw.y - raw.x * raw.x) / ProbeHistoryWindow(raw.z);
++            age = min(age, raw.z);
+ #endif
++            float meanNoise     = ProbeMeanNoise(raw);
++            float noiseRatio    = ProbeMeanNoiseRatio(raw, meanNoise);
++            centerNoise[signal] = meanNoise;
++            rawResolved[signal] = 1.0 - smoothstep(.10, .35, noiseRatio);
++            if (signal == 1u)
++            {
++                // Wait for independent bounce observations before preserving a new lighting edge.
++                rawResolved[signal] *= smoothstep(1.0, 8.0, raw.z);
++            }
+             total[signal]          = max(probeLighting[ProbeLightingAddress(index, signal * 4u + 3u)].w, 1.0);
+-            float centerLuma       = HybridLuminance(ProbeFilterInput(index, signal * 4u + 3u).rgb);
+-            statistics[signal].x   = centerLuma;
++            sampleAge[signal]      = ProbeSampleAge(raw.z, total[signal]);
++            centerLuma[signal]     = HybridLuminance(ProbeFilterInput(index, signal * 4u + 3u).rgb);
+             groupWeight[0][signal] = total[signal];
+-            groupLuma[0][signal]   = centerLuma * total[signal];
++            groupLuma[0][signal]   = centerLuma[signal] * total[signal];
+         }
+ #ifdef PROBE_FILTER_VERTICAL
+-        float age                                                  = min(statistics[0].z, statistics[1].z);
+-        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(gatherNoise.xy, age, 0.0);
++        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(centerNoise.xy, age, 0.0);
+ #endif
+         for (uint item = 0u; item < 4u * PROBE_SIGNALS; ++item)
+         {
+-            result[item] = ProbeFilterInput(index, item) * total[item / 4u];
++            vec4 contribution = ProbeFilterInput(index, item) * total[item / 4u];
++#ifdef PROBE_FILTER_VERTICAL
++            if (item % 4u < 3u)
++            {
++                directionSums[item / 4u * 3u + item % 4u][gl_LocalInvocationIndex] = contribution;
++            }
++            else
++#endif
++            {
++                result[item] = contribution;
++            }
+         }
+         if (screenProbe.control.w != 0.0 && probe.position.w != 0.0)
+         {
+-            ivec2        tile = ivec2(probe.source.yz / screenProbe.spacing);
+-            SignalValues sampleAge;
+-            for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
+-            {
+-                sampleAge[signal] = ProbeSampleAge(statistics[signal].z, total[signal]);
+-            }
++            ivec2        tile          = ivec2(probe.source.yz / screenProbe.spacing);
++            SignalValues centerBatches = total;
+             // Young probes need a wider footprint. Fade outer rings continuously as
+             // samples accumulate instead of changing the image at an age threshold.
+             SignalValues radii = clamp(512.0 * inversesqrt(max(sampleAge, SignalValues(1))), SignalValues(8), SignalValues(192))
+                                / float(screenProbe.spacing);
+-            vec4         nearest       = ProbeNearSurface(index);
+-            float        angleStrength = ProbeHitAngleStrength(probe, min(statistics[0].z, statistics[1].z));
+-            float        radius        = max(radii.x, radii.y);
+-            SignalValues spread        = .5 * (radii + 1.0) * (radii + 1.0);
+-            float        coldSky       = 1.0 - smoothstep(1.5, 8.0, sampleAge.x);
+-            float        skyFalloff    = mix(.5, .10, coldSky);
++            vec4         nearest      = ProbeNearSurface(index);
++            vec2         axis         = vec2(1.0, 0.0);
++            float        minimumReach = 0.0;
++            if (nearest.w > 0.0)
++            {
++                vec4  clip    = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
++                vec3  crease  = cross(probe.normal.xyz, nearest.xyz);
++                float length2 = dot(crease, crease);
++                if (clip.w > 0.0 && length2 > 1e-4)
++                {
++                    vec2  tangent       = ProbeProjectDirection(clip, crease * inversesqrt(length2));
++                    float tangentPixels = length(tangent);
++                    if (tangentPixels > 1e-3)
++                    {
++                        axis = tangent / tangentPixels;
++#ifndef PROBE_FILTER_VERTICAL
++                        // Allow the discrete tangent to stray by a tile along a sloping crease.
++                        // The perpendicular pass uses the true contact distance at every depth.
++                        float perpPixels       = max(length(ProbeProjectDirection(clip, nearest.xyz)), .1 * tangentPixels);
++                        float perpSpacing      = float(screenProbe.spacing) / perpPixels;
++                        minimumReach           = 1.25 * perpSpacing;
++                        float creaseConstraint = 1.0 - smoothstep(1.5, 4.0, nearest.w / perpSpacing);
++                        radii                  = max(radii, SignalValues(4.0 * creaseConstraint));
++#endif
++                    }
++                }
++            }
++#ifdef PROBE_FILTER_VERTICAL
++            vec2 filterAxis = vec2(-axis.y, axis.x);
++#else
++            vec2 filterAxis = axis;
++#endif
++            vec2         stepDir    = filterAxis / max(abs(filterAxis.x), abs(filterAxis.y));
++            float        radius     = max(radii.x, radii.y);
++            SignalValues spread     = .5 * (radii + 1.0) * (radii + 1.0);
++            float        coldSky    = 1.0 - smoothstep(1.5, 8.0, sampleAge.x);
++            float        skyFalloff = mix(.5, .10, coldSky);
+             // Each signal's taps follow its own radius; a sparse stride spreads the outer ones (ProbeFilterSupport).
+             uint support[PROBE_SIGNALS];
+             uint combined = 0u;
+@@ -158,11 +209,16 @@ void main()
+                 {
+                     continue;
+                 }
+-#ifdef PROBE_FILTER_VERTICAL
+-                ivec2 neighbor = tile + ivec2(0, offset);
+-#else
+-                ivec2 neighbor = tile + ivec2(offset, 0);
+-#endif
++                ivec2 stepTile  = ivec2(round(stepDir * float(offset)));
++                vec2  stepTiles = vec2(stepTile);
++                float dist2     = dot(stepTiles, stepTiles);
++                float dist      = sqrt(dist2);
++                if (dist >= radius + 1.0)
++                {
++                    continue;
++                }
++                float axisOffset = dot(stepTiles, filterAxis);
++                ivec2 neighbor   = tile + stepTile;
+                 if (all(greaterThanEqual(neighbor, ivec2(0))) && all(lessThan(neighbor, ivec2(screenProbe.grid.xy))))
+                 {
+                     uint base = uint(neighbor.x) + uint(neighbor.y) * screenProbe.grid.x;
+@@ -174,12 +230,13 @@ void main()
+                         {
+                             continue;
+                         }
++#ifdef PROBE_FILTER_VERTICAL
+                         if (abs(offset) <= 2 && other != index && adjacent.position.w != 0.0)
+                         {
+                             vec3 delta = ProbeNormalOffset(adjacent.normal.xyz, probe.normal.xyz);
+                             for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
+                             {
+-                                if (statistics[signal].z >= 192.0 || (support[signal] & bit) == 0u)
++                                if (sampleAge[signal] >= 16.0 || (support[signal] & bit) == 0u)
+                                 {
+                                     continue;
+                                 }
+@@ -191,20 +248,19 @@ void main()
+                                 nearestPeak[signal] = max(nearestPeak[signal], HybridLuminance(max(level, vec3(0))));
+                             }
+                         }
+-                        float spatial = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, adjacent)
+-                                      * float(other != index && probe.source.w == adjacent.source.w);
++#endif
++                        bool  sameAnchor = all(equal(adjacent.position.xyz, probe.position.xyz));
++                        float spatial    = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, adjacent)
++                                         * float(other != index && !sameAnchor && probe.source.w == adjacent.source.w);
+                         if (spatial > 0.0)
+                         {
+-                            spatial *= mix(1.0,
+-                                           ProbeHitAngleWeight(probe.position.xyz, nearest, adjacent.position.xyz,
+-                                                               ProbeNearSurface(other)),
+-                                           angleStrength);
++                            spatial *= ProbeHitAngleWeight(probe.position.xyz, nearest, adjacent.position.xyz,
++                                                           ProbeNearSurface(other), minimumReach);
+                         }
+                         if (spatial > 0.0)
+                         {
+                             for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
+                             {
+-
+                                 if ((support[signal] & bit) == 0u)
+                                 {
+                                     continue;
+@@ -219,11 +275,9 @@ void main()
+                                 {
+                                     value[3][channel] += dot(value[channel].yzw, delta);
+                                 }
+-                                vec4  a          = statistics[signal];
+                                 vec4  b          = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
+-                                float variance   = max(a.w, a.y - a.x * a.x) / ProbeHistoryWindow(a.z)
+-                                                 + max(b.w, b.y - b.x * b.x) / ProbeHistoryWindow(b.z);
+-                                float difference = dot(value[3].rgb, vec3(.2126, .7152, .0722)) - a.x;
++                                float variance   = centerNoise[signal] + ProbeMeanNoise(b);
++                                float difference = dot(value[3].rgb, vec3(.2126, .7152, .0722)) - centerLuma[signal];
+                                 // A fresh probe has few rays; a stable neighbor can have
+                                 // thousands. Preserve resolved lighting edges while using that
+                                 // mature history to repair uncertain newly exposed receivers.
+@@ -234,31 +288,42 @@ void main()
+                                 float batches = probeLighting[ProbeLightingAddress(other, signal * 4u + 3u)].w;
+                                 float confidence =
+                                     clamp((min(sampleAge[signal], ProbeSampleAge(b.z, batches)) - 4.0) / 28.0, 0.0, 1.0);
++                                confidence = max(confidence, rawResolved[signal]);
+                                 if (signal == 0u)
+                                 {
+                                     confidence = max(confidence, coldSky);
+                                 }
++                                // Cap how strongly a mature neighbor outweighs a young center probe across a gradient.
++                                float neighborBatches = min(max(batches, 1.0), 4.0 * centerBatches[signal]);
+                                 float edge   = mix(1.0, exp(-difference * difference / max(8.0 * variance, 1e-12)), confidence);
+-                                float kernel = exp(-float(offset * offset) / spread[signal])
+-                                             * clamp(radii[signal] + 1.0 - float(abs(offset)), 0.0, 1.0);
+-                                float weight = spatial * kernel * max(batches, 1.0) * edge;
++                                float kernel = exp(-dist2 / spread[signal]) * clamp(radii[signal] + 1.0 - dist, 0.0, 1.0);
++                                float weight = spatial * kernel * neighborBatches * edge;
+                                 // Environment-importance rays resolve local sky visibility even at
+                                 // disocclusion. Keep their repair footprint close to the receiver.
+                                 if (signal == 0u)
+                                 {
+-                                    weight *= exp(-skyFalloff * float(offset * offset));
++                                    weight *= exp(-skyFalloff * dist2);
+                                 }
+-                                firstOffset[signal]      += float(offset) * weight;
+-                                secondOffset[signal]     += float(offset * offset) * weight;
+-                                offsetIrradiance[signal] += float(offset) * weight * value[3].rgb;
++                                firstOffset[signal]      += axisOffset * weight;
++                                secondOffset[signal]     += axisOffset * axisOffset * weight;
++                                offsetIrradiance[signal] += axisOffset * weight * value[3].rgb;
+                                 for (uint item = 0u; item < 4u; ++item)
+                                 {
+-                                    result[signal * 4u + item] += value[item] * weight;
++#ifdef PROBE_FILTER_VERTICAL
++                                    if (item < 3u)
++                                    {
++                                        directionSums[signal * 3u + item][gl_LocalInvocationIndex] += value[item] * weight;
++                                    }
++                                    else
++#endif
++                                    {
++                                        result[signal * 4u + item] += value[item] * weight;
++                                    }
+                                 }
+                                 int  ordinal                = sign(offset) * bitCount(support[signal] & (bit - 1u));
+                                 uint group                  = uint(ordinal + 24) % 3u;
+                                 groupWeight[group][signal] += weight;
+-                                groupLuma[group][signal]   += (difference + a.x) * weight;
++                                groupLuma[group][signal]   += (difference + centerLuma[signal]) * weight;
+                                 total[signal]              += weight;
+                             }
+                         }
+@@ -283,7 +348,7 @@ void main()
+             vec3 w           = vec3(groupWeight[0][signal], groupWeight[1][signal], groupWeight[2][signal]);
+             vec3 luma        = vec3(groupLuma[0][signal], groupLuma[1][signal], groupLuma[2][signal]);
+ #ifdef PROBE_FILTER_VERTICAL
+-            float young = 1.0 - smoothstep(32.0, 192.0, statistics[signal].z);
++            float young = ProbeYoungOutlierStrength(sampleAge[signal]);
+ #else
+             // Only the vertical pass limits young estimates, so that one pass can hand the removed
+             // light to the neighbours. Limiting both passes also lost twice the light.
+@@ -291,17 +356,30 @@ void main()
+ #endif
+             scale[signal] =
+                 ProbeSpatialOutlierScale(luma, w, total[signal], HybridLuminance(result[item].rgb) / total[signal], young);
++#ifdef PROBE_FILTER_VERTICAL
+             // The interleaved test needs coplanar support, which a probe on a narrow face or thin
+             // detail lacks: its one-frame estimate would otherwise reach the screen unfiltered.
+-            // Use adjacent probes as a ceiling while the isolated receiver is new.
+-            float isolated = young;
+-            if (isolated > 0.0 && nearestPeak[signal] >= 0.0 && min(min(w.x, w.y), w.z) <= .05 * total[signal])
++            // Limit only cold, high-variance probes against adjacent neighbours so bright local
++            // features resolved across several lanes are not darkened by dark surrounding geometry.
++            if (young > 0.0 && nearestPeak[signal] >= 0.0 && min(min(w.x, w.y), w.z) <= .05 * total[signal])
+             {
++                vec4  raw     = probeLighting[ProbeLightingAddress(index, SignalStatistics(signal))];
++                float spiky   = raw.x > 0.0 ? smoothstep(.25, .75, ProbeMeanNoiseRatio(raw, centerNoise[signal])) : 0.0;
+                 float level   = HybridLuminance(result[item].rgb) / total[signal];
+                 float limit   = kIsolatedProbeSlack * nearestPeak[signal];
+-                scale[signal] = min(scale[signal], mix(1.0, clamp(limit / max(level, 1e-20), 0.0, 1.0), isolated));
++                scale[signal] = min(scale[signal], mix(1.0, clamp(limit / max(level, 1e-20), 0.0, 1.0), young * spiky));
++            }
++#endif
++        }
++#ifdef PROBE_FILTER_VERTICAL
++        for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
++        {
++            for (uint channel = 0u; channel < 3u; ++channel)
++            {
++                result[signal * 4u + channel] = directionSums[signal * 3u + channel][gl_LocalInvocationIndex];
+             }
+         }
++#endif
+         vec4 kept[4u * PROBE_SIGNALS];
+         ProbeFilterFinish(result, scale, total, probe.normal.xyz, kept);
+ #ifdef PROBE_FILTER_VERTICAL
+diff --git a/Data/Shaders/VoxelGI/screen_probe_history.glsl b/Data/Shaders/VoxelGI/screen_probe_history.glsl
+index 3b167578710dd9ae10dd700af5b373730e546c89..8354f84cfc10f5ed50164b8bfd6dc8ca2d39a47d 100644
+--- a/Data/Shaders/VoxelGI/screen_probe_history.glsl
++++ b/Data/Shaders/VoxelGI/screen_probe_history.glsl
+@@ -225,10 +225,11 @@ void LoadPixelHistory(ivec2                   pixel,
+             return;
+         }
+     }
+-    ivec2 base     = ivec2(floor(previousPixel));
+-    vec2  fraction = fract(previousPixel);
+-    float support  = 0.0;
+-    bool  complete = !stationary;
++    ivec2 base      = ivec2(floor(previousPixel));
++    vec2  fraction  = fract(previousPixel);
++    float support   = 0.0;
++    vec2  tapMoment = vec2(0);
++    bool  complete  = !stationary;
+     for (int tap = 0; tap < (stationary ? 1 : 4); ++tap)
+     {
+         ivec2 offset = ivec2(tap & 1, tap >> 1);
+@@ -249,9 +250,10 @@ void LoadPixelHistory(ivec2                   pixel,
+         complete = complete && valid;
+         if (valid && weight > 0.0)
+         {
+-            sky     += weight * texelFetch(previousSky, p, 0);
+-            bounce  += weight * texelFetch(previousBounce, p, 0);
+-            support += weight;
++            sky       += weight * texelFetch(previousSky, p, 0);
++            bounce    += weight * texelFetch(previousBounce, p, 0);
++            support   += weight;
++            tapMoment += weight * vec2(offset);
+         }
+     }
+     if (complete && PixelHistoryCubicValid(base, extent, guide))
+@@ -264,6 +266,29 @@ void LoadPixelHistory(ivec2                   pixel,
+     {
+         sky    /= support;
+         bounce /= support;
++        // Repeated bilinear fallback at a geometry edge transports the brighter interior
++        // into its contact line. Limit feedback when the cubic footprint lost its surface.
++        if (!stationary)
++        {
++            // Renormalized taps near a silhouette sample the interior side of the pixel.
++            // Extrapolate its local slope back to the requested subpixel position before
++            // reusing it. An edge with no second same-surface sample starts with less history.
++            vec2  shift    = tapMoment / support - fraction;
++            bool  alongX   = abs(shift.x) > abs(shift.y);
++            float distance = alongX ? shift.x : shift.y;
++            if (abs(distance) > .01)
++            {
++                ivec2 nearPixel = base + ivec2(round(tapMoment / support));
++                ivec2 farPixel  = nearPixel + (alongX ? ivec2(int(sign(distance)), 0) : ivec2(0, int(sign(distance))));
++                if (PixelHistoryTapValid(nearPixel, extent, guide) && PixelHistoryTapValid(farPixel, extent, guide))
++                {
++                    vec3 slope = texelFetch(previousBounce, farPixel, 0).rgb - texelFetch(previousBounce, nearPixel, 0).rgb;
++                    bounce.rgb = max(bounce.rgb - abs(distance) * slope, vec3(0));
++                }
++            }
++            sky.w    = min(sky.w, support);
++            bounce.w = min(bounce.w, support);
++        }
+     }
+     else
+     {
+@@ -319,14 +344,15 @@ vec3 ClampPixelHistory(vec3 history, vec3 current, float difference, float toler
+ 
+ void main()
+ {
+-    ivec2                   pixel  = ivec2(gl_GlobalInvocationID.xy);
+-    ivec2                   extent = imageSize(outputSky);
+-    bool                    inView = PixelHistoryInView(pixel, extent);
+-    ivec2                   p      = min(pixel, extent - 1);
+-    vec3                    sky    = PixelResidualSky(p);
+-    vec3                    bounce = texelFetch(inputBounce, p, 0).rgb;
+-    vec2                    age    = vec2(0);
+-    PackedProbeHistoryGuide packed = PackedProbeHistoryGuide(0u, 0u, 0u);
++    ivec2                   pixel          = ivec2(gl_GlobalInvocationID.xy);
++    ivec2                   extent         = imageSize(outputSky);
++    bool                    inView         = PixelHistoryInView(pixel, extent);
++    ivec2                   p              = min(pixel, extent - 1);
++    vec3                    sky            = PixelResidualSky(p);
++    vec4                    gatheredBounce = texelFetch(inputBounce, p, 0);
++    vec3                    bounce         = gatheredBounce.rgb;
++    vec2                    age            = vec2(0);
++    PackedProbeHistoryGuide packed         = PackedProbeHistoryGuide(0u, 0u, 0u);
+     vec4                    oldSky = vec4(0), oldBounce = vec4(0);
+     vec2                    current    = vec2(HybridLuminance(sky), HybridLuminance(bounce));
+     vec2                    difference = vec2(0), noise = vec2(0);
+@@ -365,8 +391,18 @@ void main()
+                 if (oldSky.w > 0.0 || oldBounce.w > 0.0)
+                 {
+                     noise      = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy));
+-                    age        = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), vec2(kPixelHistoryLimit));
+                     difference = abs(vec2(HybridLuminance(oldSky.rgb), HybridLuminance(oldBounce.rgb)) - current);
++                    // A stationary, mature footprint has no resampling error. Average its residual
++                    // sampling noise longer only while the new observation agrees with the history.
++                    vec2 limit = vec2(kPixelHistoryLimit);
++                    if (hybrid.resolution.w != 0u && gatheredBounce.w > kPixelHistoryLimit)
++                    {
++                        float stationaryLimit =
++                            clamp(ProbeHistoryWindow(gatheredBounce.w), kPixelHistoryLimit, 2.0 * kPixelHistoryLimit);
++                        limit = mix(limit, vec2(stationaryLimit),
++                                    lessThanEqual(difference, max(3.0 * sqrt(noise), floorTolerance)));
++                    }
++                    age = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), limit);
+                     if (any(bvec2(age.x > 1.0 && difference.x > max(3.0 * sqrt(noise.x), floorTolerance.x),
+                                   age.y > 1.0 && difference.y > max(3.0 * sqrt(noise.y), floorTolerance.y))))
+                     {
+diff --git a/Data/Shaders/VoxelGI/screen_probe_integrate.glsl b/Data/Shaders/VoxelGI/screen_probe_integrate.glsl
+index a038e2a69bb058a5e52e154b994b098035479e72..b4e86f4fc1746b010f55b4147818b4c504865511 100644
+--- a/Data/Shaders/VoxelGI/screen_probe_integrate.glsl
++++ b/Data/Shaders/VoxelGI/screen_probe_integrate.glsl
+@@ -173,7 +173,7 @@ void main()
+         bool relocated = history && any(notEqual(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
+         if (relocated)
+         {
+-            ProbeHistoryFootprint(probe, lane);
++            ProbeHistoryFootprint(probe, nearest, lane);
+             history = pastWeightSum > 1e-4;
+         }
+         barrier();
+diff --git a/Data/Shaders/VoxelGI/screen_probe_place.comp b/Data/Shaders/VoxelGI/screen_probe_place.comp
+index 5fc62de21b5de13978ab8d8cca80af8d9641b57a..e245fff4a7f0d4b7a9e5b7253d98e4416ef9757f 100644
+--- a/Data/Shaders/VoxelGI/screen_probe_place.comp
++++ b/Data/Shaders/VoxelGI/screen_probe_place.comp
+@@ -32,14 +32,17 @@ void               ProbeLoadBaseSupport(uint firstTile, uint lane)
+         supportPixels[lane] = ProbeProject(base.position.xyz, screenProbe.projectionView);
+     }
+ }
+-float ProbeBaseSupport(ScreenProbe candidate, uint owner)
++float ProbeBaseSupport(ScreenProbe candidate, uint owner, out float creaseDeficit)
+ {
+     // The base probes have already reprojected their world anchors. Measure the
+     // weight and centroid of their actual footprint at this receiver. On a fully
+     // covered regular grid the tent weights sum to one and its centroid is zero.
+-    vec2  receiver = vec2(candidate.source.yz) + .5;
+-    float support  = 0.0;
+-    vec2  moment   = vec2(0);
++    vec2  receiver     = vec2(candidate.source.yz) + .5;
++    float support      = 0.0;
++    vec2  moment       = vec2(0);
++    float pointSupport = 0.0;
++    vec4  nearest      = vec4(0, 0, 0, 1e20);
++    uint  nearestBase  = 0u;
+     for (uint i = owner * 9u; i < (owner + 1u) * 9u; ++i)
+     {
+         ScreenProbe base = supportBases[i];
+@@ -50,6 +53,58 @@ float ProbeBaseSupport(ScreenProbe candidate, uint owner)
+             float weight  = tent.x * tent.y * ProbePlaneWeight(candidate.position.xyz, candidate.normal.xyz, base);
+             support      += weight;
+             moment       += weight * offset;
++            pointSupport  = max(pointSupport, weight * max(1.0 - 2.0 * length(offset), 0.0));
++        }
++        if (base.position.w != 0.0)
++        {
++            vec3  delta   = base.position.xyz - candidate.position.xyz;
++            float cosine  = dot(base.normal.xyz, candidate.normal.xyz);
++            vec3  tangent = base.normal.xyz - cosine * candidate.normal.xyz;
++            float slope2  = dot(tangent, tangent);
++            float gap     = -dot(delta, base.normal.xyz);
++            if (slope2 > .25 && gap > 0.0 && dot(delta, candidate.normal.xyz) > 0.0)
++            {
++                vec3  toCrease  = -tangent * (gap / slope2);
++                float distance2 = dot(toCrease, toCrease);
++                if (distance2 < nearest.w)
++                {
++                    nearest     = vec4(toCrease, distance2);
++                    nearestBase = i;
++                }
++            }
++        }
++    }
++    creaseDeficit = 0.0;
++    if (nearest.w < 1e20)
++    {
++        vec3 junction = candidate.position.xyz + nearest.xyz;
++        vec4 clip     = screenProbe.projectionView * vec4(junction, 1.0);
++        if (clip.w > 0.0)
++        {
++            vec2  junctionPixel = (.5 * clip.xy / clip.w + .5) * vec2(hybrid.resolution.xy);
++            float reach         = length(junctionPixel - receiver) / float(screenProbe.spacing);
++            if (reach < .5)
++            {
++                // Confirm the finite adjacent face just across the projected intersection. An
++                // arbitrarily close contact still qualifies even when its nearest base is a tile away.
++                ScreenProbe adjacent = supportBases[nearestBase];
++                vec2        along    = ProbeProjectDirection(clip, cross(candidate.normal.xyz, adjacent.normal.xyz));
++                float       l2       = dot(along, along);
++                if (l2 > 1e-8)
++                {
++                    vec2 across  = vec2(-along.y, along.x) * inversesqrt(l2);
++                    across      *= sign(dot(across, supportPixels[nearestBase] - junctionPixel));
++                    ivec2 p      = ivec2(floor(junctionPixel + 1.5 * across));
++                    if (HybridInView(p) && texelFetch(receiverSurface, p, 0).g == adjacent.source.w)
++                    {
++                        vec3 position = HybridPosition(p);
++                        if (ProbePlaneAgreement(position, HybridGeometricNormal(p), junction, adjacent.normal.xyz) > .5)
++                        {
++                            creaseDeficit = (1.0 - smoothstep(0.0, .5, reach)) * (1.0 - pointSupport);
++                        }
++                    }
++                }
++            }
+         }
+     }
+     vec2 displacement = abs(moment) / max(support, 1e-20);
+@@ -62,7 +117,7 @@ shared ScreenProbe candidates[64];
+ shared float       deficits[64];
+ shared float       gains[64];
+ shared uint        winners[64];
+-ScreenProbe        ProbeAdaptiveReceiver(uint tile)
++ScreenProbe        ProbeAdaptiveReceiver(uint tile, out bool creaseReceiver)
+ {
+     uint lane = gl_LocalInvocationID.x;
+     ProbeLoadBaseSupport(tile, lane);
+@@ -85,9 +140,12 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
+             candidate = ProbeReceiver(ivec2(pixel));
+         }
+     }
+-    candidates[lane] = candidate;
+-    deficits[lane] =
+-        candidate.position.w != 0.0 ? clamp(1.0 - ProbeBaseSupport(candidate, lane / candidatesPerTile), 0.0, 1.0) : 0.0;
++    candidates[lane]    = candidate;
++    float creaseDeficit = 0.0;
++    deficits[lane]      = candidate.position.w != 0.0
++                            ? clamp(1.0 - ProbeBaseSupport(candidate, lane / candidatesPerTile, creaseDeficit), 0.0, 1.0)
++                            : 0.0;
++    deficits[lane]      = max(deficits[lane], creaseDeficit);
+     barrier();
+     float gain = 0.0;
+     if (lane < count && deficits[lane] > .1)
+@@ -104,7 +162,9 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
+             }
+         }
+     }
+-    gains[lane]   = gain;
++    // A crease needs a sample on the contact even when the ordinary coplanar footprint
++    // would favour the middle of the face. Once a base probe covers it, use this slot elsewhere.
++    gains[lane]   = mix(gain, float(count), creaseDeficit);
+     winners[lane] = lane;
+     barrier();
+     for (uint stride = 32u; stride != 0u; stride /= 2u)
+@@ -116,6 +176,9 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
+         }
+         barrier();
+     }
++    deficits[lane] = creaseDeficit;
++    barrier();
++    creaseReceiver        = deficits[winners[0]] > .5;
+     candidate             = candidates[winners[0]];
+     candidate.position.w *= float(gains[0] > 0.0);
+     return candidate;
+@@ -125,10 +188,11 @@ void main()
+     uint index = kAdaptive ? ProbeGroupIndex() + screenProbe.grid.z : ProbeInvocationIndex(64u);
+     if (index < (kAdaptive ? screenProbe.grid.w : screenProbe.grid.z))
+     {
+-        uint        tile   = ProbeBaseTile(index);
+-        ivec2       center = ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x) * screenProbe.spacing
+-                                   + (screenProbe.spacing / 2u));
+-        ScreenProbe probe  = kAdaptive ? ProbeAdaptiveReceiver(tile) : ProbeReceiver(center);
++        uint        tile           = ProbeBaseTile(index);
++        ivec2       center         = ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x) * screenProbe.spacing
++                                           + (screenProbe.spacing / 2u));
++        bool        creaseReceiver = false;
++        ScreenProbe probe          = kAdaptive ? ProbeAdaptiveReceiver(tile, creaseReceiver) : ProbeReceiver(center);
+         if (kAdaptive && gl_LocalInvocationID.x != 0u)
+         {
+             return;
+@@ -200,24 +264,20 @@ void main()
+                 float       distanceSquared = dot(displacement, displacement);
+                 // When an anchor travels farther than one probe spacing, it stays (up to about 1.4 spacings of drift) only
+                 // while the tile's current receiver lies on its plane. Large walls and floors then keep their probes and
+-                // histories through fast motion: re-placing every fast anchor left the probes at a junction too young,
+-                // and the junction too bright until the camera stopped. On a thin surface the receiver leaves the
+-                // anchor's plane and is used at once; keeping that drifted position until the first held frame switched
+-                // the gather footprint just after landing. A turn moves anchors by more than eight spacings a frame:
+-                // kept anchors then all re-centred on the landing frame, which flickered, so they re-place at once.
++                // histories through fast motion, including close-up forward/backward motion past eight spacings per frame.
++                // Once stationary, keep a coplanar anchor already held by this slot within the fast-motion drift bound
++                // instead of re-centring it onto the tile centre or uprooting it when motion drops to zero.
+                 vec2 previousPixel = ProbeProject(old.position.xyz, screenProbe.previousProjectionViews[probe.source.x >> 30u]);
+                 vec2 motion        = pixel - previousPixel;
+                 float motionSquared = dot(motion, motion);
+                 bool  fast          = motionSquared > float(screenProbe.spacing * screenProbe.spacing);
++                bool  stationary    = motionSquared < 1e-4;
+                 bool  coplanar      = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) > .5;
+-                bool  turning       = motionSquared > 64.0 * float(screenProbe.spacing * screenProbe.spacing);
+-                // Returning every displaced anchor to its tile centre on the first stationary frame makes a
+-                // junction's whole gather footprint change at once. Spread those moves over eight sampling frames.
+-                bool  recenterSlot = (HybridHash(index) & 7u) == (hybrid.sampling.x & 7u);
+-                bool  recenter     = coplanar && (turning || (recenterSlot && motionSquared < 1e-4 && distanceSquared >= 1.0));
+-                float drift        = fast ? 2.0 : .5625;
+-                if (distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing) && !recenter
+-                    && (!fast || coplanar))
++                bool  keepDrifted   = !kAdaptive && stationary && coplanar && probe.source.x == index;
++                // Adaptive placement fills a measured hole in base coverage. Retain its world anchor
++                // only within half a spacing of the selected receiver, even during fast motion.
++                float drift = kAdaptive ? (creaseReceiver ? .015625 : .25) : (fast || keepDrifted ? 2.0 : .5625);
++                if (distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing) && (!fast || coplanar))
+                 {
+                     probe.position = old.position;
+                     probe.normal   = vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0));
+@@ -226,7 +286,7 @@ void main()
+                 {
+                     // When the anchored sample leaves this tile, initialize its replacement
+                     // from compatible nearby lighting instead of a single noisy frame.
+-                    probe.normal.w = min(old.normal.w + 1.0, recenter ? 256.0 : 64.0);
++                    probe.normal.w = min(old.normal.w + 1.0, 64.0);
+                 }
+             }
+         }
+diff --git a/Data/Shaders/VoxelGI/screen_probe_prefilter.glsl b/Data/Shaders/VoxelGI/screen_probe_prefilter.glsl
+index fc6407ad1582ecb70cc6c7abe512c79646a5bb98..bba2ed4f2498e9478743269f5fc9705f98f0fc7a 100644
+--- a/Data/Shaders/VoxelGI/screen_probe_prefilter.glsl
++++ b/Data/Shaders/VoxelGI/screen_probe_prefilter.glsl
+@@ -11,10 +11,9 @@
+ #endif
+ layout(local_size_x = 64) in;
+ // Each sample's radiance atlas cell and its inverse PDF (zero below the probe's horizon).
+-shared uint  sampleCells[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
+-shared float sampleWeights[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
+-shared vec4  radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
+-shared float densities[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
++shared uint sampleCells[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
++shared vec4 sampleDirections[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
++shared vec4 radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
+ #include "stochastic_half.glsl"
+ void main()
+ {
+@@ -50,23 +49,12 @@ void main()
+             bool sky      = blueDensity.y < 0.0;
+             vec3 incoming = vec3(rg, blueDensity.x);
+ #endif
+-            float nl                   = max(dot(probe.normal.xyz, ray.xyz), 0.0);
+-            sampleCells[sampleIndex]   = ProbeOctBin(ray.xyz);
+-            sampleWeights[sampleIndex] = nl > 0.0 ? 1.0 / ray.w : 0.0;
+-            radiance[sampleIndex]      = vec4(incoming * (sky ? 1.0 : hitGain), float(sky));
+-            densities[sampleIndex]     = nl / ray.w;
++            float nl                      = max(dot(probe.normal.xyz, ray.xyz), 0.0);
++            sampleCells[sampleIndex]      = ProbeOctBin(ray.xyz);
++            sampleDirections[sampleIndex] = vec4(ray.xyz, nl > 0.0 ? 1.0 / ray.w : 0.0);
++            radiance[sampleIndex]         = vec4(incoming * (sky ? 1.0 : hitGain), float(sky));
+         }
+         barrier();
+-        // The cosine-weighted mean radiance of this frame's samples, the probe's irradiance over pi. It stands
+-        // in for atlas cells that have no samples yet.
+-        vec4  meanRadiance = vec4(0);
+-        float meanWeight   = 0.0;
+-        for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
+-        {
+-            meanRadiance += radiance[sampleIndex] * densities[sampleIndex];
+-            meanWeight   += densities[sampleIndex];
+-        }
+-        meanRadiance /= max(meanWeight, 1e-20);
+         // The radiance atlas: the 64 cells of the octahedral direction map that the proposal CDF also bins
+         // (ProbeOctBin), one per lane. The cells above the probe's horizon keep their mean incoming radiance and
+         // sky share as history, in place of the sharpest reflection level. Probe rays are drawn for the
+@@ -85,7 +73,7 @@ void main()
+             {
+                 if (sampleCells[sampleIndex] == cell)
+                 {
+-                    float inverse  = sampleWeights[sampleIndex];
++                    float inverse  = sampleDirections[sampleIndex].w;
+                     sum           += radiance[sampleIndex] * inverse;
+                     weight        += inverse;
+                 }
+@@ -108,13 +96,26 @@ void main()
+                 current     += history * prior;
+                 totalWeight += prior;
+             }
+-            // Until a cell has one expected frame of weight, the missing weight takes the probe's mean radiance.
+-            // A cell sampled at or above its expected weight keeps its ratio, which cannot exceed its brightest
+-            // sample.
+-            float missing  = max(1.0 - totalWeight, 0.0);
+-            current       += meanRadiance * missing;
+-            totalWeight   += missing;
+-            vec4 value     = clamp(current / max(totalWeight, 1e-20), vec4(0), vec4(65504, 65504, 65504, 1));
++            // Fill only the unsampled fraction of an upper cell. Use nearby directions
++            // first, with a weak cosine-hemisphere prior for cells far from every ray.
++            float missing = max(1.0 - totalWeight, 0.0);
++            if (upper && missing > 0.0)
++            {
++                vec4  sumRadiance = vec4(0);
++                float sumWeight   = 0.0;
++                for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
++                {
++                    vec4  direction      = sampleDirections[sampleIndex];
++                    float cosine         = max(dot(axis, direction.xyz), 0.0);
++                    float prior          = max(dot(probe.normal.xyz, direction.xyz), 0.0) / 16.0;
++                    float angularWeight  = (cosine * cosine + prior) * direction.w;
++                    sumRadiance         += radiance[sampleIndex] * angularWeight;
++                    sumWeight           += angularWeight;
++                }
++                current     += (sumRadiance / max(sumWeight, 1e-20)) * missing;
++                totalWeight += missing;
++            }
++            vec4 value = clamp(current / max(totalWeight, 1e-20), vec4(0), vec4(65504, 65504, 65504, 1));
+             // Cells below the horizon receive few or no rays and are not read as radiance. The specular spatial
+             // filter integrates the reflection levels from the cells above it.
+             uint address               = index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell;
+diff --git a/Data/Shaders/VoxelGI/screen_probe_prior.glsl b/Data/Shaders/VoxelGI/screen_probe_prior.glsl
+index 3af8e8cf124cd070899c93ee1fa8d1446f330481..83f2ec41a4a3b7eadb715a6a9a6fb8c2783af41c 100644
+--- a/Data/Shaders/VoxelGI/screen_probe_prior.glsl
++++ b/Data/Shaders/VoxelGI/screen_probe_prior.glsl
+@@ -14,9 +14,11 @@ void main()
+         ScreenProbe probe   = probes[index];
+         bool        fresh   = probe.source.x == 0xffffffffu;
+         float       missing = fresh ? 1.0 : 0.0;
++        vec4        nearest = vec4(0);
+         if (probe.position.w != 0.0 && !fresh && probe.position.xyz != PreviousProbe(probe.source.x).position.xyz)
+         {
+-            ProbeHistoryFootprint(probe, lane);
++            nearest = ProbeNearSurface(index);
++            ProbeHistoryFootprint(probe, nearest, lane);
+             missing = 1.0 - pastSupport;
+         }
+         if (lane == 0u && probe.position.w != 0.0 && missing > 0.0)
+@@ -40,6 +42,18 @@ void main()
+             }
+             if (warm)
+             {
++                if (fresh)
++                {
++                    nearest = ProbeNearSurface(index);
++                }
++                // A coarse cell averages over the darkening at a concave junction. Near the contact
++                // rely on the probe's own traced bounce, fading the seed in over its sampling footprint.
++                if (nearest.w > 0.0)
++                {
++                    vec4  clip     = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
++                    float spacing  = ProbeDirectionSpacing(clip, probe.normal.xyz, nearest.xyz);
++                    missing       *= smoothstep(1.0, 4.0, nearest.w / max(spacing, 1e-6));
++                }
+                 uint  base    = index * uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS);
+                 vec4  current = probeLighting[base + 7u];
+                 float batches = missing * min(1.0, current.w / 3.0);
+diff --git a/Data/Shaders/VoxelGI/screen_probe_specular_filter.comp b/Data/Shaders/VoxelGI/screen_probe_specular_filter.comp
+index 73ba47c4323917046481193182990dac203b6592..41e58f6a1d8281eb520d230c4fa7c624b5bfa95b 100644
+--- a/Data/Shaders/VoxelGI/screen_probe_specular_filter.comp
++++ b/Data/Shaders/VoxelGI/screen_probe_specular_filter.comp
+@@ -8,10 +8,15 @@ layout(std430, set = 1, binding = 93) writeonly buffer FilteredScreenProbeSpecul
+     uvec2 filteredProbeSpecularData[];
+ };
+ layout(local_size_x = 64) in;
+-// The filtered radiance atlas: each cell's radiance and sky share, and its axis with its solid angle (zero below
+-// the probe's horizon).
+-shared vec4 cellValues[64];
+-shared vec4 cellAxes[64];
++// Each cell in one half of the 8x8 octahedral atlas has an antipode in the other half.
++// Only the member above this probe's horizon contributes to the GGX integral.
++shared vec4 cellValues[32];
++shared vec4 cellAxes[32];
++uint        ProbeHemisphereCell(uint cell)
++{
++    uint x = cell & 7u, y = cell >> 3u;
++    return y < 4u ? cell : x < 4u ? (11u - y) + 8u * (3u - x) : (y - 4u) + 8u * (x - 4u);
++}
+ // The frames a probe has been observed, its maturity (screen_probe_integrate.glsl).
+ float ProbeObservedFrames(uint index)
+ {
+@@ -45,22 +50,19 @@ vec4 ProbeSpecularTexel(ScreenProbe probe, uint texel)
+     float f0   = mix(.04, 1.0, clamp(texelFetch(receiverRoughness, ivec2(probe.source.yz), 0).r, 0.0, 1.0));
+     vec4  sum  = vec4(0);
+     float lobe = 0.0;
+-    for (uint cell = 0u; cell < 64u; ++cell)
++    for (uint cell = 0u; cell < 32u; ++cell)
+     {
+-        vec4 cellAxis = cellAxes[cell];
+-        if (cellAxis.w > 0.0)
+-        {
+-            float nl           = max(dot(n, cellAxis.xyz), 0.0);
+-            float vh2          = max(.5 * (1.0 + dot(v, cellAxis.xyz)), 1e-7);
+-            float nh2          = min((nv + nl) * (nv + nl) * .25 / vh2, 1.0);
+-            float denominator  = 1.0 + (alphaSquared - 1.0) * nh2;
+-            float grazing      = max(1.0 - sqrt(vh2), 0.0);
+-            float squared      = grazing * grazing;
+-            float fresnel      = f0 + (1.0 - f0) * squared * squared * grazing;
+-            float weight       = cellAxis.w * nl * fresnel / ((nl * (1.0 - k) + k) * denominator * denominator);
+-            sum               += cellValues[cell] * weight;
+-            lobe              += weight;
+-        }
++        vec4  cellAxis     = cellAxes[cell];
++        float nl           = max(dot(n, cellAxis.xyz), 0.0);
++        float vh2          = max(.5 * (1.0 + dot(v, cellAxis.xyz)), 1e-7);
++        float nh2          = min((nv + nl) * (nv + nl) * .25 / vh2, 1.0);
++        float denominator  = 1.0 + (alphaSquared - 1.0) * nh2;
++        float grazing      = max(1.0 - sqrt(vh2), 0.0);
++        float squared      = grazing * grazing;
++        float fresnel      = f0 + (1.0 - f0) * squared * squared * grazing;
++        float weight       = cellAxis.w * nl * fresnel / ((nl * (1.0 - k) + k) * denominator * denominator);
++        sum               += cellValues[cell] * weight;
++        lobe              += weight;
+     }
+     return sum / max(lobe, 1e-20);
+ }
+@@ -73,14 +75,19 @@ void main()
+         ivec2       tile  = ivec2(probe.source.yz / screenProbe.spacing);
+         // One lane per atlas cell. The cells hold incoming radiance by world direction, so a cell means the
+         // same in every probe and neighbouring probes' cells can be averaged before any lobe is integrated.
+-        uint  cell  = lane;
+-        vec3  axis  = DecodeGBufferNormal((vec2(cell & 7u, cell >> 3u) + .5) / 8.0);
+-        bool  upper = probe.position.w != 0.0 && dot(axis, probe.normal.xyz) > 0.0;
+-        vec4  value = vec4(0);
+-        float total = SpecularHistoryWeight(index);
+-        float young = 1.0 - smoothstep(32.0, 192.0, ProbeObservedFrames(index));
++        uint  cell      = lane;
++        vec3  axis      = DecodeGBufferNormal((vec2(cell & 7u, cell >> 3u) + .5) / 8.0);
++        float alignment = dot(axis, probe.normal.xyz);
++        bool  upper     = probe.position.w != 0.0 && alignment > 0.0;
++        vec4  value     = vec4(0);
++        float observed  = ProbeObservedFrames(index);
++        float total     = ProbeHistoryWindow(observed);
++        float wide      = ProbeHitAngleStrength(probe, observed);
+         if (upper)
+         {
++            // An atlas cell has far fewer observations than the diffuse hemisphere.
++            // Keep its outlier test tied to observed frames, independently of diffuse noise.
++            float outlier     = 1.0 - smoothstep(8.0, 32.0, observed);
+             uvec2 packed      = probeSpecularData[index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
+             value             = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+             vec3 groupWeight  = vec3(total, 0, 0);
+@@ -92,12 +99,21 @@ void main()
+             {
+                 // A new probe has one frame of a few rays per cell. Like the diffuse filter, widen its footprint
+                 // while it is young: from 3 x 3 probes for a mature one to 7 x 7 for a new one. Its angle test
+-                // keeps the wider footprint from carrying light across a junction: probes re-placed while moving stay
+-                // young for up to 192 frames, and brightened the reflections along junctions for that long.
+-                int   reach         = young > 0.0 ? 3 : 1;
+-                float spread        = 1.0 + 1.5 * young;
+-                vec4  nearest       = ProbeNearSurface(index);
+-                float angleStrength = ProbeHitAngleStrength(probe, ProbeObservedFrames(index));
++                // keeps the wider footprint from carrying light across a junction until both fade out together.
++                int   reach         = wide > 0.0 ? 3 : 1;
++                float spread        = 1.0 + 1.5 * wide;
++                float angleStrength = wide * smoothstep(2.0, 6.0, probe.normal.w);
++                vec4  nearest       = vec4(0);
++                float minimumReach  = 0.0;
++                if (angleStrength > 0.0)
++                {
++                    nearest = ProbeNearSurface(index);
++                    if (nearest.w > 0.0)
++                    {
++                        vec4 clip    = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
++                        minimumReach = 1.25 * ProbeDirectionSpacing(clip, probe.normal.xyz, nearest.xyz);
++                    }
++                }
+                 for (int y = -reach; y <= reach; ++y)
+                 {
+                     for (int x = -reach; x <= reach; ++x)
+@@ -111,20 +127,20 @@ void main()
+                             float       weight      = exp(-.5 * float(x * x + y * y) / (spread * spread))
+                                                     * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, sampleProbe)
+                                                     * float(other != index && probe.source.w == sampleProbe.source.w)
+-                                                    * float(dot(axis, sampleProbe.normal.xyz) > 0.0) * (adjacent ? 1.0 : young);
+-                            if (weight > 0.0)
++                                                    * float(dot(axis, sampleProbe.normal.xyz) > 0.0) * (adjacent ? 1.0 : wide);
++                            if (angleStrength > 0.0 && weight > 0.0)
+                             {
+                                 weight *= mix(1.0,
+                                               ProbeHitAngleWeight(probe.position.xyz, nearest, sampleProbe.position.xyz,
+-                                                                  ProbeNearSurface(other)),
++                                                                  ProbeNearSurface(other), minimumReach),
+                                               angleStrength);
+                             }
+-                            if (weight > 0.0 || (adjacent && young > 0.0))
++                            if (weight > 0.0 || (adjacent && outlier > 0.0))
+                             {
+                                 weight               *= SpecularHistoryWeight(other);
+                                 uvec2 sampleValue     = probeSpecularData[other * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
+                                 vec4  sampleRadiance  = vec4(unpackHalf2x16(sampleValue.x), unpackHalf2x16(sampleValue.y));
+-                                if (young > 0.0)
++                                if (outlier > 0.0)
+                                 {
+                                     float luma          = HybridLuminance(sampleRadiance.rgb);
+                                     uint  group         = uint(9 + x + y) % 3u;
+@@ -143,26 +159,33 @@ void main()
+                     }
+                 }
+             }
+-            value       /= total;
+-            float level  = HybridLuminance(value.rgb);
+-            float scale  = ProbeSpatialOutlierScale(groupLuma, groupWeight, total, level, young);
+-            // A new probe on a thin feature can lack coplanar taps for the three-group check.
+-            float isolated = young;
+-            if (isolated > 0.0 && nearestPeak >= 0.0 && min(min(groupWeight.x, groupWeight.y), groupWeight.z) <= .05 * total)
++            value /= total;
++            if (outlier > 0.0)
+             {
+-                scale = min(scale, mix(1.0, clamp(kIsolatedProbeSlack * nearestPeak / max(level, 1e-20), 0.0, 1.0), isolated));
++                float level = HybridLuminance(value.rgb);
++                float scale = ProbeSpatialOutlierScale(groupLuma, groupWeight, total, level, outlier);
++                // A thin feature can lack coplanar taps for the interleaved groups.
++                if (nearestPeak >= 0.0 && min(min(groupWeight.x, groupWeight.y), groupWeight.z) <= .05 * total)
++                {
++                    scale =
++                        min(scale, mix(1.0, clamp(kIsolatedProbeSlack * nearestPeak / max(level, 1e-20), 0.0, 1.0), outlier));
++                }
++                value.rgb *= scale;
+             }
+-            value.rgb *= scale;
+         }
+-        cellValues[cell] = value;
+-        cellAxes[cell]   = vec4(axis, upper ? 1.0 / ProbeOctDensity(axis) : 0.0);
++        // Exactly one lane writes the pair. For an exactly tangent pair, its lower-index
++        // member writes zero weight. An empty probe never reads the shared arrays.
++        if (upper || (alignment == 0.0 && cell < 32u))
++        {
++            uint pair        = ProbeHemisphereCell(cell);
++            cellValues[pair] = value;
++            cellAxes[pair]   = vec4(axis, upper ? 1.0 / ProbeOctDensity(axis) : 0.0);
++        }
+         barrier();
+         // The cells above the horizon are the sharpest level; the rest of the texels integrate them.
+         for (uint texel = lane; texel < ZEN_SCREEN_PROBE_SPECULAR_TEXELS; texel += 64u)
+         {
+-            vec4 result = texel < 64u && cellAxes[texel].w > 0.0 ? cellValues[texel]
+-                        : probe.position.w != 0.0                ? ProbeSpecularTexel(probe, texel)
+-                                                                 : vec4(0);
++            vec4 result = texel < 64u && upper ? value : probe.position.w != 0.0 ? ProbeSpecularTexel(probe, texel) : vec4(0);
+             filteredProbeSpecularData[index * ZEN_SCREEN_PROBE_SPECULAR_TEXELS + texel] =
+                 uvec2(packHalf2x16(result.rg), packHalf2x16(result.ba));
+         }

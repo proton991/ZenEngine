@@ -30,9 +30,15 @@ struct GIChanges
 {
     bool configuration{false};
     bool content{false};
-    // The screen-probe layout is kept by the optimal configuration (rc::ApplyOptimalDefaults), like content.
-    bool probeMode{false};
+    // These probe settings can be edited while keeping the optimal preset.
+    bool probeSettings{false};
 };
+
+void CopyProbeControls(const rc::VoxelGISettings& source, rc::VoxelGISettings& target)
+{
+    target.probeMode                  = source.probeMode;
+    target.anchoredProbeHistoryFrames = source.anchoredProbeHistoryFrames;
+}
 
 bool IsPixelMethod(GIMethod method)
 {
@@ -118,22 +124,37 @@ void DrawSelector(rc::VoxelGIRuntimeSettings&       settings,
 }
 
 // Lumen's probe layout runs on the RT pipeline tier only; elsewhere the probes stay anchored.
-void DrawProbeMode(rc::VoxelGISettings& cone, GITracing active, GIChanges& changes)
+void DrawProbeSettings(rc::VoxelGISettings& cone, GITracing active, GIChanges& changes)
 {
     const char* modes[] = {"Anchored", "Lumen"};
     int         mode    = static_cast<int>(cone.probeMode);
     if (ImGui::Combo("Probe layout", &mode, modes, 2))
     {
         cone.probeMode    = static_cast<rc::VoxelGISettings::ScreenProbeMode>(mode);
-        changes.probeMode = true;
+        changes.probeSettings = true;
     }
-    ImGui::SetItemTooltip("Anchored: world-anchored probes that keep their lighting history (default).\n"
-                          "Lumen: Lumen's screen probe gather. 16-pixel probes are re-placed on a jittered grid every "
-                          "frame and filtered, then gathered per pixel with a 10-frame pixel history and short-range "
-                          "AO. RT pipeline tier only (Doc/HybridGI/LumenProbeModePlan.md).");
-    if (cone.probeMode == rc::VoxelGISettings::ScreenProbeMode::Lumen && active != GITracing::RayTracingPipeline)
+    ImGui::SetItemTooltip("Anchored probes keep their lighting history in world space (default).\n"
+                          "Lumen places probes on a jittered 16-pixel grid each frame and accumulates lighting per pixel "
+                          "with short-range AO. Requires the RT pipeline.");
+    if (cone.probeMode == rc::VoxelGISettings::ScreenProbeMode::Lumen && active == GITracing::Compute)
     {
         Hint("Lumen probes need the RT pipeline tier; anchored probes run on this tier.");
+    }
+    if (active == GITracing::Compute
+        || (active == GITracing::RayTracingPipeline && cone.probeMode == rc::VoxelGISettings::ScreenProbeMode::Anchored))
+    {
+        ImGui::BeginDisabled(!cone.temporal);
+        int frames = static_cast<int>(cone.anchoredProbeHistoryFrames);
+        if (ImGui::SliderInt(
+                "Probe history frames", &frames, static_cast<int>(rc::VoxelGISettings::kMinAnchoredProbeHistoryFrames),
+                static_cast<int>(rc::VoxelGISettings::kMaxAnchoredProbeHistoryFrames), "%d", ImGuiSliderFlags_AlwaysClamp))
+        {
+            cone.anchoredProbeHistoryFrames = static_cast<uint32_t>(frames);
+            changes.probeSettings           = true;
+        }
+        ImGui::SetItemTooltip("Controls how quickly anchored probe lighting responds. 1 uses only the current frame's samples. "
+                              "The default is 32 frames. The final image also has a separate per-pixel history.");
+        ImGui::EndDisabled();
     }
 }
 
@@ -227,7 +248,7 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
     else
     {
         ImGui::TextDisabled("Full-resolution probe gather");
-        DrawProbeMode(cone, active, changes);
+        DrawProbeSettings(cone, active, changes);
     }
     if (UsesReSTIR(method) && active != GITracing::Compute)
     {
@@ -423,19 +444,27 @@ void DrawShadows(rc::VoxelGISettings& cone, GITracing active, GIChanges& changes
 }
 } // namespace
 
-bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContext& context)
+rc::VoxelGIRuntimeSettings GetEditableGISettings(const rc::VoxelGIRuntimeSettings& settings,
+                                                 const rc::VoxelGIRuntimeSettings& effective)
 {
-    const rc::VoxelGIRuntimeSettings& effective = context.effective != nullptr ? *context.effective : settings;
-    const GITracing                   active    = GetActiveTier(effective);
-    // The optimal configuration shows what it resolved to, with the latest content edits.
     rc::VoxelGIRuntimeSettings shown = settings;
     if (rc::IsOptimalVoxelGIConfiguration(settings))
     {
         shown = effective;
         rc::CopyVoxelGIContent(settings, shown);
+        // Probe controls may have newer edits than the renderer's last published frame.
+        CopyProbeControls(settings.cone, shown.cone);
         shown.optimal = true;
     }
-    bool changed = false;
+    return shown;
+}
+
+bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContext& context)
+{
+    const rc::VoxelGIRuntimeSettings& effective = context.effective != nullptr ? *context.effective : settings;
+    const GITracing                   active    = GetActiveTier(effective);
+    const rc::VoxelGIRuntimeSettings  shown     = GetEditableGISettings(settings, effective);
+    bool                              changed   = false;
     DrawSelector(settings, shown, active, changed);
     if (!changed)
     {
@@ -455,11 +484,11 @@ bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContex
         {
             rc::CopyVoxelGIContent(working, settings);
         }
-        if (changes.probeMode)
+        if (changes.probeSettings)
         {
-            settings.cone.probeMode = working.cone.probeMode;
+            CopyProbeControls(working.cone, settings.cone);
         }
-        changed = changes.configuration || changes.content || changes.probeMode;
+        changed = changes.configuration || changes.content || changes.probeSettings;
     }
     return changed;
 }
