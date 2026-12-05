@@ -45,11 +45,15 @@ HybridRayResult NativeTraceRay(vec3 position, vec3 normal, vec3 direction, float
             for (uint item = 0u; item < record.triangles.y; ++item)
             {
                 uvec4 triangle = nativeTriangles[record.triangles.x + item];
-                uvec3 vertex   = RayVertexIndices(triangle);
-                mat4  model    = nodesData[triangle.y].modelMatrix;
-                vec3  a        = (model * vec4(vertices[vertex.x].position.xyz, 1)).xyz;
-                vec3  edge1    = mat3(model) * (vertices[vertex.y].position.xyz - vertices[vertex.x].position.xyz);
-                vec3  edge2    = mat3(model) * (vertices[vertex.z].position.xyz - vertices[vertex.x].position.xyz);
+                if (triangle.w == 0u)
+                {
+                    continue;
+                }
+                uvec3 vertex = RayVertexIndices(triangle);
+                mat4  model  = nodesData[triangle.y].modelMatrix;
+                vec3  a      = (model * vec4(vertices[vertex.x].position.xyz, 1)).xyz;
+                vec3  edge1  = mat3(model) * (vertices[vertex.y].position.xyz - vertices[vertex.x].position.xyz);
+                vec3  edge2  = mat3(model) * (vertices[vertex.z].position.xyz - vertices[vertex.x].position.xyz);
                 vec3  p = cross(direction, edge2), offset = origin - a;
                 float determinant = dot(edge1, p);
                 if (abs(determinant) > 1e-8 * length(edge1) * length(edge2))

@@ -638,6 +638,8 @@ private:
         Copy(target.light, source.light);
         Copy(target.morphWeights, source.morphWeights);
         Copy(target.morphWeightsSource, source.morphWeightsSource);
+        Copy(target.enclosureNode, source.enclosureNode);
+        Copy(target.enclosureMaterial, source.enclosureMaterial);
         Copy(target.visible, source.visible);
         Copy(target.selectable, source.selectable);
         Copy(target.hoverable, source.hoverable);

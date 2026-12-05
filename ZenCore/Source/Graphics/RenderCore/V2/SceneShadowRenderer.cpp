@@ -363,7 +363,7 @@ void SceneShadowRenderer::BuildFace(const RenderScene& scene, uint32_t layer, co
         const ShadowPlanes planes = GetShadowPlanes(face.viewProjection);
         for (const SceneMeshDraw& draw : sceneDraws)
         {
-            if (draw.castsShadows
+            if (draw.castsShadows && !scene.IsGIEnclosureDisabled(draw.nodeIndex, draw.materialIndex)
                 && (draw.nodeIndex >= m_recordedCasters.size()
                     || IntersectsShadowFace(m_recordedCasters[draw.nodeIndex].bounds, planes)))
             {

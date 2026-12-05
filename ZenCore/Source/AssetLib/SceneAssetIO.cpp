@@ -57,6 +57,10 @@ template <class Archive> void Fields(Archive& ar, typename Archive::template Val
 {
     if constexpr (!Archive::Reading)
     {
+        if (v.enclosureNode.IsValid())
+        {
+            ar.Fail(SceneImportStatus::UnsupportedFeature, "Light enclosures require a processed v3 package");
+        }
         if (!v.submitLight)
         {
             ar.Fail(SceneImportStatus::UnsupportedFeature, "Assembly light policy requires a .zenscene assembly");

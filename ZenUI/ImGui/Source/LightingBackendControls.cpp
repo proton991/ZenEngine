@@ -36,7 +36,6 @@ struct GIChanges
 
 void CopyProbeControls(const rc::VoxelGISettings& source, rc::VoxelGISettings& target)
 {
-    target.probeMode                  = source.probeMode;
     target.anchoredProbeHistoryFrames = source.anchoredProbeHistoryFrames;
 }
 
@@ -123,25 +122,9 @@ void DrawSelector(rc::VoxelGIRuntimeSettings&       settings,
     }
 }
 
-// Lumen's probe layout runs on the RT pipeline tier only; elsewhere the probes stay anchored.
 void DrawProbeSettings(rc::VoxelGISettings& cone, GITracing active, GIChanges& changes)
 {
-    const char* modes[] = {"Anchored", "Lumen"};
-    int         mode    = static_cast<int>(cone.probeMode);
-    if (ImGui::Combo("Probe layout", &mode, modes, 2))
-    {
-        cone.probeMode    = static_cast<rc::VoxelGISettings::ScreenProbeMode>(mode);
-        changes.probeSettings = true;
-    }
-    ImGui::SetItemTooltip("Anchored probes keep their lighting history in world space (default).\n"
-                          "Lumen places probes on a jittered 16-pixel grid each frame and accumulates lighting per pixel "
-                          "with short-range AO. Requires the RT pipeline.");
-    if (cone.probeMode == rc::VoxelGISettings::ScreenProbeMode::Lumen && active == GITracing::Compute)
-    {
-        Hint("Lumen probes need the RT pipeline tier; anchored probes run on this tier.");
-    }
-    if (active == GITracing::Compute
-        || (active == GITracing::RayTracingPipeline && cone.probeMode == rc::VoxelGISettings::ScreenProbeMode::Anchored))
+    if (active == GITracing::Compute || active == GITracing::RayTracingPipeline)
     {
         ImGui::BeginDisabled(!cone.temporal);
         int frames = static_cast<int>(cone.anchoredProbeHistoryFrames);
@@ -152,7 +135,7 @@ void DrawProbeSettings(rc::VoxelGISettings& cone, GITracing active, GIChanges& c
             cone.anchoredProbeHistoryFrames = static_cast<uint32_t>(frames);
             changes.probeSettings           = true;
         }
-        ImGui::SetItemTooltip("Controls how quickly anchored probe lighting responds. 1 uses only the current frame's samples. "
+        ImGui::SetItemTooltip("Controls how quickly screen probe lighting responds. 1 uses only the current frame's samples. "
                               "The default is 32 frames. The final image also has a separate per-pixel history.");
         ImGui::EndDisabled();
     }

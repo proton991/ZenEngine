@@ -1,5 +1,0 @@
-#version 460
-#extension GL_GOOGLE_include_directive : require
-// The Lumen probes mark the radiance cache cells they read (Lumen's MarkRadianceProbesUsedByScreenProbesCS).
-#define SCREEN_PROBE_LUMEN
-#include "probe_cache_mark.glsl"

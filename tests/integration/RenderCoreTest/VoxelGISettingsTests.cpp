@@ -24,12 +24,8 @@ TEST(VoxelGIRuntimeSettings, ReloadRejectsInvalidValuesWithoutPartiallyApplying)
                               "voxel_gi_filter=invalid",
                               "voxel_gi_ray_provider=invalid",
                               "voxel_gi_ray_provider=legacy",
-                              "voxel_gi_probe_radiance_cache=invalid",
-                              "voxel_gi_probe_mode=invalid",
                               "voxel_gi_anchored_probe_history_frames=0",
                               "voxel_gi_anchored_probe_history_frames=129",
-                              "voxel_gi_lumen_max_ray_intensity=0",
-                              "voxel_gi_lumen_max_ray_intensity=inf",
                               "voxel_gi_rt_shadows=invalid",
                               "voxel_gi_restir_spatial_samples=0",
                               "voxel_gi_restir_spatial_samples=5",
@@ -213,7 +209,9 @@ TEST(VoxelGIRuntimeSettings, RemovedKeysAreIgnored)
     std::istringstream     stream("voxel_gi_shadow_traversal=bricks\nvoxel_gi_mode=per-pixel\nvoxel_gi_backend=compute\n"
                                   "voxel_gi_compute_traversal=bricks\nvoxel_gi_brick_resolution=256\n"
                                   "voxel_gi_history_response=global\nvoxel_gi_relax_denoiser=false\n"
-                                  "voxel_gi_radiance_cache=true\nvoxel_gi_native_probe_benchmark=true\n");
+                                  "voxel_gi_radiance_cache=true\nvoxel_gi_native_probe_benchmark=true\n"
+                                  "voxel_gi_probe_radiance_cache=farField\nvoxel_gi_probe_mode=lumen\n"
+                                  "voxel_gi_lumen_max_ray_intensity=4\n");
     platform::ConfigLoader config(stream);
     VoxelGIRuntimeSettings settings;
     ASSERT_TRUE(LoadVoxelGIRuntimeSettings(config, settings));
@@ -498,11 +496,11 @@ TEST(VoxelGIRuntimeSettings, AutomaticTierRequiresTheConfiguredHardwarePipeline)
 TEST(VoxelGIRuntimeSettings, OptimalConfigurationFollowsCapabilityAndKeepsContent)
 {
     VoxelGIRuntimeSettings requested;
-    requested.cone.samplingPhase      = 3;
-    requested.cone.probeRadianceCache = VoxelGISettings::ProbeRadianceCache::Guide;
-    requested.cone.indirectIntensity  = 2.0f;
-    requested.cone.reflections        = VoxelGISettings::Reflections::Off;
-    requested.cone.shadows            = false;
+    requested.cone.samplingPhase              = 3;
+    requested.cone.anchoredProbeHistoryFrames = 16;
+    requested.cone.indirectIntensity          = 2.0f;
+    requested.cone.reflections                = VoxelGISettings::Reflections::Off;
+    requested.cone.shadows                    = false;
     ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, requested));
     EXPECT_TRUE(requested.optimal);
     EXPECT_EQ(requested.cone.indirectIntensity, 2.0f);
@@ -536,8 +534,7 @@ TEST(VoxelGIRuntimeSettings, OptimalConfigurationFollowsCapabilityAndKeepsConten
         EXPECT_EQ(GetGIShadows(settings.cone), GIShadows::RayTracedReuse);
         EXPECT_EQ(settings.cone.indirectIntensity, 2.0f);
         EXPECT_EQ(settings.cone.samplingPhase, 3u);
-        // Setup-only probe experiments survive the preset; a silently reset one measured the default instead.
-        EXPECT_EQ(settings.cone.probeRadianceCache, VoxelGISettings::ProbeRadianceCache::Guide);
+        EXPECT_EQ(settings.cone.anchoredProbeHistoryFrames, 16u);
         EXPECT_EQ(settings.cone.reflections, VoxelGISettings::Reflections::Off);
         EXPECT_FALSE(settings.cone.shadows);
         EXPECT_TRUE(ValidateVoxelGIRuntimeSettings(settings));
@@ -667,13 +664,10 @@ TEST(VoxelGIRuntimeSettings, EveryCombinationRoundTripsThroughEngineConfigAndZen
                     SetGITracing(settings.cone, static_cast<GITracing>(tracing));
                     SetGIDenoiser(settings.cone, static_cast<GIDenoiser>(denoiser));
                     SetGIShadows(settings.cone, static_cast<GIShadows>(shadows));
-                    settings.cone.pixelResolutionDivisor = (method + shadows) % 2 == 0 ? 0u : 2u;
-                    settings.cone.indirectIntensity      = 0.75f;
-                    settings.cone.antiFirefly            = denoiser != 0;
-                    settings.cone.probeRadianceCache =
-                        static_cast<VoxelGISettings::ProbeRadianceCache>((method + tracing) % 3u);
-                    settings.cone.probeMode            = static_cast<VoxelGISettings::ScreenProbeMode>((method + shadows) % 2u);
-                    settings.cone.lumenMaxRayIntensity = (method + denoiser) % 2u == 0u ? 10.0f : 2.5f;
+                    settings.cone.pixelResolutionDivisor     = (method + shadows) % 2 == 0 ? 0u : 2u;
+                    settings.cone.indirectIntensity          = 0.75f;
+                    settings.cone.antiFirefly                = denoiser != 0;
+                    settings.cone.anchoredProbeHistoryFrames = (method + shadows) % 2u == 0u ? 32u : 16u;
                     EXPECT_EQ(GetGIMethod(settings.cone), static_cast<GIMethod>(method));
                     EXPECT_EQ(GetGITracing(settings.cone), static_cast<GITracing>(tracing));
                     EXPECT_EQ(GetGIDenoiser(settings.cone), static_cast<GIDenoiser>(denoiser));
@@ -706,9 +700,9 @@ TEST(VoxelGIRuntimeSettings, EveryCombinationRoundTripsThroughEngineConfigAndZen
     // The optimal configuration writes only the preset and the content.
     VoxelGIRuntimeSettings optimal;
     ASSERT_TRUE(ApplyVoxelGIPreset(VoxelGIPreset::Optimal, optimal));
-    optimal.cone.emissiveLighting = false;
+    optimal.cone.emissiveLighting           = false;
     optimal.cone.anchoredProbeHistoryFrames = 128u;
-    const std::string text        = FormatGIConfig(optimal, false);
+    const std::string text                  = FormatGIConfig(optimal, false);
     EXPECT_NE(text.find("voxel_gi_preset=optimal\n"), std::string::npos);
     EXPECT_NE(text.find("voxel_gi_enabled=false\n"), std::string::npos);
     EXPECT_EQ(text.find("voxel_gi_method"), std::string::npos);

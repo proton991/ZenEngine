@@ -16,6 +16,7 @@
 #include "Graphics/RenderCore/V2/RenderScene.h"
 #include "ZenRHI/RHIGPUFrameTiming.h"
 #include "SceneGraph/Camera.h"
+#include "SceneGraph/Light.h"
 #include <volk.h>
 #include "ZenRHI/Vulkan/VulkanInterop.h"
 #include <gtest/gtest.h>
@@ -377,6 +378,12 @@ TEST_P(RayQueryIntegrationTest, SceneSnapshotsTrackOpacityDeformationMotionAndRe
         }
         source.SetNodes(std::move(nodes));
         source.AddComponent(std::move(mesh));
+        for (uint32_t instance = 0; instance < 2; ++instance)
+        {
+            UniquePtr<sg::Light> lamp = sg::Light::CreatePointLight("test lamp", {});
+            lamp->enclosure           = {instance, 0};
+            source.AddComponent(std::move(lamp));
+        }
         asset::Vertex vertices[6]{};
         uint32_t      indices[768];
         for (uint32_t i = 0; i < 768; ++i)
@@ -556,6 +563,35 @@ TEST_P(RayQueryIntegrationTest, SceneSnapshotsTrackOpacityDeformationMotionAndRe
                 pipelineReadback->Unmap();
             }
             readback->Unmap();
+        }
+        // The master switch must restore a mixed per-lamp selection on both the
+        // software triangle and hardware ray paths, even for instanced geometry.
+        ASSERT_TRUE(scene.SetInstanceEnabled(1, true));
+        HeapVector<RenderingLight> lamps;
+        lamps.push_back({1, LightOrigin::eImported, {}});
+        lamps.push_back({2, LightOrigin::eImported, {}});
+        struct ShadeSettings
+        {
+            bool master;
+            bool firstLamp;
+        };
+        const ShadeSettings edits[] = {{true, false}, {false, false}, {true, false}, {true, true}};
+        for (const ShadeSettings& edit : edits)
+        {
+            lamps[0].light.includeEnclosureInGI = edit.firstLamp;
+            scene.SetGIEnclosures(lamps, edit.master);
+            ASSERT_TRUE(scene.Update());
+            const HeapVector<glm::uvec4> records = scene.BuildTriangleRecords();
+            ASSERT_EQ(records.size(), 512u);
+            const bool firstIncluded = edit.master && edit.firstLamp;
+            EXPECT_EQ(records[0].w != 0u, firstIncluded);
+            EXPECT_NE(records[128].w, 0u);
+            EXPECT_EQ(records[256].w != 0u, edit.master);
+            EXPECT_NE(records[384].w, 0u);
+            RenderGraph& graph = *device->GetCurrentFrameRDG();
+            ASSERT_TRUE(graph.Begin());
+            ASSERT_TRUE(queries.BuildRenderGraph(scene));
+            CheckSceneHits(scene, queries, firstIncluded ? 1.25f : 1.75f, false, edit.master ? 1.25f : 1.75f);
         }
         EXPECT_FALSE(queries.BuildRenderGraph(scene, 1));
         EXPECT_STREQ(queries.GetReason(), "acceleration_structure_budget");

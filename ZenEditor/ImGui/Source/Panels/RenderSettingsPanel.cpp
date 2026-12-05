@@ -256,6 +256,14 @@ private:
                 changed = true;
             }
 
+            const rc::RenderScene* scene = editor.GetViewport().GetRenderScene();
+            if (scene != nullptr && scene->HasLampShades())
+            {
+                changed |= ImGui::Checkbox("Enable lamp shades in GI", &draft.includeLampShadesInGI);
+                ImGui::SetItemTooltip(
+                    "Turn off to exclude every detected lamp shade from GI. Turn on to restore each lamp's setting.");
+            }
+
             if (draft.lights.empty())
             {
                 ImGui::TextDisabled("No lights");
@@ -316,6 +324,18 @@ private:
                     }
 
                     changed |= ImGui::Checkbox("Casts shadows (GI path)", &light.castsShadows);
+                    if (entry.origin == rc::LightOrigin::eImported && light.type != rc::SceneLightType::eDirectional)
+                    {
+                        const std::string* shade = editor.GetLightEnclosureMaterialName(entry.id);
+                        if (shade != nullptr)
+                        {
+                            ImGui::BeginDisabled(!draft.includeLampShadesInGI);
+                            changed |= ImGui::Checkbox("Include lamp shade in GI", &light.includeEnclosureInGI);
+                            ImGui::SetItemTooltip("GI visibility of this fixture's %s material.",
+                                                  shade->empty() ? "enclosure" : shade->c_str());
+                            ImGui::EndDisabled();
+                        }
+                    }
                     changed |= ImGui::Checkbox("Movable", &light.movable);
 
                     if (ImGui::Button("Remove"))

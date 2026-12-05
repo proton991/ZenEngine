@@ -262,41 +262,52 @@ bool SceneRayQuery::PrepareMeshes(RenderScene& scene, HeapVector<glm::uvec4>& me
     for (const sg::Node* node : scene.GetRenderableNodes())
     {
         const sg::Mesh* mesh    = node->GetComponent<sg::Mesh>();
+        const uint32_t  variant = scene.GetRayMeshVariant(node->GetRenderableIndex());
         bool            present = false;
         for (const MeshBuild& existing : m_pending.meshes)
         {
-            present |= existing.mesh == mesh;
+            present |= existing.mesh == mesh && existing.enclosureVariant == variant;
         }
         if (!present && scene.GetInstanceMask(node->GetRenderableIndex()) != 0)
         {
-            valid &= PrepareMesh(scene, *mesh, false, metadata);
-            valid &= PrepareMesh(scene, *mesh, true, metadata);
+            valid &= PrepareMesh(scene, *mesh, variant, false, metadata);
+            valid &= PrepareMesh(scene, *mesh, variant, true, metadata);
         }
     }
     return valid;
 }
 
-bool SceneRayQuery::PrepareMesh(RenderScene& scene, const sg::Mesh& mesh, bool lightFixtures, HeapVector<glm::uvec4>& metadata)
+bool SceneRayQuery::PrepareMesh(RenderScene&            scene,
+                                const sg::Mesh&         mesh,
+                                uint32_t                variant,
+                                bool                    lightFixtures,
+                                HeapVector<glm::uvec4>& metadata)
 {
     bool      valid = true;
     MeshBuild build;
     build.mesh                      = &mesh;
     build.lightFixtures             = lightFixtures;
+    build.enclosureVariant          = variant;
     build.metadataOffset            = static_cast<uint32_t>(metadata.size());
     const MeshBuild* coverageSource = nullptr;
     for (const MeshBuild& candidate : m_active.meshes)
     {
-        if (candidate.mesh == &mesh && candidate.lightFixtures == lightFixtures
+        if (candidate.mesh == &mesh && candidate.enclosureVariant == variant && candidate.lightFixtures == lightFixtures
             && m_active.indexIdentity == scene.GetIndexBuffer()->GetStableId())
         {
             coverageSource = &candidate;
             break;
         }
     }
-    bool primitivesValid = true;
-    for (const sg::SubMesh* primitive : mesh.GetSubMeshes())
+    bool                            primitivesValid = true;
+    const HeapVector<sg::SubMesh*>& subMeshes       = mesh.GetSubMeshes();
+    for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
     {
-        if (primitive->topology == sg::MeshTopology::Triangles && primitive->castsShadows != lightFixtures
+        const sg::SubMesh* primitive = subMeshes[subMeshIndex];
+        const bool         castsShadows =
+            variant == UINT32_MAX ? primitive->castsShadows : scene.SubMeshCastsShadows(variant, subMeshIndex, *primitive);
+        if (primitive->topology == sg::MeshTopology::Triangles && castsShadows != lightFixtures
+            && (variant == UINT32_MAX || !scene.IsGIEnclosureDisabled(variant, primitive->GetMaterial()->index))
             && primitive->GetIndexCount() != 0 && PrimitiveMayOcclude(scene, *primitive, primitive->GetMaterial()->index))
         {
             const uint32_t                   material = primitive->GetMaterial()->index;
@@ -349,7 +360,7 @@ bool SceneRayQuery::PrepareMesh(RenderScene& scene, const sg::Mesh& mesh, bool l
         const MeshBuild* previous  = nullptr;
         for (const MeshBuild& candidate : m_active.meshes)
         {
-            if (candidate.mesh == &mesh && candidate.lightFixtures == lightFixtures
+            if (candidate.mesh == &mesh && candidate.enclosureVariant == variant && candidate.lightFixtures == lightFixtures
                 && m_active.indexIdentity == scene.GetIndexBuffer()->GetStableId()
                 && SameGeometry(MakeVecView(candidate.geometries), MakeVecView(build.geometries)))
             {
@@ -389,9 +400,13 @@ bool SceneRayQuery::PrepareMesh(RenderScene& scene, const sg::Mesh& mesh, bool l
         else
         {
             build.vertexBegin = UINT32_MAX;
-            for (const sg::SubMesh* primitive : mesh.GetSubMeshes())
+            for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
             {
-                if (primitive->topology == sg::MeshTopology::Triangles && primitive->castsShadows != lightFixtures)
+                const sg::SubMesh* primitive = subMeshes[subMeshIndex];
+                const bool castsShadows = variant == UINT32_MAX ? primitive->castsShadows
+                                                                : scene.SubMeshCastsShadows(variant, subMeshIndex, *primitive);
+                if (primitive->topology == sg::MeshTopology::Triangles && castsShadows != lightFixtures
+                    && (variant == UINT32_MAX || !scene.IsGIEnclosureDisabled(variant, primitive->GetMaterial()->index)))
                 {
                     for (uint32_t i = 0; i < primitive->GetIndexCount(); ++i)
                     {
@@ -438,11 +453,12 @@ bool SceneRayQuery::Prepare(RenderScene& scene, uint64_t budgetBytes)
     {
         if (scene.GetInstanceMask(node->GetRenderableIndex()) != 0)
         {
+            const uint32_t variant = scene.GetRayMeshVariant(node->GetRenderableIndex());
             // A mesh with light fixtures has two structures, so its node gets two instances.
             for (size_t meshIndex = 0; meshIndex < m_pending.meshes.size(); ++meshIndex)
             {
                 const MeshBuild& mesh = m_pending.meshes[meshIndex];
-                if (mesh.mesh == node->GetComponent<sg::Mesh>())
+                if (mesh.mesh == node->GetComponent<sg::Mesh>() && mesh.enclosureVariant == variant)
                 {
                     const Mat4&                      transform = scene.GetInstanceTransform(node->GetRenderableIndex());
                     RHIAccelerationStructureInstance instance;

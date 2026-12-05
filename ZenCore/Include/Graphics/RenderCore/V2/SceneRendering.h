@@ -35,6 +35,7 @@ private:
     HeapVector<RenderingLight> m_appliedLights;
     HeapVector<LightId>        m_runtimeLightIds;
     CameraLightSettings        m_cameraLight;
+    bool                       m_includeLampShadesInGI{true};
     std::string                m_defaultEnvironment;
 };
 } // namespace zen::rc

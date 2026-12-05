@@ -84,7 +84,8 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
         RenderScene scene(device, data);
         for (uint32_t part = 0; part < 4; ++part)
         {
-            EXPECT_EQ(primitives[part]->castsShadows, part != 3) << part;
+            EXPECT_TRUE(primitives[part]->castsShadows) << part;
+            EXPECT_EQ(scene.SubMeshCastsShadows(part, 0, *primitives[part]), part != 3) << part;
         }
         scene.LoadSceneMaterials();
         scene.PrepareBuffers();
@@ -233,6 +234,203 @@ TEST_P(RayQueryIntegrationTest, HitLightingUsesActualMaterialsAndRTVisibilityOut
             }
             readback->Unmap();
         }
+        queries.Destroy();
+        scene.Destroy();
+    }
+    else
+    {
+        GTEST_SKIP() << "Ray queries unavailable on this device";
+    }
+}
+
+TEST_P(RayQueryIntegrationTest, LightFixturesStayPerInstanceAndRespectTightBounds)
+{
+    if (device->GetGPUInfo().rayQuery.IsUsable())
+    {
+        ShaderProgramManager::GetInstance().StoreProgram(
+            ZEN_NEW() ComputeFileSP(device, "RayHitLightingCheckSP", "VoxelGI/Calibration/ray_hit_lighting_check.comp.spv"));
+        sg::Scene source;
+        source.GetAABB() = sg::AABB(Vec3(-1, -1, -1), Vec3(12, 1, 3));
+        // Mesh 0: shared flat emissive triangle (radius 0.25, centered at origin in local space).
+        // Mesh 1: 0.5 x 0.5 x 0.5 emissive cube represented by two corner triangles spanning [-0.25, 0.25]^3.
+        asset::Vertex vertices[9]{};
+        uint32_t      indices[9]{};
+        const Vec3    sharedPositions[3] = {Vec3(-0.25f, -0.25f, 0.0f), Vec3(0.25f, -0.25f, 0.0f), Vec3(0.0f, 0.25f, 0.0f)};
+        for (uint32_t i = 0; i < 3; ++i)
+        {
+            vertices[i].pos    = Vec4(sharedPositions[i], 1.0f);
+            vertices[i].normal = Vec4(0, 0, 1, 0);
+            vertices[i].color  = Vec4(1);
+            indices[i]         = i;
+        }
+        const Vec3 boxPositions[6] = {Vec3(-0.25f, -0.25f, -0.25f), Vec3(0.25f, -0.25f, -0.25f), Vec3(0.25f, 0.25f, -0.25f),
+                                      Vec3(-0.25f, -0.25f, 0.25f),  Vec3(0.25f, -0.25f, 0.25f),  Vec3(0.25f, 0.25f, 0.25f)};
+        for (uint32_t i = 0; i < 6; ++i)
+        {
+            vertices[3 + i].pos    = Vec4(boxPositions[i], 1.0f);
+            vertices[3 + i].normal = Vec4(0, 0, 1, 0);
+            vertices[3 + i].color  = Vec4(1);
+            indices[3 + i]         = 3 + i;
+        }
+        UniquePtr<sg::Material> emissive    = MakeUnique<sg::Material>("emissive bulb");
+        emissive->index                     = 0;
+        emissive->data.baseColorFactor      = Vec4(1);
+        emissive->data.materialProperties.z = 1;
+        emissive->data.emissiveFactor       = Vec4(1, 1, 1, 0);
+        UniquePtr<sg::Mesh> sharedMesh      = MakeUnique<sg::Mesh>("shared emissive mesh");
+        sharedMesh->SetAABB(Vec3(-0.25f, -0.25f, 0.0f), Vec3(0.25f, 0.25f, 0.0f));
+        UniquePtr<sg::SubMesh> sharedSubMesh = MakeUnique<sg::SubMesh>("shared bulb", 0, 3, 3);
+        sg::SubMesh*           sharedPrim    = sharedSubMesh.Get();
+        sharedPrim->SetMaterial(0, emissive.Get());
+        sharedMesh->AddSubMesh(sharedPrim);
+        UniquePtr<sg::Mesh> boxMesh = MakeUnique<sg::Mesh>("emissive cube");
+        boxMesh->SetAABB(Vec3(-0.25f), Vec3(0.25f));
+        UniquePtr<sg::SubMesh> boxSubMesh = MakeUnique<sg::SubMesh>("box prim", 3, 6, 6);
+        sg::SubMesh*           boxPrim    = boxSubMesh.Get();
+        boxPrim->SetMaterial(0, emissive.Get());
+        boxMesh->AddSubMesh(boxPrim);
+
+        // Instance 0 (sharedMesh at x=0, z=0.75): no nearby light -> must cast shadows.
+        // Instance 1 (sharedMesh at x=2, z=0.75): encloses light 0 -> fixture (no shadows).
+        // Instance 2 (boxMesh at x=10, z=1.65): gap 0.40 to light 1 at z=1.0 (<= 0.575 tight bound) -> fixture.
+        // Instance 3 (boxMesh at x=10, z=0.05): gap 0.70 to light 1 (<= old 0.866 diag, > 0.575 tight) -> casts shadows.
+        // Instance 4 shares instance 1's mesh and fixture classification.
+        const Vec3 offsets[5] = {Vec3(0.0f, 0.0f, 0.75f), Vec3(2.0f, 0.0f, 0.75f), Vec3(10.0f, 0.0f, 1.65f),
+                                 Vec3(10.0f, 0.0f, 0.05f), Vec3(2.5f, 0.0f, 0.75f)};
+        HeapVector<UniquePtr<sg::Node>> nodes;
+        for (uint32_t instance = 0; instance < 5; ++instance)
+        {
+            UniquePtr<sg::Node> node = MakeUnique<sg::Node>(instance, "emissive instance");
+            node->SetData(instance, glm::translate(Mat4(1.0f), offsets[instance]));
+            node->AddComponent(instance < 2 || instance == 4 ? sharedMesh.Get() : boxMesh.Get());
+            source.AddRenderableNode(node.Get());
+            nodes.push_back(std::move(node));
+        }
+        sg::LightProperties bulbLight;
+        bulbLight.position        = Vec3(2.0f, 0.0f, 0.75f);
+        UniquePtr<sg::Light> bulb = sg::Light::CreatePointLight("bulb light", bulbLight);
+        bulb->enclosure           = glm::uvec2(1, 0);
+        source.AddComponent(std::move(bulb));
+        sg::LightProperties hangingLight;
+        hangingLight.position = Vec3(10.0f, 0.0f, 1.0f);
+        source.AddComponent(sg::Light::CreatePointLight("hanging light", hangingLight));
+        source.AddComponent(std::move(sharedSubMesh));
+        source.AddComponent(std::move(sharedMesh));
+        source.AddComponent(std::move(boxSubMesh));
+        source.AddComponent(std::move(boxMesh));
+        source.AddComponent(std::move(emissive));
+        source.SetNodes(std::move(nodes));
+
+        sg::Camera camera(Vec3(0, 0, 0.25f), Vec3(0), 1);
+        SceneData  data{};
+        data.pScene      = &source;
+        data.pVertices   = vertices;
+        data.numVertices = 9;
+        data.pIndices    = indices;
+        data.numIndices  = 9;
+        data.pCamera     = &camera;
+        asset::PrepareScenePlacement(source, asset::ScenePlacement::PreserveAuthored);
+        RenderScene scene(device, data);
+
+        // Shared SubMesh flags must remain unmutated; per-instance fixture status must isolate each instance.
+        EXPECT_TRUE(sharedPrim->castsShadows);
+        EXPECT_TRUE(boxPrim->castsShadows);
+        EXPECT_TRUE(scene.SubMeshCastsShadows(0, 0, *sharedPrim));
+        EXPECT_FALSE(scene.SubMeshCastsShadows(1, 0, *sharedPrim));
+        EXPECT_FALSE(scene.SubMeshCastsShadows(2, 0, *boxPrim));
+        EXPECT_TRUE(scene.SubMeshCastsShadows(3, 0, *boxPrim));
+        const HeapVector<SceneMeshDraw> draws = SnapshotSceneDraws(scene, GI_ALL, true, false);
+        ASSERT_EQ(draws.size(), 5u);
+        EXPECT_FALSE(draws[4].castsShadows);
+        EXPECT_NE(scene.GetRayMeshVariant(1), scene.GetRayMeshVariant(0));
+        EXPECT_EQ(scene.GetRayMeshVariant(1), scene.GetRayMeshVariant(4));
+        scene.SetGIEnclosures({}, false);
+        EXPECT_NE(scene.GetRayMeshVariant(1), scene.GetRayMeshVariant(4));
+        scene.SetGIEnclosures({}, true);
+        EXPECT_EQ(scene.GetRayMeshVariant(1), scene.GetRayMeshVariant(4));
+        EXPECT_TRUE(draws[0].castsShadows);
+        EXPECT_FALSE(draws[1].castsShadows);
+        EXPECT_FALSE(draws[2].castsShadows);
+        EXPECT_TRUE(draws[3].castsShadows);
+
+        // Verify hardware TLAS masks: upward shadow ray blocks on instance 0, passes through instance 1,
+        // while upward surface rays still hit both shared-mesh instances at z = 0.75.
+        scene.LoadSceneMaterials();
+        scene.PrepareBuffers();
+        ASSERT_TRUE(scene.SetVoxelBounds(sg::AABB(Vec3(20), Vec3(21))));
+        SceneRayQuery        queries(device);
+        RHITextureCreateInfo info;
+        info.type  = RHITextureType::eCube;
+        info.width = info.height = 1;
+        info.arrayLayers         = 6;
+        info.format              = DataFormat::eR32G32B32A32SFloat;
+        info.usageFlags.SetFlags(RHITextureUsageFlagBits::eSampled, RHITextureUsageFlagBits::eTransferDst);
+        RHITexture* environment = device->CreateTexture(info);
+        textures.push_back(environment);
+        const Vec4 pixels[6] = {Vec4(1), Vec4(1), Vec4(1), Vec4(1), Vec4(1), Vec4(1)};
+        RHIBuffer* upload =
+            Buffer(sizeof(pixels), RHIFlags<RHIBufferUsageFlagBits>(RHIBufferUsageFlagBits::eTransferSrcBuffer), pixels);
+        HeapVector<float> zeros(ZEN_ENVIRONMENT_IMPORTANCE_ROWS + 1, 0);
+        RHIBuffer*        distribution =
+            Buffer(static_cast<uint32_t>(zeros.size() * sizeof(float)),
+                   RHIFlags<RHIBufferUsageFlagBits>(RHIBufferUsageFlagBits::eStorageBuffer), zeros.data());
+        RHIFlags<RHIBufferUsageFlagBits> outputUsage;
+        outputUsage.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eTransferSrcBuffer);
+        RHIBuffer* output = Buffer(6 * sizeof(Vec4), outputUsage, nullptr, RHIBufferAllocateType::eGPU);
+        RHIBuffer* readback =
+            Buffer(6 * sizeof(Vec4), RHIFlags<RHIBufferUsageFlagBits>(RHIBufferUsageFlagBits::eTransferDstBuffer), nullptr,
+                   RHIBufferAllocateType::eCPURead);
+        RHISampler* sampler = device->CreateSampler({});
+
+        ASSERT_TRUE(scene.Update());
+        RenderGraph& graph = *device->GetCurrentFrameRDG();
+        ASSERT_TRUE(graph.Begin());
+        ASSERT_TRUE(queries.BuildRenderGraph(scene));
+        EXPECT_EQ(queries.GetBuildStatistics().built, 4u); // Two meshes, each with a caster and a fixture selection.
+        for (uint32_t face = 0; face < 6; ++face)
+        {
+            RHIBufferTextureCopyRegion region;
+            region.bufferOffset = face * sizeof(Vec4);
+            region.textureSize  = RHIOffset3D(1);
+            region.textureSubresources.aspect.SetFlag(RHITextureAspectFlagBits::eColor);
+            region.textureSubresources.baseArrayLayer = face;
+            graph.AddTransferPass("UploadFixtureTestEnv").CopyBufferToTexture(upload, environment, region);
+        }
+        VoxelGIUniformData gi{};
+        gi.gridMinVoxelSize = Vec4(20, 20, 20, 0.01f);
+        gi.volume           = Vec4(1, 1, 1, 1);
+        gi.limits.z         = 1;
+        gi.lighting         = Vec4(0, 1, 0, 1);
+        SceneUniformData lighting{};
+        lighting.environment            = Vec4(1, 0, 1, 0);
+        lighting.environmentOrientation = Vec4(0, 0, 0, 1);
+        RDGComputePassDesc pass;
+        pass.SetShaderProgramName("RayHitLightingCheckSP");
+        pass.SetPassTag("LightFixturePerInstanceCheck");
+        pass.BindValue("uGISettings", gi);
+        pass.BindValue("uSceneData", lighting);
+        queries.BindInputs(pass, scene);
+        for (const char* name : {"EnvironmentRows", "EnvironmentColumns", "EnvironmentLuminance", "EnvironmentTiles",
+                                 "EnvironmentSources", "EnvironmentResidualRows", "EnvironmentResidualColumns"})
+        {
+            pass.BindStorageBuffer(name, distribution);
+        }
+        pass.BindSampledTexture("coneEnvironmentMap", sampler, environment->GetDefaultView());
+        pass.BindStorageBuffer("Results", output, RDGContentGuarantee::eFullWrite);
+        graph.AddComputePass(std::move(pass)).RecordPassCommands([](RDGPassCmdEncoder& encoder) { encoder.Dispatch(2, 1, 1); });
+        graph.AddTransferPass("ReadFixtureCheck").CopyBuffer(output, readback, {0, 0, 6 * sizeof(Vec4)}).NeverCull();
+        ASSERT_TRUE(graph.End()) << graph.GetResult().message;
+        const bool succeeded = device->ExecuteRenderGraph(graph);
+        queries.OnRenderGraphExecuted(succeeded ? RenderFrameResult::eSubmitted : RenderFrameResult::eFailed);
+        ASSERT_TRUE(succeeded);
+        device->WaitForIdle();
+        const Vec4* values = reinterpret_cast<const Vec4*>(readback->Map());
+        ASSERT_NE(values, nullptr);
+        EXPECT_FLOAT_EQ(values[2].y, 1.0f); // Instance 0 (shared mesh, no light): blocks shadow ray.
+        EXPECT_FLOAT_EQ(values[3].y, 0.0f); // Instance 1 (shared mesh, encloses light): shadow ray passes through.
+        EXPECT_NEAR(values[4].x, 0.75f, 1e-5f);
+        EXPECT_NEAR(values[5].x, 0.75f, 1e-5f);
+        readback->Unmap();
         queries.Destroy();
         scene.Destroy();
     }

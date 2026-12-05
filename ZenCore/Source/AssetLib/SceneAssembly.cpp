@@ -435,6 +435,8 @@ NodeId AppendInstance(SceneAsset&                       target,
         {
             child = OffsetId(child, nodeOffset);
         }
+        node.enclosureNode      = OffsetId(node.enclosureNode, nodeOffset);
+        node.enclosureMaterial  = OffsetId(node.enclosureMaterial, offsets.material);
         node.mesh               = OffsetId(node.mesh, offsets.mesh);
         node.skin               = OffsetId(node.skin, skinOffset);
         node.camera             = OffsetId(node.camera, offsets.camera);

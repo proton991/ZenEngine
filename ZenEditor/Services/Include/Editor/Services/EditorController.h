@@ -73,7 +73,8 @@ public:
 
     // The slider range of a light of this type in the loaded scene: up to where GI saturates (rc::MaxLightIntensity).
     // Larger intensities are valid; they brighten only the direct light.
-    float GetMaxLightIntensity(rc::SceneLightType type) const;
+    const std::string* GetLightEnclosureMaterialName(rc::LightId id) const;
+    float              GetMaxLightIntensity(rc::SceneLightType type) const;
 
     // Physical units per renderer intensity unit for a light of this type: candela for point and spot lights, whose
     // renderer intensity is scaled by the squared scene normalization to keep illuminance, and lux for directional

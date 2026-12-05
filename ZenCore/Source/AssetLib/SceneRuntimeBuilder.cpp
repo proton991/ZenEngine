@@ -280,6 +280,7 @@ void BuildCameraAndLight(const SceneAsset& asset, const NodeAsset& source, sg::N
         const LightAsset&    definition = asset.lights[source.light.value];
         UniquePtr<sg::Light> light      = MakeUnique<sg::Light>(definition.name);
         light->sourceIndex              = source.light.value;
+        light->enclosure                = {source.enclosureNode.value, source.enclosureMaterial.value};
         light->SetType(static_cast<sg::LightType>(definition.kind));
         sg::LightProperties properties;
         properties.position = Vec3(world[3]);

@@ -12,6 +12,10 @@ layout(local_size_x = 64) in;
 // Only the member above this probe's horizon contributes to the GGX integral.
 shared vec4 cellValues[32];
 shared vec4 cellAxes[32];
+shared uint neighborIndex[64];
+shared vec4 neighborNormalWeight[64];
+shared uint neighborMeta[64];
+shared uint neighborCount;
 uint        ProbeHemisphereCell(uint cell)
 {
     uint x = cell & 7u, y = cell >> 3u;
@@ -82,12 +86,75 @@ void main()
         vec4  value     = vec4(0);
         float observed  = ProbeObservedFrames(index);
         float total     = ProbeHistoryWindow(observed);
-        float wide      = ProbeHitAngleStrength(probe, observed);
+        // An atlas cell has far fewer observations than the diffuse hemisphere.
+        // Use retained observations to set its spatial footprint and outlier confidence.
+        float outlier = 1.0 - smoothstep(8.0, 32.0, total);
+        float wide    = ProbeHitAngleStrength(probe, total);
+        if (lane == 0u)
+        {
+            neighborCount = 0u;
+        }
+        barrier();
+        if (probe.position.w != 0.0 && screenProbe.control.w != 0.0)
+        {
+            // A new probe has one frame of a few rays per cell. Like the diffuse filter, widen its footprint
+            // while it is young: from 3 x 3 probes for a mature one to 7 x 7 for a new one. Precompute valid
+            // neighbours and their plane/angle weights once per workgroup instead of 64x per octahedral cell.
+            float radius        = 1.0 + 2.0 * wide * wide * wide;
+            int   reach         = int(ceil(radius));
+            float spread        = 1.0 + 1.5 * wide;
+            float angleStrength = wide * smoothstep(2.0, 6.0, probe.normal.w);
+            vec4  nearest       = vec4(0);
+            float minimumReach  = 0.0;
+            if (angleStrength > 0.0)
+            {
+                nearest = ProbeNearSurface(index);
+                if (nearest.w > 0.0)
+                {
+                    vec4 clip    = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
+                    minimumReach = 1.25 * ProbeDirectionSpacing(clip, probe.normal.xyz, nearest.xyz);
+                }
+            }
+            uint side           = uint(2 * reach + 1);
+            uint candidateTotal = side * side;
+            if (lane < candidateTotal)
+            {
+                int   x = int(lane % side) - reach;
+                int   y = int(lane / side) - reach;
+                ivec2 q = tile + ivec2(x, y);
+                if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(screenProbe.grid.xy))))
+                {
+                    uint        other       = uint(q.x) + uint(q.y) * screenProbe.grid.x;
+                    ScreenProbe sampleProbe = probes[other];
+                    if (other != index && sampleProbe.position.w != 0.0)
+                    {
+                        int   ring     = max(abs(x), abs(y));
+                        bool  adjacent = ring <= 1;
+                        float weight   = exp(-.5 * float(x * x + y * y) / (spread * spread))
+                                       * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, sampleProbe)
+                                       * float(probe.source.w == sampleProbe.source.w) * (adjacent ? 1.0 : wide)
+                                       * clamp(radius + 1.0 - float(ring), 0.0, 1.0);
+                        if (angleStrength > 0.0 && weight > 0.0)
+                        {
+                            weight *= mix(1.0,
+                                          ProbeHitAngleWeight(probe.position.xyz, nearest, sampleProbe.position.xyz,
+                                                              ProbeNearSurface(other), minimumReach),
+                                          angleStrength);
+                        }
+                        if (weight > 0.0 || (adjacent && outlier > 0.0))
+                        {
+                            uint slot                  = atomicAdd(neighborCount, 1u);
+                            neighborIndex[slot]        = other;
+                            neighborNormalWeight[slot] = vec4(sampleProbe.normal.xyz, weight * SpecularHistoryWeight(other));
+                            neighborMeta[slot]         = (uint(9 + x + y) % 3u) | (adjacent ? 4u : 0u);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
         if (upper)
         {
-            // An atlas cell has far fewer observations than the diffuse hemisphere.
-            // Keep its outlier test tied to observed frames, independently of diffuse noise.
-            float outlier     = 1.0 - smoothstep(8.0, 32.0, observed);
             uvec2 packed      = probeSpecularData[index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
             value             = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
             vec3 groupWeight  = vec3(total, 0, 0);
@@ -95,68 +162,29 @@ void main()
             value            *= total;
             // Brightest adjacent probe on any surface (negative: none).
             float nearestPeak = -1.0;
-            if (screenProbe.control.w != 0.0)
+            uint  count       = neighborCount;
+            for (uint i = 0u; i < count; ++i)
             {
-                // A new probe has one frame of a few rays per cell. Like the diffuse filter, widen its footprint
-                // while it is young: from 3 x 3 probes for a mature one to 7 x 7 for a new one. Its angle test
-                // keeps the wider footprint from carrying light across a junction until both fade out together.
-                int   reach         = wide > 0.0 ? 3 : 1;
-                float spread        = 1.0 + 1.5 * wide;
-                float angleStrength = wide * smoothstep(2.0, 6.0, probe.normal.w);
-                vec4  nearest       = vec4(0);
-                float minimumReach  = 0.0;
-                if (angleStrength > 0.0)
+                vec4 nw = neighborNormalWeight[i];
+                if (dot(axis, nw.xyz) > 0.0)
                 {
-                    nearest = ProbeNearSurface(index);
-                    if (nearest.w > 0.0)
+                    float weight         = nw.w;
+                    uvec2 sampleValue    = probeSpecularData[neighborIndex[i] * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
+                    vec4  sampleRadiance = vec4(unpackHalf2x16(sampleValue.x), unpackHalf2x16(sampleValue.y));
+                    if (outlier > 0.0)
                     {
-                        vec4 clip    = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
-                        minimumReach = 1.25 * ProbeDirectionSpacing(clip, probe.normal.xyz, nearest.xyz);
-                    }
-                }
-                for (int y = -reach; y <= reach; ++y)
-                {
-                    for (int x = -reach; x <= reach; ++x)
-                    {
-                        ivec2 q = tile + ivec2(x, y);
-                        if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(screenProbe.grid.xy))))
+                        uint  meta          = neighborMeta[i];
+                        float luma          = HybridLuminance(sampleRadiance.rgb);
+                        uint  group         = meta & 3u;
+                        groupLuma[group]   += luma * weight;
+                        groupWeight[group] += weight;
+                        if ((meta & 4u) != 0u)
                         {
-                            uint        other       = uint(q.x) + uint(q.y) * screenProbe.grid.x;
-                            ScreenProbe sampleProbe = probes[other];
-                            bool        adjacent    = max(abs(x), abs(y)) <= 1;
-                            float       weight      = exp(-.5 * float(x * x + y * y) / (spread * spread))
-                                                    * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, sampleProbe)
-                                                    * float(other != index && probe.source.w == sampleProbe.source.w)
-                                                    * float(dot(axis, sampleProbe.normal.xyz) > 0.0) * (adjacent ? 1.0 : wide);
-                            if (angleStrength > 0.0 && weight > 0.0)
-                            {
-                                weight *= mix(1.0,
-                                              ProbeHitAngleWeight(probe.position.xyz, nearest, sampleProbe.position.xyz,
-                                                                  ProbeNearSurface(other), minimumReach),
-                                              angleStrength);
-                            }
-                            if (weight > 0.0 || (adjacent && outlier > 0.0))
-                            {
-                                weight               *= SpecularHistoryWeight(other);
-                                uvec2 sampleValue     = probeSpecularData[other * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
-                                vec4  sampleRadiance  = vec4(unpackHalf2x16(sampleValue.x), unpackHalf2x16(sampleValue.y));
-                                if (outlier > 0.0)
-                                {
-                                    float luma          = HybridLuminance(sampleRadiance.rgb);
-                                    uint  group         = uint(9 + x + y) % 3u;
-                                    groupLuma[group]   += luma * weight;
-                                    groupWeight[group] += weight;
-                                    if (adjacent && other != index && sampleProbe.position.w != 0.0
-                                        && dot(axis, sampleProbe.normal.xyz) > 0.0)
-                                    {
-                                        nearestPeak = max(nearestPeak, luma);
-                                    }
-                                }
-                                value += sampleRadiance * weight;
-                                total += weight;
-                            }
+                            nearestPeak = max(nearestPeak, luma);
                         }
                     }
+                    value += sampleRadiance * weight;
+                    total += weight;
                 }
             }
             value /= total;

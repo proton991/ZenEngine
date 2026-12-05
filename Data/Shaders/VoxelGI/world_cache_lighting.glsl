@@ -13,7 +13,5 @@ layout(std430, set = 1, binding = 78) readonly buffer WorldCacheLighting
     uvec4      lightFootprint[9];
     uvec4      nextLightFootprint[9];
     SceneLight lastLights[33];
-    // Last, for the CPU seed-count readback.
-    uvec4 seedCounts; // age-zero probes, exact warm hits, warm parent hits
 };
 #endif

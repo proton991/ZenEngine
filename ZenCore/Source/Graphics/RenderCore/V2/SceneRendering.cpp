@@ -175,6 +175,10 @@ bool SceneRendering::CommitScene(std::string& error)
 
                 m_runtimeLightIds.push_back(entry.id);
             }
+            if (!m_includeLampShadesInGI)
+            {
+                m_scene->SetGIEnclosures(m_appliedLights, false);
+            }
         }
 
         rc::RendererServer& server = *m_device.GetRendererServer();
@@ -265,6 +269,7 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
         replacements.push_back({runtimeId, light.light});
 
         lightsChanged |= index >= m_appliedLights.size() || light.id != m_appliedLights[index].id
+                      || light.origin != m_appliedLights[index].origin
                       || !rc::EqualSceneLight(light.light, m_appliedLights[index].light);
     }
 
@@ -298,32 +303,41 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
 
     if (valid)
     {
-        if (m_scene)
+        if (m_scene && lightsChanged)
         {
-            if (lightsChanged)
+            valid = m_scene->ReplaceLights(replacements);
+
+            if (valid)
             {
-                valid = m_scene->ReplaceLights(replacements);
+                m_appliedLights = settings.lights;
 
-                if (valid)
+                m_runtimeLightIds.clear();
+
+                for (const rc::LightEntry& entry : replacements)
                 {
-                    m_appliedLights = settings.lights;
-
-                    m_runtimeLightIds.clear();
-
-                    for (const rc::LightEntry& entry : replacements)
-                    {
-                        m_runtimeLightIds.push_back(entry.id);
-                    }
-                }
-
-                // A different shadow array may now fit, so a latched fallback gets one new attempt.
-                if (valid && rc::CountShadowFaces(lights) != rc::CountShadowFaces(appliedLights))
-                {
-                    server.ResetRenderingFailure();
+                    m_runtimeLightIds.push_back(entry.id);
                 }
             }
 
-            valid = valid && m_scene->SetCameraLight(settings.cameraLight);
+            // A different shadow array may now fit, so a latched fallback gets one new attempt.
+            if (valid && rc::CountShadowFaces(lights) != rc::CountShadowFaces(appliedLights))
+            {
+                server.ResetRenderingFailure();
+            }
+        }
+
+        if (valid && (lightsChanged || m_includeLampShadesInGI != settings.includeLampShadesInGI))
+        {
+            if (m_scene)
+            {
+                m_scene->SetGIEnclosures(settings.lights, settings.includeLampShadesInGI);
+            }
+            m_includeLampShadesInGI = settings.includeLampShadesInGI;
+        }
+
+        if (valid && m_scene)
+        {
+            valid = m_scene->SetCameraLight(settings.cameraLight);
             valid = valid && m_scene->SetTransparencySettings(settings.transparency);
             if (valid)
             {

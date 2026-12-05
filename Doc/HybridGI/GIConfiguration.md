@@ -14,7 +14,6 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 | `voxel_gi_method` | `--gi-method` | Method, All combinations | `screen-probes`, `pixel-gather` ([fallback methods](#fallback-methods-and-the-ray-query-tier) also load) |
 | `voxel_gi_tracing` | `--gi-tracing` | Tracing, All combinations | `auto`, `compute`, `rt-pipeline` (`ray-queries` also loads) |
 | `voxel_gi_pixel_resolution_divisor` | `--gi-pixel-resolution-divisor` | GI resolution | `auto`, `1`, `2`, `4` |
-| `voxel_gi_probe_mode`, `voxel_gi_lumen_max_ray_intensity` | `--gi-probe-mode`, `--gi-lumen-max-ray-intensity` | Probe layout ([screen-probe layout](#screen-probe-layout)); the clamp has no control | `anchored`, `lumen`; above `0` up to `65504` (default `10`) |
 | `voxel_gi_anchored_probe_history_frames` | `--gi-anchored-probe-history-frames` | Probe history frames | `1`–`128` (default `32`) |
 | `voxel_gi_restir_spatial`, `voxel_gi_restir_spatial_samples` | `--gi-restir-spatial(-samples)` | Spatial reuse, Reuse neighbors | `true`/`false`, `1`–`4` |
 | `voxel_gi_field_resolution`, `voxel_resolution` | `--gi-field-resolution`, `--gi-voxel-resolution` | Compute: distance field cells, material voxels | `32`/`64`, `64`/`128`/`256` |
@@ -132,36 +131,19 @@ The [eye-check instructions](ProbeFreeGatherPlan.md#e-the-users-eye-check) inclu
 
 ### Screen-probe layout
 
-Screen probes have two layouts. The setting is `probeMode` in a setup's `rendering.gi.cone`,
-`voxel_gi_probe_mode` in `Data/engine.cfg`, `--gi-probe-mode` for ZenApp, and **Probe layout** in the panel, under
-the screen-probe method.
+Screen probes use the Anchored layout. **Probe history frames** sets the maximum temporal window for probe lighting (1–128, default 32). At 1, the probes use the current frame’s radiance. Receiver-pixel history is independent. Pixel Gather has its own history settings.
 
-| Layout | What it does |
-|---|---|
-| `anchored` (default) | World-anchored 8-pixel probes that keep their lighting history, then the screen-probe pixel history |
-| `lumen` | Lumen's screen probe gather: 16-pixel probes re-placed on a jittered grid every frame, with adaptive probes where the grid misses surfaces, 64 importance-sampled rays per probe that read Lumen's radiance cache beyond a handoff distance, a per-ray clamp, three filter passes, SH3 irradiance, a per-pixel gather, a 32-frame pixel history (Lumen keeps 10) and half-resolution hardware-ray short-range AO |
+At one frame, each world anchor retraces a repeatable set of directions against current geometry and lights.
+With specular GI enabled it traces 48 directions, the same budget that newly placed multi-frame probes use.
+Mature multi-frame probes trace 32 directions and accumulate across frames.
 
-- **Scope.** `lumen` applies only to the screen-probe method on the RT pipeline tier. On the Compute and ray-query
-  tiers the probes stay anchored, and the panel says so. Device capability decides this, never device or driver
-  identity.
-- **Clamp.** `lumenMaxRayIntensity` (`voxel_gi_lumen_max_ray_intensity`, `--gi-lumen-max-ray-intensity`, default 10)
-  limits each Lumen probe ray's radiance to that maximum channel value before the composite, as Lumen's
-  `r.Lumen.ScreenProbeGather.MaxRayIntensity` does. It applies only to the Lumen layout and has no panel control.
-- **Radiance cache.** The Lumen layout always uses the probe radiance cache with its far field, as Lumen does (about
-  42 MB), and spends Lumen's update budget: every new cache probe, then at most 100 updates a frame, oldest first
-  (`r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget`). `probeRadianceCache`
-  (`--gi-probe-radiance-cache`) applies to anchored probes only. Without the memory for the cache, the Lumen probes
-  trace full-length rays and their lighting PDF reads the world cache.
-- **Probe history frames** sets the maximum accumulation window for anchored diffuse and specular probe lighting.
-  Set it to 1 to use the current frame's probe samples. The final gather has a separate per-pixel history.
-  Changing the window resets the screen histories for the comparison.
-- **Preset.** The optimal configuration keeps the chosen layout, anchored history length and Lumen ray clamp.
-  Older setups default to anchored probes with a 32-frame window.
-- **Temporal accumulation.** The Lumen layout's pixel history and its short-range AO follow `temporal`. Without it,
-  the raw gather is final and has no AO (a debug configuration).
-- **Status.** The Lumen layout is complete in code and awaits the user's eye check against anchored probes. The
-  [plan](LumenProbeModePlan.md) records its design, its deliberate differences from Lumen, the stages and the
-  eye-check commands.
+Older setups containing `probeMode` or `lumenMaxRayIntensity` still load. Remove `--gi-probe-mode` and `--gi-lumen-max-ray-intensity` from saved ZenApp command lines.
+
+With the December 5 capture inputs present under `build/checks`, run
+`python tools/gi_cleanup_replay.py --tag local-check --suite scroll --conds matched --no-profile`
+to replay the stair scroll at 4K. The replay checks the gather method, framebuffer and GI extents,
+and the Anchored history limit recorded by ZenApp. Its default modes are Anchored at 1 and 32
+frames and half-resolution Pixel Gather.
 
 ## Screen-probe junction drift
 

@@ -10,9 +10,7 @@
 #    define HYBRID_RECORDED_HIT_SHADING
 #    define WRC_LIGHTING_WRITE
 #endif
-#ifndef SCREEN_PROBE_LUMEN
-#    define SCREEN_CDF_READ
-#endif
+#define SCREEN_CDF_READ
 #ifdef HYBRID_FIELD_TRAVERSAL
 #    define SCREEN_PROBE_COMPUTE
 #endif
@@ -69,23 +67,11 @@ bool ProbeSlotSample(uint slot, out uint index, out uint ray, out uint batch)
     return valid;
 }
 #endif
-#ifdef PROBE_CACHE_UPDATE
-#    include "probe_cache.glsl"
-#    include "probe_cache_chunk.glsl"
-#elif defined(PROBE_CACHE_FAR)
-#    include "probe_cache_lookup.glsl"
-#endif
-// The anchored probes' direction proposals. The Lumen probes draw their rays in lumen_probe_generate_rays.glsl and
-// share only the trace and shade passes.
-#ifndef SCREEN_PROBE_LUMEN
 // Lanes drawn from the environment's importance distribution when it lights the scene. Without
 // them a new probe finds the sun and bright sky only by chance: too dark until a rare hit, and
 // a sparkle when one arrives, for hundreds of frames after the view turns.
 const uint kProbeEnvironmentLanes = 4u;
-// Until a newly exposed probe has four frames of history, spend half of each
-// existing batch on the HDR environment, then restore the local-light proposals.
-const float kProbeColdFrames = 4.0;
-bool        ProbeEnvironmentSampling()
+bool       ProbeEnvironmentSampling()
 {
     return sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y > 0.0
         && EnvironmentRow(screenProbe.residualEnvironment != 0u, ZEN_ENVIRONMENT_IMPORTANCE_ROWS) > 0.0;
@@ -97,15 +83,6 @@ float ProbeCDFBoundary(uint index, uint boundary)
     vec2 pair  = unpackUnorm2x16(probeCDF[index * screenProbe.layoutInfo.z + entry / 2u]);
     return boundary == 0u ? 0.0 : pair[entry & 1u];
 }
-#    ifdef SCREEN_PROBE_SAMPLE_HITS
-// Read the four conditional weights frozen with this coarse CDF bin. Zero codes use equal areas.
-vec4 ProbeSubcellWeights(uint index, uint bin)
-{
-    uint word = probeCDF[index * screenProbe.layoutInfo.z + ZEN_SCREEN_PROBE_PROPOSAL_WORDS + bin / 4u];
-    uint code = (word >> (8u * (bin & 3u))) & 255u;
-    return code == 0u ? vec4(1) : vec4((uvec4(code) >> uvec4(0u, 2u, 4u, 6u)) & 3u);
-}
-#    endif
 vec4 ProbeSampleDirection(uint        index,
                           uint        ray,
                           ScreenProbe probe,
@@ -121,39 +98,47 @@ vec4 ProbeSampleDirection(uint        index,
     vec3  direction;
     float pdf;
     bool  cold             = ProbeColdAge(index) <= kProbeColdFrames;
-    uint  environmentCount = ProbeEnvironmentSampling() ? (cold ? 2u * kProbeEnvironmentLanes : kProbeEnvironmentLanes) : 0u;
-    uint  localCount       = weightSum > 1e-20 ? uint(3 * ZEN_SCREEN_PROBE_RAYS / 4) - environmentCount : 0u;
-    uint  uniformCount     = (uint(ZEN_SCREEN_PROBE_RAYS) - environmentCount) / 2u - localCount / 2u;
-    uint  cdfCount         = uint(ZEN_SCREEN_PROBE_RAYS) - localCount - uniformCount - environmentCount;
-    // A cold probe can inherit a learned guide before it has seen a nearby
-    // lamp. Keep half of the lamp lanes so its measured PDF covers both guides.
-    uint replaceableLights  = cold ? localCount / 2u : localCount;
-    uint learnedCount       = hasLearned ? min(uint(ZEN_SCREEN_PROBE_RAYS / 4), replaceableLights + cdfCount / 2u) : 0u;
-    uint fromLights         = min(replaceableLights, learnedCount);
-    localCount             -= fromLights;
-    cdfCount               -= learnedCount - fromLights;
-#    ifdef SCREEN_PROBE_SAMPLE_HITS
-    if ((probeCDF[index * screenProbe.layoutInfo.z + 33u] & kProbeAtlasGuide) != 0u)
+    bool  residualSky      = screenProbe.residualEnvironment != 0u;
+    uint  environmentCount = ProbeEnvironmentSampling() ? (residualSky && !cold ? 2u : kProbeEnvironmentLanes) : 0u;
+    uint  localCount, hemisphereCount, learnedCount, cdfCount;
+    if (cold)
     {
-        uniformCount     = 3u;
-        localCount       = weightSum > 1e-20 ? 4u : 0u;
-        environmentCount = min(environmentCount, 2u);
-        learnedCount     = hasLearned ? 2u - environmentCount : 0u;
-        cdfCount         = uint(ZEN_SCREEN_PROBE_RAYS) - uniformCount - localCount - environmentCount - learnedCount;
+        // On an uncovered receiver only current lights and the sky have reliable directional guides.
+        // A single-frame quadrature also needs proposals independent of its own fixed directions.
+        localCount      = weightSum > 1e-20 ? uint(ZEN_SCREEN_PROBE_RAYS / 4) : 0u;
+        hemisphereCount = uint(ZEN_SCREEN_PROBE_RAYS) - environmentCount - localCount;
+        learnedCount    = 0u;
+        cdfCount        = 0u;
     }
-#    endif
-    if (ray < uniformCount)
+    else
     {
-        // The stratification grid must tile every uniform lane.
-        uint columns = uniformCount >= 4u ? uniformCount / 2u : uniformCount;
-        u            = (vec2(ray % columns, ray / columns) + u) / vec2(columns, uniformCount / columns);
-        float radius = sqrt(max(0.0, 1.0 - u.x * u.x));
-        direction = HybridBasis(normal) * vec3(radius * cos(2.0 * HYBRID_PI * u.y), radius * sin(2.0 * HYBRID_PI * u.y), u.x);
+        // Per-pixel source rays already integrate compact HDR sources. Give broad incident
+        // directions enough lanes to cover indirect surfaces when tracing the residual sky.
+        localCount      = weightSum > 1e-20 ? (residualSky ? 4u : uint(3 * ZEN_SCREEN_PROBE_RAYS / 4) - environmentCount) : 0u;
+        hemisphereCount = residualSky ? (localCount != 0u ? 6u : 8u)
+                                      : (uint(ZEN_SCREEN_PROBE_RAYS) - environmentCount) / 2u - localCount / 2u;
+        cdfCount        = uint(ZEN_SCREEN_PROBE_RAYS) - localCount - hemisphereCount - environmentCount;
+        learnedCount =
+            hasLearned ? min(uint(ZEN_SCREEN_PROBE_RAYS / 4), residualSky ? cdfCount : localCount + cdfCount / 2u) : 0u;
+        uint fromLights  = residualSky ? 0u : min(localCount, learnedCount);
+        localCount      -= fromLights;
+        cdfCount        -= learnedCount - fromLights;
     }
-    else if (ray < uniformCount + localCount)
+    if (ray < hemisphereCount)
+    {
+        // The stratification grid tiles all hemisphere lanes.
+        uint columns = hemisphereCount >= 4u ? hemisphereCount / 2u : hemisphereCount;
+        u            = (vec2(ray % columns, ray / columns) + u) / vec2(columns, hemisphereCount / columns);
+        // Draw a cosine-weighted direction with a one-quarter uniform component to cover grazing reflection cells.
+        float cosine = (sqrt(1.0 + 48.0 * u.x) - 1.0) / 6.0;
+        float radius = sqrt(max(0.0, 1.0 - cosine * cosine));
+        direction =
+            HybridBasis(normal) * vec3(radius * cos(2.0 * HYBRID_PI * u.y), radius * sin(2.0 * HYBRID_PI * u.y), cosine);
+    }
+    else if (ray < hemisphereCount + localCount)
     {
         // Stratify the light mixture across lanes, then remap into the selected lobe.
-        float ring     = (float(ray - uniformCount) + u.x) / float(localCount);
+        float ring     = (float(ray - hemisphereCount) + u.x) / float(localCount);
         uint  selected = 0u;
         while (selected < 7u && ring >= weights[selected])
         {
@@ -163,9 +148,9 @@ vec4 ProbeSampleDirection(uint        index,
         ring      = clamp(ring / max(weights[selected], 1e-20), 0.0, 1.0);
         direction = ProbeLightSample(axes[selected], vec2(ring, u.y), lobes[selected]);
     }
-    else if (ray < uniformCount + localCount + learnedCount)
+    else if (ray < hemisphereCount + localCount + learnedCount)
     {
-        float select = (float(ray - uniformCount - localCount) + u.x) / float(learnedCount);
+        float select = (float(ray - hemisphereCount - localCount) + u.x) / float(learnedCount);
         uint  group  = 0u;
         while (group < 2u && select >= learned[group].weight)
         {
@@ -175,24 +160,18 @@ vec4 ProbeSampleDirection(uint        index,
         u.x       = clamp(select / max(learned[group].weight, 1e-20), 0.0, 1.0);
         direction = HybridHenyeyGreensteinSample(learned[group].axis, u, learned[group].concentration);
     }
-    else if (ray < uniformCount + localCount + learnedCount + environmentCount)
+    else if (ray < hemisphereCount + localCount + learnedCount + environmentCount)
     {
         // Stratify the environment's row selection across its lanes.
-        float row = (float(ray - uniformCount - localCount - learnedCount) + u.y) / float(environmentCount);
+        float row = (float(ray - hemisphereCount - localCount - learnedCount) + u.y) / float(environmentCount);
         float environmentPdf;
         direction = SampleEnvironmentDistribution(vec2(u.x, min(row, 0.99999994)), screenProbe.residualEnvironment != 0u,
                                                   environmentPdf);
     }
     else
     {
-        float selection = (float(ray - uniformCount - localCount - learnedCount - environmentCount) + u.x) / float(cdfCount);
-#    ifdef SCREEN_PROBE_SAMPLE_HITS
-        if ((screenProbe.layoutInfo.y & 2u) != 0u)
-        {
-            selection = min(selection, .99999994);
-        }
-#    endif
-        uint lo = 0u, hi = 64u;
+        float selection = (float(ray - hemisphereCount - localCount - learnedCount - environmentCount) + u.x) / float(cdfCount);
+        uint  lo = 0u, hi = 64u;
         for (uint step = 0u; step < 6u; ++step)
         {
             uint middle = (lo + hi) / 2u;
@@ -209,52 +188,19 @@ vec4 ProbeSampleDirection(uint        index,
         uvec2 binCell = uvec2(lo & 7u, lo >> 3u);
         vec2  within  = vec2((selection - a) / max(b - a, 1e-20), u.y);
         vec2  oct     = (vec2(binCell) + within) / 8.0;
-#    ifdef SCREEN_PROBE_SAMPLE_HITS
-        if ((screenProbe.layoutInfo.y & 2u) != 0u)
-        {
-            vec4  weights = ProbeSubcellWeights(index, lo);
-            uvec2 offset  = min(uvec2(within * 2.0), uvec2(1));
-            if (any(notEqual(weights, weights.xxxx)))
-            {
-                // Select against integer boundaries so rounding cannot select a zero-weight child.
-                float t     = clamp(within.x, 0.0, .99999994) * dot(weights, vec4(1));
-                uint  child = 0u;
-                while (child < 3u && t >= weights[child])
-                {
-                    t -= weights[child];
-                    ++child;
-                }
-                offset = uvec2(child & 1u, child >> 1u);
-                within = .5 * (vec2(offset) + vec2(t / weights[child], u.y));
-            }
-            // At a zero-weight boundary, oct16 rounding can otherwise place the drawn ray
-            // in a cell with no CDF support. Codes on the folded chart's seams are ambiguous.
-            uvec2 fine    = 2u * binCell + offset;
-            uvec2 lowest  = max((fine * 65535u + 15u) / 16u, uvec2(1u));
-            uvec2 highest = min(((fine + 1u) * 65535u + 15u) / 16u - 1u, uvec2(65534u));
-            vec2  code    = round((vec2(binCell) + within) * (65535.0 / 8.0));
-            oct           = clamp(code, vec2(lowest), vec2(highest)) / 65535.0;
-        }
-#    endif
-        direction = DecodeGBufferNormal(oct);
+        direction     = DecodeGBufferNormal(oct);
     }
     // Recorded hits store the direction as 16-bit octahedral coordinates (screen_probe_hits.glsl), and the hit
     // trace and its miss shading use the decoded direction. Evaluate the density for exactly that direction:
     // next to a source tile's edge or on a steep radiance gradient, the stored and the drawn direction can see
     // a different density or a different side of the tile. Re-encoding the decoded direction gives the same code.
     direction         = DecodeGBufferNormal(unpackUnorm2x16(packUnorm2x16(EncodeGBufferNormal(direction))));
-    uint  bin         = ProbeOctBin(direction);
-    float probability = ProbeCDFBoundary(index, bin + 1u) - ProbeCDFBoundary(index, bin);
-
-#    ifdef SCREEN_PROBE_SAMPLE_HITS
-    if ((screenProbe.layoutInfo.y & 2u) != 0u)
+    float probability = 0.0;
+    if (cdfCount != 0u)
     {
-        // All five proposals enter the same MIS density. Use the actually recorded direction's fine cell.
-        uvec2 cell     = min(uvec2(EncodeGBufferNormal(direction) * 16.0), uvec2(15u));
-        vec4  weights  = ProbeSubcellWeights(index, bin);
-        probability   *= 4.0 * weights[(cell.x & 1u) | ((cell.y & 1u) << 1u)] / dot(weights, vec4(1));
+        uint bin    = ProbeOctBin(direction);
+        probability = ProbeCDFBoundary(index, bin + 1u) - ProbeCDFBoundary(index, bin);
     }
-#    endif
     float localPdf = 0.0;
     for (uint i = 0u; i < 8u; ++i)
     {
@@ -273,8 +219,9 @@ vec4 ProbeSampleDirection(uint        index,
     float environmentDensity = environmentCount == 0u                ? 0.0
                              : screenProbe.residualEnvironment != 0u ? EnvironmentResidualPDF(direction, source)
                                                                      : EnvironmentPDF(direction);
-    pdf = (float(uniformCount) * (.5 / HYBRID_PI) + float(localCount) * localPdf + float(environmentCount) * environmentDensity
-           + float(cdfCount) * probability * ProbeOctDensity(direction) + float(learnedCount) * learnedPdf)
+    pdf = (float(hemisphereCount) * ((.125 + .75 * max(dot(normal, direction), 0.0)) / HYBRID_PI) + float(localCount) * localPdf
+           + float(environmentCount) * environmentDensity + float(cdfCount) * probability * ProbeOctDensity(direction)
+           + float(learnedCount) * learnedPdf)
         / float(ZEN_SCREEN_PROBE_RAYS);
     return vec4(direction, max(pdf, 1e-20));
 }
@@ -318,53 +265,59 @@ float ProbeLoadGuides(ScreenProbe   probe,
         weights[i] /= max(weightSum, 1e-20);
     }
     learnedWeight = 0.0;
-    for (uint i = 0u; i < 3u; ++i)
+    if (ProbeColdAge(index) > kProbeColdFrames)
     {
-        learned[i]     = ProbeReadLobe(probeCDF[lightOffset + 2u + i], probeCDF[lightOffset + 5u + i]);
-        learnedWeight += learned[i].weight;
-    }
-    for (uint i = 0u; i < 3u; ++i)
-    {
-        learned[i].weight /= max(learnedWeight, 1e-20);
+        for (uint i = 0u; i < 3u; ++i)
+        {
+            learned[i]     = ProbeReadLobe(probeCDF[lightOffset + 2u + i], probeCDF[lightOffset + 5u + i]);
+            learnedWeight += learned[i].weight;
+        }
+        for (uint i = 0u; i < 3u; ++i)
+        {
+            learned[i].weight /= max(learnedWeight, 1e-20);
+        }
     }
     return weightSum;
 }
-#endif
 // Anchored probes keep their sequence when reprojected to another tile.
 uint ProbeAnchorSeed(ScreenProbe probe)
 {
     uvec3 anchor = floatBitsToUint(probe.position.xyz);
     return HybridHash(anchor.x ^ HybridHash(anchor.y) ^ HybridHash(anchor.z));
 }
-#ifndef SCREEN_PROBE_LUMEN
+// Without temporal integration, use a reproducible quadrature at each world anchor.
+// Retrace it against current geometry and lighting every frame.
+uint ProbeSamplingFrame()
+{
+    return screenProbe.layoutInfo.w == 1u ? screenProbe.layoutInfo.y : hybrid.sampling.x;
+}
 // Each 64-frame block has an independent scramble and a fixed proposal. Later batches take a
 // contiguous power-of-two Sobol interval, which covers each new receiver within this frame.
-vec2 ProbeBatchSample(ScreenProbe probe, uint index, uint seed, uint ray, uint batch, uint batches)
+vec2 ProbeBatchSample(uint index, uint seed, uint ray, uint batch, uint batches)
 {
     uint count       = batches - 1u;
-    uint sampleIndex = hybrid.sampling.x & 63u;
+    uint frame       = ProbeSamplingFrame();
+    uint sampleIndex = frame & 63u;
     uint dimension   = 0x83a91u;
     if (batch != 0u)
     {
         sampleIndex = sampleIndex * count + batch - 1u;
         dimension   = 0x7c51a3u ^ HybridHash(count);
     }
-    uint key = HybridHash((hybrid.sampling.x >> 6u) ^ dimension);
-    vec2 u   = HybridSkySample(uvec2(seed, ray), sampleIndex, key);
-    // Stratify all three batches in both coordinates on a newly exposed surface. Shuffle
-    // the permutation each frame so every joint stratum remains represented over time.
-    if (ProbeColdAge(index) <= kProbeColdFrames && batches == 3u)
-    {
-        uint key = HybridHash(seed ^ HybridHash(ray) ^ HybridHash(hybrid.sampling.x));
-        uint row = (batch * (1u + (key >> 31u)) + (key & 0x7fffffffu) % 3u) % 3u;
-        u        = (vec2(batch, row) + u) / 3.0;
-    }
-    return u;
+    // The initial light-only proposal and the first learned proposal use independent scrambles.
+    bool cold = ProbeColdAge(index) <= kProbeColdFrames;
+    uint key  = HybridHash((frame >> 6u) ^ dimension ^ (cold && screenProbe.layoutInfo.w > 1u ? 0x1b873593u : 0u));
+    vec2 u    = HybridSkySample(uvec2(seed, ray), sampleIndex, key);
+    // A lane samples the same proposal in each batch. Cover both coordinates within this
+    // frame, permuting rows across anchors and frames to preserve the joint distribution.
+    uint shuffle = HybridHash(seed ^ HybridHash(ray) ^ HybridHash(frame));
+    uint order   = (shuffle >> 31u) == 0u ? batch : batches - 1u - batch;
+    uint row     = (order + (shuffle & 0x7fffffffu) % batches) % batches;
+    return (vec2(batch, row) + u) / float(batches);
 }
-#endif
 uint ProbePathSeed(uint seed, uint ray, uint batch)
 {
-    return HybridHash(seed ^ HybridHash(ray) ^ HybridHash(hybrid.sampling.x) ^ HybridHash(batch));
+    return HybridHash(seed ^ HybridHash(ray) ^ HybridHash(ProbeSamplingFrame()) ^ HybridHash(batch));
 }
 #ifdef SCREEN_PROBE_SAMPLE_HITS
 // Draw the direction of every recorded sample, one thread per probe ray. Samples below the probe's
@@ -387,7 +340,7 @@ void main()
             float     weightSum = ProbeLoadGuides(probe, index, axes, weights, lobes, learned, learnedWeight);
             for (uint batch = 0u; batch < batches; ++batch)
             {
-                vec2 u = ProbeBatchSample(probe, index, seed, ray, batch, batches);
+                vec2 u = ProbeBatchSample(index, seed, ray, batch, batches);
                 vec4 sampleRay =
                     ProbeSampleDirection(index, ray, probe, u, weightSum, axes, weights, lobes, learned, learnedWeight > 0.0);
                 uint address            = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
@@ -438,29 +391,6 @@ void ProbeStoreTrace(uint address, vec3 direction, HybridRayResult hit)
         ProbeWriteResolved(address, ProbeMissRadiance(direction, hit.valid), false, hit.valid);
     }
 }
-#    ifdef PROBE_CACHE_UPDATE
-void main()
-{
-    uint record = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
-    uint slot, texel;
-    bool coarse;
-    if (ProbeCacheRay(cacheChunk.x + record, slot, texel, coarse))
-    {
-        vec4 center             = ProbeCacheCenter(slot);
-        uint side               = coarse ? 8u : 16u;
-        vec2 jitter             = HybridSkySample(uvec2(slot, texel), probeCache.control.x, 0xb497c093u);
-        vec3 direction          = DecodeGBufferNormal((vec2(texel % side, texel / side) + jitter) / float(side));
-        uint address            = ProbeRecordAddress(record);
-        probeHits[address + 4u] = packUnorm2x16(EncodeGBufferNormal(direction));
-        direction               = DecodeGBufferNormal(unpackUnorm2x16(probeHits[address + 4u]));
-        rayShading              = uvec3(0u, 3u, 2u);
-        // Tracing starts one cell diagonal outside the probe, beyond the screen probe's near field.
-        vec3 origin = center.xyz + direction * (sqrt(3.0) * center.w);
-        ProbeStoreTrace(address, direction, HardwareTraceRay(origin, direction, 1e20, true));
-        probeHits[address + 5u] = 0u; // No depth on a miss. Shading records hit distance from the probe center.
-    }
-}
-#    else
 // Trace the first segment of every screen sample still to be traced with the record-only hit shader.
 void main()
 {
@@ -475,53 +405,13 @@ void main()
             vec3        direction = ProbeHitSample(address).xyz;
             vec3        origin    = HybridTraceOrigin(probe.position.xyz, probe.normal.xyz, 0.0);
             rayShading            = uvec3(0u, 3u, 2u);
-#        ifdef PROBE_CACHE_FAR
-            uint            level;
-            ivec3           base;
-            vec3            fraction;
-            bool            covered = ProbeCacheFootprint(probe.position.xyz, level, base, fraction);
-            float           handoff = covered ? 2.0 * sqrt(3.0) * ProbeCacheWidth(level) : 1e20;
-            HybridRayResult hit     = HardwareTraceRay(origin, direction, handoff, true);
-            if (covered && !hit.hit && hit.valid)
-            {
-                bool valid, surface;
-                // Choose a contribution channel independently of the proposals that drew this direction.
-                uint  draw  = ProbePathSeed(ProbeAnchorSeed(probe) ^ 0x5be0cd19u, ray, batch);
-                float u     = float(draw >> 8u) * (1.0 / 16777216.0);
-                vec3  light = ProbeCacheFar(origin, direction, level, base, fraction, handoff, u, valid, surface);
-                if (valid)
-                {
-                    ProbeWriteResolved(address, light, surface, true);
-#            ifdef SCREEN_PROBE_LUMEN
-                    // The Lumen composite keeps each direction's nearest hit for the spatial filter; a sky read keeps
-                    // the miss distance the ray generation wrote. Lumen takes the cache's own hit distance here.
-                    if (surface)
-                    {
-                        probeHits[address + 5u] = floatBitsToUint(probeCacheSurfaceDistance);
-                    }
-#            endif
-                }
-                else
-                {
-                    // The first segment already missed. Continue at the handoff with exactly the same direction.
-                    ProbeStoreTrace(address, direction, HardwareTraceRay(origin + handoff * direction, direction, 1e20, true));
-                }
-            }
-            else
-            {
-                ProbeStoreTrace(address, direction, hit);
-            }
-#        else
             ProbeStoreTrace(address, direction, HardwareTraceRay(origin, direction, 1e20, true));
-#        endif
         }
     }
 }
-#    endif
 #elif defined(SCREEN_PROBE_SHADE_HITS)
 #    include "ray_hit_bounce.glsl"
-// A recorded cache hit and a screen-probe hit reconstruct the same surface and evaluate the same bounce.
-vec3 ProbeShadeRecorded(uint address, uint seed)
+void ProbeShadeRecorded(uint address, uint seed)
 {
     uint            flags     = probeHits[address];
     vec4            sampleRay = ProbeHitSample(address);
@@ -549,36 +439,16 @@ vec3 ProbeShadeRecorded(uint address, uint seed)
     }
     WorldCountProbe(seed, hit.position, hit.normal, found, usable);
     ProbeWriteResolved(address, emission + reflectance * diffuse, true, true);
-    return hit.position;
 }
 void main()
 {
     uint record  = ProbeComputeThread();
     uint address = ProbeRecordAddress(record);
-#    ifdef PROBE_CACHE_UPDATE
-    uint slot, texel;
-    bool coarse;
-    if (ProbeCacheRay(cacheChunk.x + record, slot, texel, coarse) && (probeHits[address] & 0xffu) == kHitRecorded)
-    {
-        vec3 position = ProbeShadeRecorded(address, HybridHash(probeCache.control.x ^ HybridHash(slot) ^ HybridHash(texel)));
-        probeHits[address + 5u] = floatBitsToUint(length(position - ProbeCacheCenter(slot).xyz));
-    }
-#    elif defined(SCREEN_PROBE_LUMEN)
-    uint index, ray, batch;
-    if (ProbeSlotSample(record, index, ray, batch) && (probeHits[address] & 0xffu) == kHitRecorded)
-    {
-        ScreenProbe probe    = probes[index];
-        vec3        position = ProbeShadeRecorded(address, ProbePathSeed(ProbeAnchorSeed(probe), ray, batch));
-        // The Lumen composite keeps each direction's nearest hit; the ray list holds the rest of the sample.
-        probeHits[address + 5u] = floatBitsToUint(length(position - probe.position.xyz));
-    }
-#    else
     uint index, ray, batch;
     if (ProbeSlotSample(record, index, ray, batch) && (probeHits[address] & 0xffu) == kHitRecorded)
     {
         ProbeShadeRecorded(address, ProbePathSeed(ProbeAnchorSeed(probes[index]), ray, batch));
     }
-#    endif
 }
 #else
 void main()
@@ -611,7 +481,7 @@ void main()
             {
                 vec3 incoming = vec3(0);
                 bool hit = false, valid = false;
-                vec2 u = ProbeBatchSample(probe, index, seed, ray, batch, batches);
+                vec2 u = ProbeBatchSample(index, seed, ray, batch, batches);
                 vec4 sampleRay =
                     ProbeSampleDirection(index, ray, probe, u, weightSum, axes, weights, lobes, learned, learnedWeight > 0.0);
                 if (dot(probe.normal.xyz, sampleRay.xyz) > 0.0)

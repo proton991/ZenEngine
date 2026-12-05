@@ -127,16 +127,6 @@ public:
     {
         return m_extent;
     }
-    // The next frame copies the new-probe seed counts, which ReadProbeSeedCounts returns once it is submitted.
-    void RequestProbeSeedCounts()
-    {
-        m_worldCache.RequestSeedCounts();
-        m_screenProbes.RequestCacheCounts();
-    }
-    glm::uvec4 ReadProbeSeedCounts() const
-    {
-        return m_worldCache.ReadSeedCounts();
-    }
     RDGTexture GetBounceOutput() const
     {
         return m_outputBounce;
@@ -144,10 +134,6 @@ public:
     RDGTexture GetRawBounceOutput() const
     {
         return m_rawBounce;
-    }
-    const ProbeRadianceCache& GetProbeRadianceCache() const
-    {
-        return m_screenProbes.GetRadianceCache();
     }
     const VoxelGISettings& GetRecordedSettings() const
     {

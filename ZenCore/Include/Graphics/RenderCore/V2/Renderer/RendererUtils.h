@@ -52,8 +52,11 @@ inline HeapVector<SceneMeshDraw> SnapshotSceneDraws(const RenderScene& scene,
 
     for (sg::Node* node : scene.GetRenderableNodes())
     {
-        for (sg::SubMesh* mesh : node->GetComponent<sg::Mesh>()->GetSubMeshes())
+        const uint32_t                  instance  = node->GetRenderableIndex();
+        const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+        for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
         {
+            const sg::SubMesh*      mesh     = subMeshes[subMeshIndex];
             const sg::MaterialData& material = mesh->GetMaterial()->index < scene.GetMaterialsData().size()
                                                  ? scene.GetMaterialsData()[mesh->GetMaterial()->index]
                                                  : mesh->GetMaterial()->data;
@@ -61,11 +64,11 @@ inline HeapVector<SceneMeshDraw> SnapshotSceneDraws(const RenderScene& scene,
             const bool solidCoverage         = material.surfaceProperties.y != static_cast<float>(sg::AlphaMode::Blend)
                                             && material.sheenColorTransmission.w == 0.0f;
 
-            if ((scene.GetInstanceMask(node->GetRenderableIndex()) & classMask) != 0
+            if ((scene.GetInstanceMask(instance) & classMask) != 0
                 && (!trianglesOnly || (mesh->topology == sg::MeshTopology::Triangles && (!opaqueCoverage || solidCoverage))))
             {
-                draws.push_back({node->GetRenderableIndex(), mesh->GetMaterial()->index, mesh->GetIndexCount(),
-                                 mesh->GetFirstIndex(), firstTriangle, mesh->topology, mesh->castsShadows});
+                draws.push_back({instance, mesh->GetMaterial()->index, mesh->GetIndexCount(), mesh->GetFirstIndex(),
+                                 firstTriangle, mesh->topology, scene.SubMeshCastsShadows(instance, subMeshIndex, *mesh)});
             }
             firstTriangle += mesh->topology == sg::MeshTopology::Triangles ? mesh->GetIndexCount() / 3 : 0;
         }

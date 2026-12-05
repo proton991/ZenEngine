@@ -41,6 +41,7 @@ template <class Archive> void Fields(Archive& archive, rc::SceneLight& value)
     archive.Field("enabled", value.enabled);
     archive.Field("castsShadows", value.castsShadows);
     archive.Field("movable", value.movable, false);
+    archive.Field("includeEnclosureInGI", value.includeEnclosureInGI, false);
 }
 
 template <class Archive> void Fields(Archive& archive, rc::RenderingLight& value)
@@ -138,22 +139,22 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("restirGI", value.restirGI, false);
     archive.Field("restirSpatialSamples", value.restirSpatialSamples, false);
     archive.Field("worldRadianceCache", value.worldRadianceCache, false);
-    archive.Field("probeCacheRefine", value.probeCacheRefine, false);
-    archive.Field("probeCachePrefetch", value.probeCachePrefetch, false);
-    archive.Field("probeCacheMatureMix", value.probeCacheMatureMix, false);
-    archive.Field("probeRadianceCache", value.probeRadianceCache, false);
+    archive.LegacyField("probeCacheRefine");
+    archive.LegacyField("probeCachePrefetch");
+    archive.LegacyField("probeCacheMatureMix");
+    archive.LegacyField("probeRadianceCache");
     archive.LegacyField("localHistoryResponse");
     archive.Field("worldCacheTileSize", value.worldCacheTileSize, false);
     archive.Field("worldCacheHistory", value.worldCacheHistory, false);
     archive.Field("worldCacheUnusedFrames", value.worldCacheUnusedFrames, false);
     archive.Field("screenProbeGI", value.screenProbeGI, false);
-    archive.Field("probeMode", value.probeMode, false);
+    archive.LegacyField("probeMode");
     archive.Field("anchoredProbeHistoryFrames", value.anchoredProbeHistoryFrames, false);
     archive.LegacyField("anchoredJunctionPlaneDiagnostic");
     archive.LegacyField("anchoredJunctionStart");
     archive.LegacyField("anchoredJunctionEnd");
     archive.LegacyField("anchoredSurfaceBounceCache");
-    archive.Field("lumenMaxRayIntensity", value.lumenMaxRayIntensity, false);
+    archive.LegacyField("lumenMaxRayIntensity");
     archive.Field("nativeShadowReuse", value.nativeShadowReuse, false);
     archive.Field("denoiserValidation", value.denoiserValidation, false);
     // Removed 2026-11-14: the GI denoiser no longer has an alternative. Older setups still load.
@@ -198,6 +199,7 @@ template <class Archive> void Fields(Archive& archive, rc::RenderingSettings& va
     archive.Field("normalizationScale", value.normalizationScale);
     archive.Field("algorithm", value.algorithm);
     archive.Field("lights", value.lights);
+    archive.Field("includeLampShadesInGI", value.includeLampShadesInGI, false);
     archive.Field("cameraLight", value.cameraLight);
     archive.Field("environment", value.environment);
     archive.Field("gi", value.gi);

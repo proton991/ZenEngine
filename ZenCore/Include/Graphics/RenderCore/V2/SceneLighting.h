@@ -43,6 +43,7 @@ struct SceneLight
     bool  enabled{true};
     bool  castsShadows{true};
     bool  movable{false};
+    bool  includeEnclosureInGI{true};
 };
 
 struct CameraLightSettings

@@ -106,45 +106,45 @@ sg::AABB RenderScene::GetSubMeshWorldBounds(uint32_t instance, uint32_t subMeshI
 
 uint32_t RenderScene::MarkLightFixtures()
 {
-    // Reset first: an instance near a light marks a shared primitive for every instance.
-    for (const sg::Node* node : m_pScene->GetRenderableNodes())
-    {
-        for (sg::SubMesh* subMesh : node->GetComponent<sg::Mesh>()->GetSubMeshes())
-        {
-            subMesh->castsShadows = true;
-        }
-    }
+    m_lightFixtures.clear();
 
-    uint32_t fixtures = 0;
     for (const sg::Node* node : m_pScene->GetRenderableNodes())
     {
+        const uint32_t                  instance  = node->GetRenderableIndex();
         const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
         for (uint32_t index = 0; index < subMeshes.size(); ++index)
         {
-            // Shared primitives another instance already marked are skipped.
-            sg::SubMesh* subMesh   = subMeshes[index];
-            const bool   candidate = subMesh->castsShadows && subMesh->topology == sg::MeshTopology::Triangles
-                                  && glm::any(glm::greaterThan(Vec3(subMesh->GetMaterial()->data.emissiveFactor), Vec3(0.0f)));
-            const sg::AABB bounds  = candidate ? GetSubMeshWorldBounds(node->GetRenderableIndex(), index) : sg::AABB();
+            const sg::SubMesh* subMesh = subMeshes[index];
+            const bool candidate       = subMesh->castsShadows && subMesh->topology == sg::MeshTopology::Triangles
+                                      && glm::any(glm::greaterThan(Vec3(subMesh->GetMaterial()->data.emissiveFactor), Vec3(0.0f)));
+            const sg::AABB bounds      = candidate ? GetSubMeshWorldBounds(instance, index) : sg::AABB();
             if (IsFiniteBounds(bounds))
             {
-                // Lamps hang their light just outside the bulb as often as inside it.
-                const Vec3 minimum = bounds.GetMin() - Vec3(bounds.GetScale());
-                const Vec3 maximum = bounds.GetMax() + Vec3(bounds.GetScale());
+                // Lamps hang their point light inside or just below the bulb; bound Euclidean distance
+                // from the light to the bulb AABB rather than padding every axis by a full diagonal.
+                const float maxGap    = std::min(1.15f * bounds.GetMaxExtent(), 0.75f * bounds.GetScale());
+                bool        isFixture = false;
                 for (const LightEntry& entry : m_lights.GetEntries())
                 {
-                    if (entry.light.type != SceneLightType::eDirectional
-                        && glm::all(glm::greaterThanEqual(entry.light.position, minimum))
-                        && glm::all(glm::lessThanEqual(entry.light.position, maximum)))
+                    if (entry.light.type != SceneLightType::eDirectional)
                     {
-                        subMesh->castsShadows = false;
+                        const Vec3  closest  = glm::clamp(entry.light.position, bounds.GetMin(), bounds.GetMax());
+                        const float distance = glm::distance(entry.light.position, closest);
+                        if (distance <= maxGap)
+                        {
+                            isFixture = true;
+                            break;
+                        }
                     }
                 }
-                fixtures += subMesh->castsShadows ? 0 : 1;
+                if (isFixture)
+                {
+                    m_lightFixtures.push_back(glm::uvec2(instance, index));
+                }
             }
         }
     }
-    return fixtures;
+    return static_cast<uint32_t>(m_lightFixtures.size());
 }
 
 bool RenderScene::IsSubMeshBoundsValid(const sg::SubMesh& subMesh)

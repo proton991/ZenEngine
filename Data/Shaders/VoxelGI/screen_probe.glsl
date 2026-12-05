@@ -5,11 +5,6 @@
 #    include "hybrid_sampling.glsl"
 #endif
 #include "Graphics/Shared/ScreenProbeGI.h"
-#ifdef SCREEN_PROBE_LUMEN
-#    include "Graphics/Shared/LumenProbeGI.h"
-#endif
-// For the Lumen probes, control holds the scene scale, whether last frame's probes are valid, the per-ray clamp and the
-// world units per metre.
 layout(std140, set = 1, binding = 80) uniform uScreenProbeData
 {
     mat4  projectionView;
@@ -20,20 +15,17 @@ layout(std140, set = 1, binding = 80) uniform uScreenProbeData
     uint  adaptiveTiles;
     // Nonzero when per-pixel rays light the environment's source tiles (screen_probe_sources.comp).
     // Probes then sample and integrate only the residual environment.
-    uint residualEnvironment;
-#ifdef SCREEN_PROBE_LUMEN
-    uint placement; // The Lumen probes' jitter index (lumen_probe.glsl).
-#else
-    uint padding;
-#endif
-    uvec4 layoutInfo; // lighting stride, proposal flags, proposal stride, Anchored history frames or Lumen sampling phase
+    uint  residualEnvironment;
+    uint  padding;
+    uvec4 layoutInfo; // lighting stride, sampling phase, proposal stride, probe history frames
     vec4  environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]; // effective intensity, rotation, source-tile mask enabled
     vec4  orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES];
 }
 screenProbe;
 const uint kProbeSource = 10u;
-#ifndef SCREEN_PROBE_LUMEN
-// All Anchored lighting means share this window. Probe maturity still counts the frames the probe has been observed.
+// Use current light and sky proposals until there are observations to guide the rays.
+const float kProbeColdFrames = 4.0;
+// All probe lighting means share this window. Probe maturity still counts the frames the probe has been observed.
 float ProbeHistoryLimit()
 {
     return float(screenProbe.layoutInfo.w);
@@ -42,7 +34,6 @@ float ProbeHistoryWindow(float maturity)
 {
     return clamp(maturity, 1.0, ProbeHistoryLimit());
 }
-#endif
 // How far a probe chain of this age trusts junction distances when it inherits history: a newly exposed probe still
 // needs whatever its footprint offers, while an older one should not take light from across a junction's shading.
 float ProbeContactConfidence(float age)
@@ -79,21 +70,19 @@ layout(std430, set = 1, binding = 81) PROBE_ACCESS buffer ScreenProbes
 #else
 #    define PREVIOUS_ACCESS readonly
 #endif
-// The Lumen probes keep no lighting history and declare their own buffers (lumen_probe.glsl).
-#ifndef SCREEN_PROBE_LUMEN
 layout(std430, set = 1, binding = 82) PREVIOUS_ACCESS buffer PreviousScreenProbes
 {
     ScreenProbe values[];
 }
 previousProbes[ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1];
 // Three RGB L1 coefficient vectors and exact irradiance/pi at the anchor normal, per signal.
-#    ifdef SCREEN_LIGHT_READ_WRITE
-#        define LIGHT_ACCESS
-#    elif defined(SCREEN_LIGHT_WRITE)
-#        define LIGHT_ACCESS writeonly
-#    else
-#        define LIGHT_ACCESS readonly
-#    endif
+#ifdef SCREEN_LIGHT_READ_WRITE
+#    define LIGHT_ACCESS
+#elif defined(SCREEN_LIGHT_WRITE)
+#    define LIGHT_ACCESS writeonly
+#else
+#    define LIGHT_ACCESS readonly
+#endif
 layout(std430, set = 1, binding = 83) LIGHT_ACCESS buffer ScreenProbeLighting
 {
     vec4 probeLighting[];
@@ -103,7 +92,6 @@ layout(std430, set = 1, binding = 84) PREVIOUS_ACCESS buffer PreviousScreenProbe
     vec4 values[];
 }
 previousProbeLighting[ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1];
-#endif
 #if defined(SCREEN_SPECULAR_READ) || defined(SCREEN_SPECULAR_WRITE) \
     || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
 #    if defined(SCREEN_SPECULAR_WRITE) || defined(SCREEN_PROBE_CLEAR)
@@ -117,8 +105,7 @@ layout(std430, set = 1, binding = 91) SPECULAR_ACCESS buffer ScreenProbeSpecular
     uvec2 probeSpecularData[];
 };
 #endif
-#if defined(SCREEN_SPECULAR_WRITE) || defined(PROBE_ATLAS_GUIDE) \
-    || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
+#if defined(SCREEN_SPECULAR_WRITE) || (defined(SCREEN_PROBE_CLEAR) && !defined(SCREEN_PROBE_DIFFUSE_ONLY))
 layout(std430, set = 1, binding = 92) PREVIOUS_ACCESS buffer PreviousScreenProbeSpecular
 {
     uvec2 values[];
@@ -154,7 +141,6 @@ uint ProbeInvocationIndex(uint groupSize)
 }
 #endif
 #ifndef SCREEN_PROBE_CLEAR
-#    ifndef SCREEN_PROBE_LUMEN
 // Constant descriptor indices keep this path available without nonuniform storage-buffer indexing.
 ScreenProbe PreviousProbe(uint source)
 {
@@ -173,8 +159,7 @@ vec4 PreviousProbeLighting(uint source, uint item)
 {
     return PreviousLightingAt(source, ProbeLightingAddress(source & 0x3fffffffu, item));
 }
-#    endif
-#    if defined(SCREEN_SPECULAR_WRITE) || defined(PROBE_ATLAS_GUIDE)
+#    ifdef SCREEN_SPECULAR_WRITE
 uvec2 PreviousProbeSpecular(uint source, uint texel)
 {
     uint index = (source & 0x3fffffffu) * ZEN_SCREEN_PROBE_ATLAS_CELLS + texel;
@@ -201,9 +186,8 @@ uint ProbeMatureBatches()
 float ProbeSampleAge(float age, float batches)
 {
     float mature = float(ProbeMatureBatches());
-    return max(age, batches / mature);
+    return max(ProbeHistoryWindow(age), batches / mature);
 }
-#    ifndef SCREEN_PROBE_LUMEN
 // Outlier clipping only suppresses cold-probe spikes; by 16 sample frames a probe has already averaged
 // hundreds of rays and keeping the limit active until 192 frames leaves newly exposed areas too dark.
 float ProbeYoungOutlierStrength(float sampleAge)
@@ -221,7 +205,6 @@ float ProbeMeanNoiseRatio(vec4 statistics, float meanNoise)
 {
     return statistics.x > 0.0 ? meanNoise / max(statistics.x * statistics.x, 1e-20) : 1.0;
 }
-#    endif
 // A young probe without coplanar support may exceed its brightest adjacent probe by this factor.
 const float kIsolatedProbeSlack = 2.0;
 // Limit a young estimate only when three independently weighted groups of taps support the comparison.
@@ -303,7 +286,6 @@ vec2 ProbeProject(vec3 position, mat4 matrix)
     vec4 clip = matrix * vec4(position, 1);
     return clip.w > 0.0 ? (clip.xy / clip.w * .5 + .5) * vec2(hybrid.resolution.xy) : vec2(-1e8);
 }
-#    ifndef SCREEN_PROBE_LUMEN
 // Screen-space pixel velocity (dPixel / dWorld) of a unit world-space direction at a projected clip point.
 vec2 ProbeProjectDirection(vec4 clip, vec3 direction)
 {
@@ -327,7 +309,6 @@ float ProbeDirectionSpacing(vec4 clip, vec3 normal, vec3 direction)
     }
     return spacing;
 }
-#    endif
 // Average the projected cosine over a finite guide footprint. A lamp at the
 // horizon can illuminate a patch above it, even when its center has zero cosine.
 float ProbeLightProjection(float cosine)
@@ -394,7 +375,7 @@ uint ProbeOctBin(vec3 direction)
 // here, so the limit is wider.
 const float kProbeFilterMaxHitAngle = radians(20.0);
 // Writing passes cannot read the probes' lighting.
-#    if !defined(SCREEN_LIGHT_WRITE) && !defined(SCREEN_PROBE_LUMEN)
+#    ifndef SCREEN_LIGHT_WRITE
 // Direction along the receiver plane and distance to the nearest detected junction. Zero distance means no junction.
 vec4 ProbeNearSurface(uint index)
 {
@@ -436,8 +417,6 @@ uint ProbePackColdAge(float age)
 {
     return uint(ceil(clamp(age, 0.0, 255.0))) << 24u;
 }
-// High bit of the batch-count word follows the frozen atlas CDF across reprojections.
-const uint kProbeAtlasGuide = 1u << 31u;
 #    ifdef SCREEN_CDF_READ
 uint ProbeScheduledBatches(uint index)
 {
@@ -446,12 +425,6 @@ uint ProbeScheduledBatches(uint index)
 float ProbeColdAge(uint index)
 {
     return float(probeCDF[index * screenProbe.layoutInfo.z + 32u] >> 24u);
-}
-#    elif defined(SCREEN_PROBE_LUMEN)
-// Every Lumen probe traces all its rays each frame (lumen_probe_generate_rays.glsl).
-uint ProbeScheduledBatches(uint index)
-{
-    return ZEN_LUMEN_PROBE_BATCHES;
 }
 #    endif
 #    ifdef SCREEN_REPROJECT_LANES

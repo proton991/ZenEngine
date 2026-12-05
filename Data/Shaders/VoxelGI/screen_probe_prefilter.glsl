@@ -83,7 +83,7 @@ void main()
             float expected    = float(max(sampleCount, 1u)) * solidAngle;
             vec4  current     = sum / expected;
             float totalWeight = weight / expected;
-            if (upper && probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0)
+            if (upper && probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0 && screenProbe.layoutInfo.w > 1u)
             {
                 uvec2 packed  = PreviousProbeSpecular(probe.source.x, cell);
                 vec4  history = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
@@ -118,8 +118,11 @@ void main()
             vec4 value = clamp(current / max(totalWeight, 1e-20), vec4(0), vec4(65504, 65504, 65504, 1));
             // Cells below the horizon receive few or no rays and are not read as radiance. The specular spatial
             // filter integrates the reflection levels from the cells above it.
-            uint address               = index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell;
-            probeSpecularData[address] = StochasticPackHalf(value, address ^ HybridHash(hybrid.sampling.x ^ 0x5f3a1u));
+            uint address = index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell;
+            // Stochastic rounding preserves small temporal updates. A current-frame estimate needs only nearest-half rounding.
+            probeSpecularData[address] = screenProbe.layoutInfo.w > 1u
+                                           ? StochasticPackHalf(value, address ^ HybridHash(hybrid.sampling.x ^ 0x5f3a1u))
+                                           : uvec2(packHalf2x16(value.rg), packHalf2x16(value.ba));
         }
     }
 }

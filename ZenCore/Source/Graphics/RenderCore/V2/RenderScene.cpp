@@ -5,6 +5,8 @@
 #include "Graphics/RenderCore/V2/Renderer/RendererUtils.h"
 #include "SceneGraph/Texture.h"
 #include "SceneGraph/Camera.h"
+#include "SceneGraph/Light.h"
+#include "Graphics/RenderCore/V2/RenderingSettings.h"
 #include "SceneGraph/SceneAnimation.h"
 #include <algorithm>
 #include <atomic>
@@ -51,9 +53,24 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
         m_pScene->UpdateAABB();
     }
 
-    for (const SceneLight& light : BuildSceneLights(*m_pScene))
+    const HeapVector<SceneLight> lights  = BuildSceneLights(*m_pScene);
+    const HeapVector<sg::Light*> sources = m_pScene->GetComponents<sg::Light>();
+    for (size_t index = 0; index < sources.size(); ++index)
     {
-        m_importedLightIds.push_back(m_lights.Add(light));
+        const LightId id = m_lights.Add(lights[index]);
+        m_importedLightIds.push_back(id);
+        const sg::Light* light = sources[index];
+        if (light->enclosure.x != UINT32_MAX)
+        {
+            for (const sg::Node* node : m_pScene->GetRenderableNodes())
+            {
+                if (node->GetIndex() == light->enclosure.x)
+                {
+                    m_importedEnclosures.push_back({id, {node->GetRenderableIndex(), light->enclosure.y}});
+                    break;
+                }
+            }
+        }
     }
 
     m_indices = sceneData.ownedIndices != nullptr ? std::move(*sceneData.ownedIndices)
@@ -134,6 +151,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     }
 
     const uint32_t fixtures = MarkLightFixtures();
+    BuildRayMeshVariants();
     if (fixtures != 0)
     {
         LOGI("Light fixtures: {} emissive surfaces around imported lights cast no shadows", fixtures);
@@ -384,6 +402,141 @@ void RenderScene::PrepareBuffers()
     }
 }
 
+glm::uvec2 RenderScene::GetImportedLightEnclosure(LightId id) const
+{
+    glm::uvec2 surface(UINT32_MAX);
+    for (const ImportedEnclosure& enclosure : m_importedEnclosures)
+    {
+        if (id != 0 && enclosure.lightId == id)
+        {
+            surface = enclosure.surface;
+            break;
+        }
+    }
+    return surface;
+}
+
+bool RenderScene::IsGIEnclosureDisabled(uint32_t instance, uint32_t material) const
+{
+    return std::find(m_disabledGIEnclosures.begin(), m_disabledGIEnclosures.end(), glm::uvec2(instance, material))
+        != m_disabledGIEnclosures.end();
+}
+
+bool RenderScene::IsLightFixture(uint32_t instance, uint32_t subMeshIndex) const
+{
+    return std::find(m_lightFixtures.begin(), m_lightFixtures.end(), glm::uvec2(instance, subMeshIndex))
+        != m_lightFixtures.end();
+}
+
+bool RenderScene::SubMeshCastsShadows(uint32_t instance, uint32_t subMeshIndex, const sg::SubMesh& subMesh) const
+{
+    return subMesh.castsShadows && !IsLightFixture(instance, subMeshIndex);
+}
+
+uint32_t RenderScene::GetRayMeshVariant(uint32_t instance) const
+{
+    return instance < m_rayMeshVariants.size() ? m_rayMeshVariants[instance] : UINT32_MAX;
+}
+
+void RenderScene::BuildRayMeshVariants()
+{
+    // The representative instance supplies the primitive selection to both BLAS builds.
+    // Transforms and visibility masks still belong to individual TLAS instances.
+    const uint32_t count = m_pScene->GetRenderableCount();
+    m_rayMeshVariants.resize(count);
+    std::fill(m_rayMeshVariants.begin(), m_rayMeshVariants.end(), UINT32_MAX);
+    for (const glm::uvec2& surface : m_disabledGIEnclosures)
+    {
+        m_rayMeshVariants[surface.x] = surface.x;
+    }
+    for (const glm::uvec2& fixture : m_lightFixtures)
+    {
+        m_rayMeshVariants[fixture.x] = fixture.x;
+    }
+    struct Variant
+    {
+        uint32_t            instance;
+        HeapVector<uint8_t> selection;
+    };
+    HashMap<const sg::Mesh*, HeapVector<Variant>> representatives;
+    for (const sg::Node* node : m_pScene->GetRenderableNodes())
+    {
+        const uint32_t instance = node->GetRenderableIndex();
+        if (m_rayMeshVariants[instance] != UINT32_MAX)
+        {
+            const sg::Mesh*                 mesh       = node->GetComponent<sg::Mesh>();
+            const HeapVector<sg::SubMesh*>& primitives = mesh->GetSubMeshes();
+            HeapVector<uint8_t>             selection;
+            bool                            differs = false;
+            for (uint32_t i = 0; i < primitives.size(); ++i)
+            {
+                const sg::SubMesh& primitive = *primitives[i];
+                if (primitive.topology == sg::MeshTopology::Triangles && primitive.GetIndexCount() != 0)
+                {
+                    // The two BLAS contain fixture and shadow-caster primitives. An excluded enclosure belongs to neither.
+                    const uint8_t group = IsGIEnclosureDisabled(instance, primitive.GetMaterial()->index)
+                                            ? 2u
+                                            : uint8_t(SubMeshCastsShadows(instance, i, primitive));
+                    selection.push_back(group);
+                    differs |= group != uint8_t(primitive.castsShadows);
+                }
+            }
+            m_rayMeshVariants[instance] = UINT32_MAX;
+            if (differs)
+            {
+                HeapVector<Variant>& variants = representatives[mesh];
+                for (const Variant& other : variants)
+                {
+                    if (std::equal(selection.begin(), selection.end(), other.selection.begin(), other.selection.end()))
+                    {
+                        m_rayMeshVariants[instance] = other.instance;
+                        break;
+                    }
+                }
+                if (m_rayMeshVariants[instance] == UINT32_MAX)
+                {
+                    m_rayMeshVariants[instance] = instance;
+                    variants.push_back({instance, std::move(selection)});
+                }
+            }
+        }
+    }
+}
+
+void RenderScene::SetGIEnclosures(const HeapVector<RenderingLight>& lights, bool includeLampShades)
+{
+    HeapVector<glm::uvec2> disabled;
+    for (const ImportedEnclosure& enclosure : m_importedEnclosures)
+    {
+        const bool exclude =
+            !includeLampShades || std::any_of(lights.begin(), lights.end(), [&enclosure](const RenderingLight& entry) {
+                return entry.id == enclosure.lightId && entry.origin == LightOrigin::eImported
+                    && entry.light.type != SceneLightType::eDirectional && !entry.light.includeEnclosureInGI;
+            });
+        if (exclude && std::find(disabled.begin(), disabled.end(), enclosure.surface) == disabled.end())
+        {
+            disabled.push_back(enclosure.surface);
+        }
+    }
+    for (const ImportedEnclosure& enclosure : m_importedEnclosures)
+    {
+        const glm::uvec2 surface = enclosure.surface;
+        if (IsGIEnclosureDisabled(surface.x, surface.y)
+            != (std::find(disabled.begin(), disabled.end(), surface) != disabled.end()))
+        {
+            m_dirtyShadowInstances[surface.x] |= ShadowVisibilityDirty;
+            m_dirtyClasses                    |= m_instanceClasses[surface.x];
+            m_dirtySurfaceClasses             |= m_instanceClasses[surface.x];
+            m_triangleRecordsDirty             = true;
+        }
+    }
+    if (!std::equal(disabled.begin(), disabled.end(), m_disabledGIEnclosures.begin(), m_disabledGIEnclosures.end()))
+    {
+        m_disabledGIEnclosures = std::move(disabled);
+        BuildRayMeshVariants();
+    }
+}
+
 HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords() const
 {
     HeapVector<InstanceTriangleRange> ranges;
@@ -410,12 +563,12 @@ HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(HeapVector<InstanceTria
         for (const sg::SubMesh* pMesh : pNode->GetComponent<sg::Mesh>()->GetSubMeshes())
         {
             const uint32_t material = pMesh->GetMaterial()->index;
-            // All triangle surfaces occlude GI. voxel_surface.glsl evaluates mask and blend
-            // coverage; transmission uses the lighting contract's opaque-occluder approximation.
+            const uint32_t mask     = IsGIEnclosureDisabled(instance, material) ? 0u : range.committedMask;
+            // Preserve triangle offsets shared with the raster draw list.
             for (uint32_t i = 0; pMesh->topology == sg::MeshTopology::Triangles && i + 2 < pMesh->GetIndexCount(); i += 3)
             {
                 const uint32_t first = pMesh->GetFirstIndex() + i;
-                voxelTriangles.push_back(glm::uvec4(first, instance, material, range.committedMask));
+                voxelTriangles.push_back(glm::uvec4(first, instance, material, mask));
                 if (material < materialTriangles.size())
                 {
                     ++materialTriangles[material];

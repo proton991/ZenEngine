@@ -17,9 +17,8 @@ public:
 
     uint32_t assetPrimitive{UINT32_MAX};
 
-    // False for a light fixture's emitting surface (RenderScene::MarkLightFixtures): hardware
-    // shadow and light-visibility rays and shadow maps pass through it, while it still renders
-    // and GI and reflection rays still hit it. The compute tier's software BVH ignores this.
+    // False when a primitive is explicitly opted out of shadow casting. Per-instance light fixtures
+    // are tracked separately by RenderScene::MarkLightFixtures without mutating shared SubMeshes.
     bool castsShadows{true};
 
     SubMesh(std::string name) : Component(std::move(name)) {}

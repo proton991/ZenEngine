@@ -36,8 +36,6 @@ void WorldRadianceCache::Destroy()
         m_device->DestroyBuffer(buffer);
         buffer = nullptr;
     }
-    m_device->DestroyBuffer(m_seedReadback);
-    m_seedReadback   = nullptr;
     m_capacity       = 0;
     m_needsClear     = true;
     m_recorded       = false;
@@ -45,12 +43,7 @@ void WorldRadianceCache::Destroy()
     m_lightingPolicy = UINT32_MAX;
 }
 
-bool WorldRadianceCache::Allocate(RenderScene& scene,
-                                  bool         reset,
-                                  uint32_t     records,
-                                  uint64_t     pathBytes,
-                                  uint32_t     unusedFrames,
-                                  uint64_t     probeCacheBytes)
+bool WorldRadianceCache::Allocate(RenderScene& scene, bool reset, uint32_t records, uint64_t pathBytes, uint32_t unusedFrames)
 {
     // A changed record count changes every cell's layout: start an empty cache.
     if (records != m_records)
@@ -65,9 +58,8 @@ bool WorldRadianceCache::Allocate(RenderScene& scene,
         const uint32_t          strides[] = {8, 16u * m_records, 16u * m_records, kCellStateBytes};
         const RHIGPUMemoryStats memory    = m_device->GetGPUMemoryStats();
         // The anchor-free identity has six geometric faces per spatial patch.
-        const uint32_t planned =
-            PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(),
-                                GetRequiredBytes() + probeCacheBytes, strides, WorldCacheLightingBytes + pathBytes, 600, 6);
+        const uint32_t planned = PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(),
+                                                     GetRequiredBytes(), strides, WorldCacheLightingBytes + pathBytes, 600, 6);
         // A live cache keeps its size while device memory is not under pressure and free headroom is at least its own
         // size (ChooseGIRadianceCacheCapacity). Shrinking it whenever the plan fell below half its size cleared New
         // Sponza's 4K cache a second after startup, with 1.5 GB still free.
@@ -89,21 +81,8 @@ bool WorldRadianceCache::Allocate(RenderScene& scene,
                 for (uint32_t index = 0; index < std::size(m_buffers) && allocated; ++index)
                 {
                     const uint32_t bytes = index < std::size(strides) ? desired * strides[index] : WorldCacheLightingBytes;
-                    if (index == 4u)
-                    {
-                        RHIBufferCreateInfo info{};
-                        info.size         = bytes;
-                        info.allocateType = RHIBufferAllocateType::eGPU;
-                        info.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer,
-                                                 RHIBufferUsageFlagBits::eTransferSrcBuffer);
-                        info.tag         = kNames[index];
-                        m_buffers[index] = m_device->CreateBuffer(info);
-                    }
-                    else
-                    {
-                        m_buffers[index] = m_device->CreateStorageBuffer(bytes, nullptr, kNames[index]);
-                    }
-                    allocated = m_buffers[index] != nullptr;
+                    m_buffers[index]     = m_device->CreateStorageBuffer(bytes, nullptr, kNames[index]);
+                    allocated            = m_buffers[index] != nullptr;
                 }
                 if (!allocated)
                 {
@@ -138,40 +117,6 @@ void WorldRadianceCache::Bind(RDGPassDescBase& pass) const
     }
 }
 
-void WorldRadianceCache::BindRecordedPaths(RDGPassDescBase& pass) const
-{
-    Bind(pass);
-    pass.BindStorageBuffer("WorldCachePaths", m_paths);
-}
-
-void WorldRadianceCache::CopySeedCounts()
-{
-    // One readback buffer serves every frame, so copying into it each frame makes each frame wait for the
-    // previous one. That nearly doubled the CPU frame time at 4K. Only frames whose summary reads it copy.
-    if (m_seedRequested && m_seedReadback != nullptr)
-    {
-        m_device->GetCurrentFrameRDG()
-            ->AddTransferPass("ReadProbeSeedCounts")
-            .CopyBuffer(m_buffers[4], m_seedReadback, {WorldCacheLightingBytes - sizeof(glm::uvec4), 0, sizeof(glm::uvec4)});
-        m_seedCopied = true;
-    }
-}
-glm::uvec4 WorldRadianceCache::ReadSeedCounts() const
-{
-    glm::uvec4 counts{};
-    if (m_seedReadback != nullptr && m_seedReady)
-    {
-        m_device->WaitForIdle();
-        const uint8_t* data = m_seedReadback->Map();
-        if (data != nullptr)
-        {
-            std::memcpy(&counts, data, sizeof(counts));
-            m_seedReadback->Unmap();
-        }
-    }
-    return counts;
-}
-
 void WorldRadianceCache::BindLighting(RDGPassDescBase& pass) const
 {
     pass.BindStorageBuffer(kNames[4], m_buffers[4]);
@@ -181,29 +126,18 @@ bool WorldRadianceCache::Prepare(VoxelGIRenderer&       voxelGI,
                                  const VoxelGISettings& cacheSettings,
                                  RenderScene&           scene,
                                  glm::uvec2             extent,
-                                 bool                   reset,
-                                 uint64_t               probeCacheBytes)
+                                 bool                   reset)
 {
     m_recorded      = false;
-    const bool seed = cacheSettings.worldCacheSeed && (!cacheSettings.screenProbeGI || voxelGI.UsesRayTracingPipeline());
+    const bool seed = cacheSettings.worldCacheSeed && !cacheSettings.screenProbeGI;
     // The confidence-weighted pixel prior also records its sampled shading normals.
     const uint32_t   records   = 12u + uint32_t(seed) + uint32_t(seed && cacheSettings.worldCacheSeedYoungFrames != 0);
     const uint32_t   tileSize  = cacheSettings.worldCacheTileSize;
     const glm::uvec2 tiles     = (extent + (tileSize - 1u)) / tileSize;
     const uint64_t   pathBytes = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
-    bool             ready     = (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal()) && pathBytes > 0
+    const bool       ready     = (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal()) && pathBytes > 0
                               && pathBytes <= m_device->GetGPUInfo().maxStorageBufferRange
-                              && Allocate(scene, reset, records, pathBytes, cacheSettings.worldCacheUnusedFrames, probeCacheBytes);
-    if (ready && seed && cacheSettings.screenProbeGI && m_seedReadback == nullptr)
-    {
-        RHIBufferCreateInfo info{};
-        info.size         = sizeof(glm::uvec4);
-        info.allocateType = RHIBufferAllocateType::eCPURead;
-        info.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
-        info.tag       = "ProbeSeedCounts";
-        m_seedReadback = m_device->CreateBuffer(info);
-        ready          = m_seedReadback != nullptr;
-    }
+                              && Allocate(scene, reset, records, pathBytes, cacheSettings.worldCacheUnusedFrames);
     if (ready)
     {
         m_tiles       = tiles;
@@ -292,8 +226,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     pathDesc.name = "world_cache_paths";
     pathDesc.size = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
     pathDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    const RDGBuffer paths = graph.GetResourceManager()->CreateBuffer(pathDesc);
-    m_paths               = paths;
+    const RDGBuffer    paths = graph.GetResourceManager()->CreateBuffer(pathDesc);
     RDGComputePassDesc start;
     start.SetShaderProgramName(NameID(fmt::format("WorldCacheStart{}SP", bits)));
     start.SetPassTag("WorldCacheStart");
@@ -399,9 +332,6 @@ void WorldRadianceCache::OnRenderGraphExecuted(RenderFrameResult result)
     {
         Destroy();
     }
-    m_seedReady     = m_seedCopied && result == RenderFrameResult::eSubmitted;
-    m_seedCopied    = false;
-    m_seedRequested = false;
-    m_recorded      = false;
+    m_recorded = false;
 }
 } // namespace zen::rc

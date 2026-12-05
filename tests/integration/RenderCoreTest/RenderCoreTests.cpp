@@ -236,6 +236,26 @@ uint32_t RenderScene::GetInstanceMask(uint32_t) const
     return GI_STATIC;
 }
 
+bool RenderScene::IsGIEnclosureDisabled(uint32_t, uint32_t) const
+{
+    return false;
+}
+
+bool RenderScene::IsLightFixture(uint32_t, uint32_t) const
+{
+    return false;
+}
+
+bool RenderScene::SubMeshCastsShadows(uint32_t, uint32_t, const sg::SubMesh& subMesh) const
+{
+    return subMesh.castsShadows;
+}
+
+uint32_t RenderScene::GetRayMeshVariant(uint32_t) const
+{
+    return UINT32_MAX;
+}
+
 float RenderScene::GetInstanceOrientation(uint32_t instance) const
 {
     float orientation = 1.0f;

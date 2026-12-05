@@ -122,7 +122,7 @@ void main()
             if (signal == 1u)
             {
                 // Wait for independent bounce observations before preserving a new lighting edge.
-                rawResolved[signal] *= smoothstep(1.0, 8.0, raw.z);
+                rawResolved[signal] *= smoothstep(1.0, 8.0, ProbeHistoryWindow(raw.z));
             }
             total[signal]          = max(probeLighting[ProbeLightingAddress(index, signal * 4u + 3u)].w, 1.0);
             sampleAge[signal]      = ProbeSampleAge(raw.z, total[signal]);

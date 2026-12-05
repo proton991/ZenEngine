@@ -85,6 +85,7 @@ struct RenderingSettings
     bool                       lightMarkers{false};
     bool                       normalMaps{true};
     float                      lightMarkerSize{0.02f};
+    bool                       includeLampShadesInGI{true};
 };
 
 bool ValidateRenderingSettings(const RenderingSettings& settings, std::string& error);

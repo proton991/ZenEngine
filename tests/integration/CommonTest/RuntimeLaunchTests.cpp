@@ -81,50 +81,46 @@ TEST(RuntimeConfig, ExplicitSourceDoesNotUseGlobalFile)
 
 TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
 {
-    RuntimeLaunchSettings source                    = Fixture();
-    source.sourcePath                               = "source \"scene\" / \xE5\x9C\xBA\xE6\x99\xAF.gltf";
-    source.processingProfile                        = "desktop";
-    source.rendering.algorithm                      = rc::RenderAlgorithm::eVoxelGI;
-    source.rendering.normalMaps                     = false;
-    source.rendering.normalizationCenter            = Vec3(2, 3, 4);
-    source.rendering.normalizationScale             = 0.125f;
-    source.rendering.gi.cone.samples                = 2;
-    source.rendering.gi.cone.referenceSamples       = 64;
-    source.rendering.gi.cone.referenceTileStride    = 8;
-    source.rendering.gi.cone.pixelResolutionDivisor = 2;
-    source.rendering.gi.cone.restirGI               = true;
-    source.rendering.gi.cone.restirSpatial          = false;
-    source.rendering.gi.cone.restirSpecular         = false;
-    source.rendering.gi.cone.worldRadianceCache     = true;
-    source.rendering.gi.cone.worldCacheFeedback     = false;
-    source.rendering.gi.cone.worldCacheTileSize     = 6;
-    source.rendering.gi.cone.worldCacheHistory      = 16;
-    source.rendering.gi.cone.worldCacheUnusedFrames = 64;
-    source.rendering.gi.cone.screenProbeGI          = true;
-    source.rendering.gi.cone.probeRadianceCache     = rc::VoxelGISettings::ProbeRadianceCache::FarField;
-    source.rendering.gi.cone.probeCacheRefine       = true;
-    source.rendering.gi.cone.probeCachePrefetch     = true;
-    source.rendering.gi.cone.probeCacheMatureMix    = true;
-    source.rendering.gi.cone.probeMode              = rc::VoxelGISettings::ScreenProbeMode::Lumen;
+    RuntimeLaunchSettings source                        = Fixture();
+    source.sourcePath                                   = "source \"scene\" / \xE5\x9C\xBA\xE6\x99\xAF.gltf";
+    source.processingProfile                            = "desktop";
+    source.rendering.algorithm                          = rc::RenderAlgorithm::eVoxelGI;
+    source.rendering.normalMaps                         = false;
+    source.rendering.normalizationCenter                = Vec3(2, 3, 4);
+    source.rendering.normalizationScale                 = 0.125f;
+    source.rendering.gi.cone.samples                    = 2;
+    source.rendering.gi.cone.referenceSamples           = 64;
+    source.rendering.gi.cone.referenceTileStride        = 8;
+    source.rendering.gi.cone.pixelResolutionDivisor     = 2;
+    source.rendering.gi.cone.restirGI                   = true;
+    source.rendering.gi.cone.restirSpatial              = false;
+    source.rendering.gi.cone.restirSpecular             = false;
+    source.rendering.gi.cone.worldRadianceCache         = true;
+    source.rendering.gi.cone.worldCacheFeedback         = false;
+    source.rendering.gi.cone.worldCacheTileSize         = 6;
+    source.rendering.gi.cone.worldCacheHistory          = 16;
+    source.rendering.gi.cone.worldCacheUnusedFrames     = 64;
+    source.rendering.gi.cone.screenProbeGI              = true;
     source.rendering.gi.cone.anchoredProbeHistoryFrames = 1u;
-    source.rendering.gi.cone.lumenMaxRayIntensity   = 4.0f;
-    source.rendering.gi.cone.rayProvider            = rc::VoxelGISettings::RayProvider::Hardware;
-    source.rendering.gi.reflectanceBudgetBytes      = 4294967296ull;
-    source.rendering.gi.cone.indirectIntensity      = 0.25f;
-    source.rendering.transparency                   = {rc::TransparencyCoreMode::eForce, .97f};
-    source.rendering.cameraLight.position           = Vec3(1, 2, 3);
-    source.rendering.cameraLight.followCamera       = false;
-    source.rendering.environment.rotationDegrees    = 65.0f;
+    source.rendering.gi.cone.rayProvider                = rc::VoxelGISettings::RayProvider::Hardware;
+    source.rendering.gi.reflectanceBudgetBytes          = 4294967296ull;
+    source.rendering.gi.cone.indirectIntensity          = 0.25f;
+    source.rendering.transparency                       = {rc::TransparencyCoreMode::eForce, .97f};
+    source.rendering.cameraLight.position               = Vec3(1, 2, 3);
+    source.rendering.cameraLight.followCamera           = false;
+    source.rendering.environment.rotationDegrees        = 65.0f;
     source.rendering.lights.push_back({9007199254740993ull, rc::LightOrigin::eManual, {}});
-    source.rendering.lights[0].light.indirectIntensity = 0.5f;
-    source.rendering.debug.lightId                     = source.rendering.lights[0].id;
-    source.camera.eye                                  = Vec3(3, 2, 4);
-    source.camera.orthographic                         = true;
-    source.run.followWindow                            = false;
-    source.run.fullscreen                              = false;
-    source.run.presentMode                             = RHIPresentMode::eMailbox;
-    source.run.rhiMode                                 = RHIExecutionMode::eInline;
-    source.animationEnabled                            = false;
+    source.rendering.lights[0].light.indirectIntensity    = 0.5f;
+    source.rendering.lights[0].light.includeEnclosureInGI = false;
+    source.rendering.includeLampShadesInGI                = false;
+    source.rendering.debug.lightId                        = source.rendering.lights[0].id;
+    source.camera.eye                                     = Vec3(3, 2, 4);
+    source.camera.orthographic                            = true;
+    source.run.followWindow                               = false;
+    source.run.fullscreen                                 = false;
+    source.run.presentMode                                = RHIPresentMode::eMailbox;
+    source.run.rhiMode                                    = RHIExecutionMode::eInline;
+    source.animationEnabled                               = false;
 
     std::string json;
     std::string error;
@@ -137,6 +133,8 @@ TEST(RuntimeLaunch, RoundTripFullConfigurationAndWideIds)
     EXPECT_EQ(loaded.rendering.transparency, source.rendering.transparency);
     EXPECT_EQ(loaded.rendering.lights[0].id, 9007199254740993ull);
     EXPECT_EQ(loaded.rendering.lights[0].light.indirectIntensity, 0.5f);
+    EXPECT_FALSE(loaded.rendering.lights[0].light.includeEnclosureInGI);
+    EXPECT_FALSE(loaded.rendering.includeLampShadesInGI);
     EXPECT_EQ(loaded.rendering.debug.lightId, 9007199254740993ull);
     EXPECT_EQ(loaded.camera.eye, source.camera.eye);
     EXPECT_TRUE(loaded.camera.orthographic);
@@ -190,26 +188,20 @@ TEST(RuntimeLaunch, OlderSetupsKeepWorldCacheFeedbackEnabled)
     EXPECT_TRUE(loaded.rendering.gi.cone.worldCacheFeedback);
 }
 
-// Setups saved before the Lumen probe mode existed keep the anchored probes and Lumen's default ray clamp.
-TEST(RuntimeLaunch, OlderSetupsKeepAnchoredScreenProbes)
+// Setups saved before anchoredProbeHistoryFrames existed default to 32 frames.
+TEST(RuntimeLaunch, OlderSetupsDefaultProbeHistoryFrames)
 {
     std::string json;
     std::string error;
     ASSERT_TRUE(EncodeRuntimeLaunchSettings(Fixture(), json, error));
-    for (const char* field : {"\"probeMode\":0,", "\"anchoredProbeHistoryFrames\":32,", "\"lumenMaxRayIntensity\":10,"})
-    {
-        const size_t position = json.find(field);
-        ASSERT_NE(position, std::string::npos) << field;
-        json.erase(position, std::string_view(field).size());
-    }
+    const std::string field    = "\"anchoredProbeHistoryFrames\":32,";
+    const size_t      position = json.find(field);
+    ASSERT_NE(position, std::string::npos);
+    json.erase(position, field.size());
     RuntimeLaunchSettings loaded;
-    loaded.rendering.gi.cone.probeMode            = rc::VoxelGISettings::ScreenProbeMode::Lumen;
     loaded.rendering.gi.cone.anchoredProbeHistoryFrames = 1u;
-    loaded.rendering.gi.cone.lumenMaxRayIntensity = 1.0f;
     ASSERT_TRUE(DecodeRuntimeLaunchSettings(json, loaded, error)) << error;
-    EXPECT_EQ(loaded.rendering.gi.cone.probeMode, rc::VoxelGISettings::ScreenProbeMode::Anchored);
     EXPECT_EQ(loaded.rendering.gi.cone.anchoredProbeHistoryFrames, 32u);
-    EXPECT_EQ(loaded.rendering.gi.cone.lumenMaxRayIntensity, 10.0f);
 }
 
 // Loading and saving an archived setup drops its retired GI fields.
@@ -223,6 +215,8 @@ TEST(RuntimeLaunch, OlderSetupsWithRemovedGIFieldsLoad)
     const size_t      position  = json.find(field);
     ASSERT_NE(position, std::string::npos);
     json.insert(position, "\"radianceCache\":true,\"probePlacement\":1,\"probeNearField\":3,\"probeAdaptive\":0,"
+                          "\"probeCacheRefine\":true,\"probeCachePrefetch\":true,\"probeCacheMatureMix\":true,"
+                          "\"probeRadianceCache\":2,\"probeMode\":1,\"lumenMaxRayIntensity\":4.0,"
                           "\"anchoredSurfaceBounceCache\":true,\"anchoredJunctionPlaneDiagnostic\":true,"
                           "\"anchoredJunctionStart\":[1,2,3],\"anchoredJunctionEnd\":[4,5,6],");
     RuntimeLaunchSettings loaded;

@@ -311,17 +311,6 @@ private:
         return selected && !m_options.capture.empty();
     }
 
-    // Frame summaries report new-probe seed counts. Only frames that write one copy them, because a copy on
-    // every frame makes each frame wait for the previous one.
-    void RequestProbeSeedCounts(bool summarized)
-    {
-        rc::HybridGIRenderer* hybrid = m_device->GetRendererServer()->RequestDeferredLightingRenderer()->GetHybridGI();
-        if (summarized && hybrid != nullptr)
-        {
-            hybrid->RequestProbeSeedCounts();
-        }
-    }
-
     bool PrepareLuminanceCapture(uint64_t frame)
     {
         const bool capture = m_options.captureLinear && IsCaptureFrame(frame);
@@ -921,8 +910,6 @@ private:
 #if defined(ZEN_RUNTIME_DIAGNOSTICS_UI)
         overlay = m_options.noUI ? nullptr : &m_overlay;
 #endif
-        RequestProbeSeedCounts(captureTerms || IsCaptureFrame(previousFrame + 1)
-                               || (!m_options.profile.empty() && previousFrame + 1 == m_options.frames));
         const bool countRays = m_options.hybridRayCounts && previousFrame + 2 >= m_options.frames;
         const bool giReady   = m_options.giEntryFrame != previousFrame + 1
                             || m_rendering->ApplyRenderingSettings(m_setup.rendering, false, m_error);
@@ -980,11 +967,9 @@ private:
                           << " gpu_peak_allocated_bytes=" << memory.peakDeviceLocalBytes << '\n';
             }
             const glm::uvec4 extents(giExtent, view.width, view.height);
-            const uint32_t probeSlots = activeGI && hybrid->IsHistoryValid() ? hybrid->GetProbeRadianceCache().Capacity() : 0u;
-            if (GetSceneFrame() == 1 || extents != m_reportedExtents || probeSlots != m_reportedProbeSlots)
+            if (GetSceneFrame() == 1 || extents != m_reportedExtents)
             {
                 m_reportedExtents             = extents;
-                m_reportedProbeSlots          = probeSlots;
                 const rc::VoxelGIRenderer* gi = server.RequestVoxelGI();
                 LOGI("ZenApp render: {}x{}, async-compute={}, RHI={}, ray-provider={}, ray-query={}, diagnostics={}",
                      view.width, view.height, rc::GetAsyncComputeStatusReason(m_device->GetAsyncComputeStatus()),
@@ -996,11 +981,6 @@ private:
                                                           : "inactive",
                      gi != nullptr ? gi->GetHardwareFeatureMask() : 0u, gi != nullptr && gi->UsesFieldTraversal(),
                      gi != nullptr && gi->UsesVoxelLighting());
-                const bool cached = gi != nullptr && probeSlots != 0u;
-                LOGI("ZenApp probe cache: mode={}, slots={}, refine={}, mature-mix={}, prefetch={}",
-                     cached ? static_cast<uint32_t>(gi->GetSettings().probeRadianceCache) : 0u, probeSlots,
-                     cached && gi->GetSettings().probeCacheRefine, cached && gi->GetSettings().probeCacheMatureMix,
-                     cached && gi->GetSettings().probeCachePrefetch);
                 LOGI("ZenApp GI extent: {}x{}, output={}x{}", giExtent.x, giExtent.y, view.width, view.height);
             }
             if (GetSceneFrame() == 1)
@@ -1063,16 +1043,10 @@ private:
         const rc::VoxelGIRenderer*    gi       = server.RequestVoxelGI();
         const glm::uvec2              giExtent = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
         const bool probes = hybrid != nullptr && hybrid->GetScreenProbeCount() != 0u && hybrid->IsHistoryValid();
-        const bool local  = probes && gi->UsesRayTracingPipeline();
         const rc::VoxelGISettings& recordedSettings =
             hybrid != nullptr && hybrid->IsHistoryValid() ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.cone;
-        const bool       seed       = hybrid != nullptr && hybrid->GetWorldCacheCapacity() != 0 && gi != nullptr
-                                   && recordedSettings.worldCacheSeed && (!probes || local);
-        const glm::uvec4 seeds      = seed && probes ? hybrid->ReadProbeSeedCounts() : glm::uvec4(0);
-        const uint32_t   probeSlots = probes ? hybrid->GetProbeRadianceCache().Capacity() : 0u;
-        uint32_t         prefetched = 0u;
-        const glm::uvec4 cacheCounts =
-            probeSlots != 0u ? hybrid->GetProbeRadianceCache().ReadCounts(prefetched) : glm::uvec4(0);
+        const bool    seed = hybrid != nullptr && hybrid->GetWorldCacheCapacity() != 0 && gi != nullptr
+                          && recordedSettings.worldCacheSeed && !probes;
         std::ofstream summary(std::filesystem::u8path(path));
         const Mat4    projectionView = m_camera.GetCamera().GetProjectionMatrix() * m_camera.GetCamera().GetViewMatrix();
         summary << "{\"projectionViewBits\":[";
@@ -1106,23 +1080,8 @@ private:
                                                                                                                   : "false")
                 << ",\"giSpatialFilter\":" << (gi != nullptr && recordedSettings.filter ? "true" : "false")
                 << ",\"rayTracingPipeline\":" << (gi != nullptr && gi->UsesRayTracingPipeline() ? "true" : "false")
-                << ",\"probeMode\":\""
-                << (probes && gi != nullptr && gi->UsesRayTracingPipeline()
-                            && recordedSettings.probeMode == rc::VoxelGISettings::ScreenProbeMode::Lumen
-                        ? "lumen"
-                        : "anchored")
-                << "\""
-                << ",\"lumenMaxRayIntensity\":" << (gi != nullptr ? recordedSettings.lumenMaxRayIntensity : 10.0f)
                 << ",\"anchoredProbeHistoryFrames\":" << recordedSettings.anchoredProbeHistoryFrames
-                << ",\"newProbeCache\":[" << seeds.x << "," << seeds.y << "," << seeds.z << "]"
-                << ",\"worldCacheSeed\":" << (seed ? "true" : "false") << ",\"probeRadianceCache\":"
-                << (probeSlots != 0u ? static_cast<uint32_t>(recordedSettings.probeRadianceCache) : 0u)
-                << ",\"probeCacheRefine\":" << (probeSlots != 0u && recordedSettings.probeCacheRefine ? "true" : "false")
-                << ",\"probeCacheMatureMix\":" << (probeSlots != 0u && recordedSettings.probeCacheMatureMix ? "true" : "false")
-                << ",\"probeCachePrefetchCount\":" << prefetched
-                << ",\"probeCachePrefetch\":" << (probeSlots != 0u && recordedSettings.probeCachePrefetch ? "true" : "false")
-                << ",\"probeCacheSlots\":" << probeSlots << ",\"probeCacheCounts\":[" << cacheCounts.x << "," << cacheCounts.y
-                << "," << cacheCounts.z << "," << cacheCounts.w << "]"
+                << ",\"worldCacheSeed\":" << (seed ? "true" : "false")
                 << ",\"giSamplingFrame\":" << (hybrid != nullptr ? hybrid->GetSamplingFrame() : 0u)
                 << ",\"historyResetReason\":" << std::quoted(hybrid != nullptr ? hybrid->GetResetReason() : "inactive")
                 << ",\"radianceGeneration\":" << (gi != nullptr ? gi->GetRadianceGeneration() : 0u)
@@ -1181,7 +1140,6 @@ private:
     bool                             m_logReady{false};
     bool                             m_cullingReported{false};
     glm::uvec4                       m_reportedExtents{0};
-    uint32_t                         m_reportedProbeSlots{0};
     rc::SceneCullingResult           m_lastSceneCulling;
     RHIBuffer*                       m_captureBuffers[4]{};
     RHIBuffer*                       m_rayCountBuffers[2]{};

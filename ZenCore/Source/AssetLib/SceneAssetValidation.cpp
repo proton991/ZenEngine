@@ -70,7 +70,11 @@ bool ValidateReferences(const SceneAsset& asset)
         const NodeAsset& node  = asset.nodes[index];
         valid                 &= ValidReference(node.parent, asset.nodes) && ValidReference(node.mesh, asset.meshes)
                               && ValidReference(node.skin, asset.skins) && ValidReference(node.camera, asset.cameras)
-                              && ValidReference(node.light, asset.lights) && ValidReference(node.morphWeightsSource, asset.nodes);
+                              && ValidReference(node.light, asset.lights) && ValidReference(node.morphWeightsSource, asset.nodes)
+                              && ValidReference(node.enclosureNode, asset.nodes) && ValidReference(node.enclosureMaterial, asset.materials)
+                              && node.enclosureNode.IsValid() == node.enclosureMaterial.IsValid()
+                              && (!node.enclosureNode.IsValid()
+                                  || (node.light.IsValid() && asset.nodes[node.enclosureNode.value].mesh.IsValid()));
         for (MaterialId material : node.materials)
         {
             valid &= ValidReference(material, asset.materials);

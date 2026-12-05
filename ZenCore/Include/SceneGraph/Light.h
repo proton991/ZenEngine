@@ -27,7 +27,8 @@ enum LightType
 class Light : public Component
 {
 public:
-    uint32_t sourceIndex{UINT32_MAX};
+    uint32_t   sourceIndex{UINT32_MAX};
+    glm::uvec2 enclosure{UINT32_MAX}; // Cooked node and material IDs.
 
     float unitScale{1.0f};
 

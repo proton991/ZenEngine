@@ -141,7 +141,6 @@ set(ZEN_CORE_SOURCES
     Source/Graphics/RenderCore/V2/VoxelizerBase.cpp
     Source/Graphics/RenderCore/V2/HybridGIRenderer.cpp
     Source/Graphics/RenderCore/V2/WorldRadianceCache.cpp
-    Source/Graphics/RenderCore/V2/ProbeRadianceCache.cpp
     Source/Graphics/RenderCore/V2/ScreenProbeGI.cpp
     Source/Graphics/RenderCore/V2/GlossyReflections.cpp
     Source/Graphics/RenderCore/V2/SceneRayQuery.cpp
@@ -223,7 +222,6 @@ target_sources(ZenRenderCoreTestSources INTERFACE
     Source/Graphics/RenderCore/V2/VoxelGIRenderer.cpp
     Source/Graphics/RenderCore/V2/HybridGIRenderer.cpp
     Source/Graphics/RenderCore/V2/WorldRadianceCache.cpp
-    Source/Graphics/RenderCore/V2/ProbeRadianceCache.cpp
     Source/Graphics/RenderCore/V2/ScreenProbeGI.cpp
     Source/Graphics/RenderCore/V2/GlossyReflections.cpp
     Source/Graphics/RenderCore/V2/SceneRayQuery.cpp
@@ -303,16 +301,9 @@ foreach (GLSL ${ZEN_SHADER_FILES})
     if(FILE_NAME MATCHES "^gi_denoise_temporal(_validation)?(_antilag)?(_bicubic)?[.]comp$")
         list(APPEND SHADER_VARIANTS seed32 seed64)
     endif()
-    if(FILE_NAME STREQUAL "screen_probe_proposal.comp")
-        list(APPEND SHADER_VARIANTS atlas)
-    endif()
     foreach(VARIANT ${SHADER_VARIANTS})
         set(VARIANT_SUFFIX "")
         set(VARIANT_DEFINITIONS "")
-        if(VARIANT STREQUAL "atlas")
-            set(VARIANT_SUFFIX ".atlas")
-            list(APPEND VARIANT_DEFINITIONS -DPROBE_ATLAS_GUIDE=1)
-        endif()
         if(VARIANT MATCHES "^seed(32|64)$")
             set(VARIANT_SUFFIX ".${VARIANT}")
             list(APPEND VARIANT_DEFINITIONS -DDENOISE_WEIGHTED_SEED=1)

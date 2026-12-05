@@ -42,7 +42,8 @@ bool EqualSceneLight(const SceneLight& left, const SceneLight& right)
         && left.color == right.color && left.intensity == right.intensity && left.indirectIntensity == right.indirectIntensity
         && left.range == right.range && left.innerAngleDegrees == right.innerAngleDegrees
         && left.outerAngleDegrees == right.outerAngleDegrees && left.enabled == right.enabled
-        && left.castsShadows == right.castsShadows && left.movable == right.movable;
+        && left.castsShadows == right.castsShadows && left.movable == right.movable
+        && left.includeEnclosureInGI == right.includeEnclosureInGI;
 }
 
 float MaxLightIntensity(SceneLightType type, float sceneExtent)

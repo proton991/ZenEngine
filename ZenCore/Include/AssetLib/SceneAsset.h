@@ -33,6 +33,9 @@ struct NodeAsset
     bool                   hoverable{true};
     // An instancing parent can carry mesh/weight state without drawing itself.
     bool renderMesh{true};
+    // On a punctual-light node: the instance and material of its surrounding shade.
+    NodeId     enclosureNode;
+    MaterialId enclosureMaterial;
     // Assembly submission policy; authored light definitions and references remain intact.
     bool submitLight{true};
 };

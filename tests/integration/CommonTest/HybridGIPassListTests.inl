@@ -153,64 +153,33 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
         nativePasses.insert(nativePasses.find("GlossyUncovered"), "ScreenProbeSkySources, ");
         const std::string nativeComputePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, " + fillField + nativeGIPasses
                                               + computePasses.substr(computePasses.find("ForwardBackground"));
-        // The Lumen probe layout (LumenProbeModePlan.md): placement, the radiance cache's update (inserted below), 64
-        // rays per probe through the shared hit passes, the composite, three filter passes, SH3 irradiance, the
-        // per-pixel sources and glossy reflections, the gather, then the half-resolution short-range AO and the pixel
-        // history that accumulates and applies it.
-        const std::string lumenHead =
-            "SkyboxDraw, GBufferFrustumCull, OffScreen, LightOccluders, " + fillHardware
-            + "WorldCacheResolve, LumenProbePlacement, LumenProbeAdaptiveMark, LumenProbeAdaptiveSpawn, "
-              "LumenProbeGenerateRays, LumenProbeTraceHits, LumenProbeShadeHits, LumenProbeComposite, LumenProbeFilter0, "
-              "LumenProbeFilter1, LumenProbeFilter2, LumenProbeIrradiance, ScreenProbeSourceSetup, "
-              "ScreenProbeSourcesCoarse, ScreenProbeSources, ";
-        const std::string lumenTail = hardwarePasses.substr(hardwarePasses.find("ReceiverVisibilityCoarse"));
-        const std::string lumenPasses =
-            lumenHead
-            + "GlossyTrace, GlossyTemporal, GlossyClamp, GlossyHistoryFix, GlossySpatial, LumenProbeGather, LumenProbeAO, "
-              "LumenProbeHistory, GlossyUncovered, "
-            + lumenTail;
-        // Diffuse only, without temporal accumulation: no glossy reflections, and without a pixel history no AO.
-        const std::string lumenDiffusePasses = lumenHead + "LumenProbeGather, " + lumenTail;
-        const bool        budgetAvailable    = device->GetGPUMemoryStats().budgetAvailable;
-        for (uint32_t tier = 0; tier < 15; ++tier)
+        const bool        budgetAvailable     = device->GetGPUMemoryStats().budgetAvailable;
+        for (uint32_t tier = 0; tier < 12; ++tier)
         {
-            // A movable light is an ordinary light for GI; the seed record adds the new-probe prior pass.
-            const bool gather          = tier == 12;
-            const bool lumen           = tier >= 13;
-            const bool seeded          = tier == 10;
-            const bool probeCacheGuide = tier == 11;
-            if (seeded)
+            // A movable light is an ordinary light for GI; screen probes do not run a separate world-cache prior pass.
+            const bool gather       = tier == 11;
+            const bool movableLight = tier == 10;
+            if (movableLight)
             {
                 light.movable = true;
                 ASSERT_TRUE(fixture.scene->GetLights().Update(lightId, light));
             }
-            const bool  noSky           = tier == 8;
-            const bool  temporal        = tier != 9 && tier != 14;
-            const bool  hardware        = tier < 3 || tier >= 7;
-            const bool  native          = tier == 1 || tier == 2 || tier == 4 || tier == 5 || (tier >= 8 && !gather);
-            const bool  pixelWorldCache = tier == 6 || tier == 7 || gather;
-            const bool  diffuseOnly     = tier == 1 || tier == 5 || tier == 14;
-            const char* gatherPass      = lumen ? "LumenProbeGather" : "ScreenProbeGather";
-            const char* historyPass     = lumen ? "LumenProbeHistory" : "ScreenProbeHistory";
+            const bool noSky           = tier == 8;
+            const bool temporal        = tier != 9;
+            const bool hardware        = tier < 3 || tier >= 7;
+            const bool native          = tier == 1 || tier == 2 || tier == 4 || tier == 5 || (tier >= 8 && !gather);
+            const bool pixelWorldCache = tier == 6 || tier == 7 || gather;
+            const bool diffuseOnly     = tier == 1 || tier == 5;
             SCOPED_TRACE(tier);
             SCOPED_TRACE(hardware ? "HW RT tier" : "Compute tier");
             VoxelGIRuntimeSettings settings = server.GetVoxelGISettings();
-            if (lumen)
-            {
-                // Leave the previous tier's pixel gather for screen probes, which restores the controls it set aside.
-                SetGIMethod(settings.cone, GIMethod::ScreenProbes);
-            }
-            settings.resolution       = 64;
+            settings.resolution             = 64;
             settings.cone.rayProvider = hardware ? VoxelGISettings::RayProvider::Hardware : VoxelGISettings::RayProvider::Voxel;
-            settings.cone.rayTracingPipeline = hardware;
-            settings.cone.worldRadianceCache = native || pixelWorldCache;
-            settings.cone.screenProbeGI      = native;
-            settings.cone.probeMode =
-                lumen ? VoxelGISettings::ScreenProbeMode::Lumen : VoxelGISettings::ScreenProbeMode::Anchored;
-            settings.cone.temporal       = temporal;
-            settings.cone.worldCacheSeed = seeded;
-            settings.cone.probeRadianceCache =
-                probeCacheGuide ? VoxelGISettings::ProbeRadianceCache::Guide : VoxelGISettings::ProbeRadianceCache::Off;
+            settings.cone.rayTracingPipeline     = hardware;
+            settings.cone.worldRadianceCache     = native || pixelWorldCache;
+            settings.cone.screenProbeGI          = native;
+            settings.cone.temporal               = temporal;
+            settings.cone.worldCacheSeed         = movableLight;
             settings.cone.specularOcclusion      = !diffuseOnly;
             settings.cone.environmentLighting    = !noSky;
             settings.cone.restirGI               = hardware;
@@ -225,30 +194,16 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             ASSERT_TRUE(server.ApplyVoxelGISettings(settings));
             server.SetRenderOption(RenderOption::eVoxelGI);
             // Warm up until GI renders from a settled field, then require two identical steady frames.
-            bool settled             = false;
-            bool probeCacheScheduled = false;
+            bool settled = false;
             for (uint32_t frame = 0; frame < 256 && !settled; ++frame)
             {
                 ASSERT_EQ(server.DispatchRenderWorkloads(view), RenderFrameResult::eSubmitted);
-                if (probeCacheGuide)
-                {
-                    uint32_t initializations = 0;
-                    bool     scheduled       = false;
-                    for (const RDGNodeMetrics& node : device->GetRDGMetrics().GetLastSnapshot().nodes)
-                    {
-                        initializations += uint32_t(node.name == "ProbeCacheInitialize");
-                        scheduled       |= node.name == "ProbeCacheClear";
-                    }
-                    EXPECT_EQ(initializations, uint32_t(scheduled && !probeCacheScheduled));
-                    probeCacheScheduled |= scheduled;
-                }
                 device->WaitForPreviousFrames();
                 device->NextFrame();
                 settled = frame >= 8 && server.GetRenderingStatus().effective == RenderAlgorithm::eVoxelGI
                        && !server.IsPreparingGI() && !server.IsRefiningGI();
             }
             ASSERT_TRUE(settled);
-            EXPECT_EQ(probeCacheScheduled, probeCacheGuide && budgetAvailable);
             EXPECT_EQ(server.RequestVoxelGI()->UsesHardwareQueries(), hardware);
             EXPECT_EQ(server.RequestVoxelGI()->UsesRayTracingPipeline(), hardware);
             EXPECT_EQ(server.RequestVoxelGI()->UsesFieldTraversal(), !hardware);
@@ -269,28 +224,9 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             {
                 EXPECT_EQ(CountPassOutputReads(*device, "WorldCacheResolve", "HybridTrace") != 0, budgetAvailable);
             }
-            if (probeCacheGuide && budgetAvailable)
-            {
-                // The CDF consumes this frame's integrated directional atlas.
-                EXPECT_GE(CountPassOutputReads(*device, "ProbeCacheIntegrate", "ScreenProbeProposal"), 1u);
-            }
-            if (lumen && budgetAvailable)
-            {
-                // The Lumen lighting PDF and the probe rays beyond their handoff read this frame's updated cache.
-                EXPECT_GE(CountPassOutputReads(*device, "ProbeCacheIntegrate", "LumenProbeGenerateRays"), 1u);
-                EXPECT_GE(CountPassOutputReads(*device, "ProbeCacheIntegrate", "LumenProbeTraceHits"), 1u);
-            }
             if (native && budgetAvailable)
             {
-                if (lumen && temporal)
-                {
-                    // The Lumen history reads the gathered sky, bounce and specular and this frame's AO, and gives
-                    // scene lighting the final sky and bounce, with the AO and the sky's sources applied.
-                    EXPECT_EQ(CountPassOutputReads(*device, gatherPass, historyPass), 3u);
-                    EXPECT_EQ(CountPassOutputReads(*device, "LumenProbeAO", historyPass), 1u);
-                    EXPECT_EQ(CountPassOutputReads(*device, historyPass, "SceneLighting"), 2u);
-                }
-                else if (temporal)
+                if (temporal)
                 {
                     // Both diffuse signals must go through history before scene lighting samples them. With
                     // per-pixel sources, the sky reaches scene lighting after the pass that adds them back.
@@ -302,7 +238,7 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 }
                 else
                 {
-                    EXPECT_GE(CountPassOutputReads(*device, gatherPass, "SceneLighting"), 2u);
+                    EXPECT_GE(CountPassOutputReads(*device, "ScreenProbeGather", "SceneLighting"), 2u);
                 }
             }
             device->WaitForPreviousFrames();
@@ -316,12 +252,11 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 EXPECT_EQ(hybrid->GetScreenProbeCount(), 0u);
                 EXPECT_EQ(hybrid->GetGIExtent(), glm::uvec2(side));
                 EXPECT_NE(second.find("HybridTrace"), std::string::npos);
-                EXPECT_EQ(second.find(gatherPass), std::string::npos);
-                EXPECT_EQ(second.find(historyPass), std::string::npos);
+                EXPECT_EQ(second.find("ScreenProbeGather"), std::string::npos);
+                EXPECT_EQ(second.find("ScreenProbeHistory"), std::string::npos);
                 continue;
             }
-            std::string expected = lumen    ? (diffuseOnly ? lumenDiffusePasses : lumenPasses)
-                                 : noSky    ? nativeWithoutSky
+            std::string expected = noSky    ? nativeWithoutSky
                                  : native   ? (hardware ? nativePasses : nativeComputePasses)
                                  : hardware ? hardwarePasses
                                             : computePasses;
@@ -343,27 +278,7 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 expected.insert(expected.find("ReceiverVisibilityCoarse"), "HybridSpecularDifference, ");
                 EXPECT_EQ(hybrid->GetGIExtent(), glm::uvec2(side / 2u));
             }
-            // The anchored guide tier opts into the probe radiance cache; the Lumen layout always updates it before its
-            // ray generation, as Lumen does.
-            if (probeCacheGuide || lumen)
-            {
-                const uint32_t slots = hybrid->GetProbeRadianceCache().Capacity();
-                ASSERT_NE(slots, 0u);
-                std::string update =
-                    "ProbeCacheClear, ProbeCacheMark, ProbeCacheRemap, ProbeCacheRequests, ProbeCachePartition, "
-                    "ProbeCacheAllocate, ProbeCacheBudget, ProbeCacheSchedule, ";
-                for (uint32_t chunk = 0u; chunk < ZEN_PROBE_CACHE_CHUNKS(slots); ++chunk)
-                {
-                    update += "ProbeCacheTrace, ProbeCacheShade, ProbeCacheIntegrate, ";
-                }
-                expected.insert(expected.find(lumen ? "LumenProbeGenerateRays" : "ScreenProbeProposal"), update);
-            }
-            if (seeded)
-            {
-                expected.insert(expected.find("ScreenProbeSpatialHorizontal"), "ScreenProbePrior, ");
-            }
-            // The Lumen lists above are complete.
-            if (!temporal && !lumen)
+            if (!temporal)
             {
                 expected.erase(expected.find("ScreenProbeHistory, "), std::string_view("ScreenProbeHistory, ").size());
                 expected.erase(expected.find("GlossyClamp, "), std::string_view("GlossyClamp, ").size());
@@ -373,7 +288,7 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                                    std::string_view("ScreenProbeSkySources, ").size());
                 }
             }
-            if (diffuseOnly && !lumen)
+            if (diffuseOnly)
             {
                 const size_t firstSpecular = expected.find("ScreenProbePrefilter");
                 expected.erase(firstSpecular, expected.find("ScreenProbeGather") - firstSpecular);
@@ -383,8 +298,7 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             if (native)
             {
                 EXPECT_EQ(hybrid->GetGIExtent(), glm::uvec2(side));
-                // Lumen: 6 x 6 uniform 16-pixel probes and room for half as many adaptive ones.
-                EXPECT_EQ(hybrid->GetScreenProbeCount(), lumen ? 54u : diffuseOnly ? 288u : 216u);
+                EXPECT_EQ(hybrid->GetScreenProbeCount(), diffuseOnly ? 288u : 216u);
                 EXPECT_NE(hybrid->GetWorldCacheCapacity(), 0u);
             }
         }

@@ -100,39 +100,17 @@ struct VoxelGISettings : PixelGatherControls
     bool     restirGI{false};           // HW per-pixel reservoir reuse; opt-in until acceptance measurements pass.
     uint32_t restirSpatialSamples{4};   // Spatial neighbors per signal, 1..4.
     bool     worldRadianceCache{false}; // Directional multi-bounce cache; retained pixel GI stays available for comparison.
-    enum class ProbeRadianceCache : uint32_t
-    {
-        Off,
-        Guide,
-        FarField
-    };
-    bool               probeCacheRefine{false};
-    bool               probeCachePrefetch{false};  // Warm spare probe slots at occupied off-screen world-cache vertices.
-    bool               probeCacheMatureMix{false}; // Include the cache in the proposal of a fully supported probe.
-    ProbeRadianceCache probeRadianceCache{ProbeRadianceCache::Off};
-    uint32_t           worldCacheTileSize{8};
+    uint32_t worldCacheTileSize{8};
     // Resolves a cell's indirect running mean keeps. Lumen keeps 16 (MaxFramesAccumulated); 8 drains light that
     // circulates between cells twice as fast after a large edit, with no measured image flicker cost
     // (Doc/HybridGI/LumenHistories.md). Light edits fade through it; nothing shortens or resets it.
     uint32_t worldCacheHistory{8};
     uint32_t worldCacheUnusedFrames{240};
     bool     screenProbeGI{false}; // Native-resolution gather from world-anchored screen probes.
-    // The screen probes' layout (Doc/HybridGI/LumenProbeModePlan.md). Lumen re-places 16-pixel probes on a jittered
-    // grid every frame and keeps no probe lighting history. It applies on the ray-tracing pipeline tier; elsewhere the
-    // probes stay anchored.
-    enum class ScreenProbeMode : uint32_t
-    {
-        Anchored,
-        Lumen
-    };
-    ScreenProbeMode probeMode{ScreenProbeMode::Anchored};
     // Maximum number of frames averaged at an anchored screen probe.
     static constexpr uint32_t kMinAnchoredProbeHistoryFrames = 1u;
     static constexpr uint32_t kMaxAnchoredProbeHistoryFrames = 128u;
     uint32_t                  anchoredProbeHistoryFrames{32u};
-    // The Lumen probes clamp each ray's radiance to this maximum channel value before compositing it
-    // (r.Lumen.ScreenProbeGather.MaxRayIntensity). No exposure precedes the tone map here, so Lumen's value applies.
-    float lumenMaxRayIntensity{10.0f};
     // RT-pipeline direct shadows from a 4x4 coarse grid, with exact rays where neighbours disagree.
     // nativeShadowReuse serves screen probes and shadowReuse the per-pixel methods (UsesShadowReuse).
     bool nativeShadowReuse{true};

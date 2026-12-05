@@ -225,7 +225,8 @@ void main()
             {
                 previousBatches = PreviousProbeLighting(probe.source.x, lane * 4u + 3u).w;
             }
-            float observation = float(batches);
+            // The first estimate uses untrained proposals. Keep its full radiance but give later guided batches more weight.
+            float observation = history || screenProbe.layoutInfo.w == 1u ? float(batches) : 1.0;
             // A re-placed probe's retained age can be below one frame; its batches are already discounted, so a
             // history that has not reached the window keeps all of them.
             batchWeight[lane] = observation + previousBatches * ((window - 1.0) / previousWindow);

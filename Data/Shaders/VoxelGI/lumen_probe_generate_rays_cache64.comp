@@ -1,6 +1,0 @@
-#version 460
-#extension GL_GOOGLE_include_directive : require
-// The Lumen probes' ray generation with the radiance cache in the lighting PDF.
-#define GI_CACHE_KEY64
-#define LUMEN_PROBE_RADIANCE_CACHE
-#include "lumen_probe_generate_rays.glsl"

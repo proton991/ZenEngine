@@ -21,6 +21,8 @@ struct Vertex;
 
 namespace zen::rc
 {
+struct RenderingLight;
+
 struct SceneData
 {
     sg::Scene*           pScene;
@@ -225,6 +227,17 @@ public:
 
     bool ValidateEnvironmentLighting(float intensity, float rotationDegrees) const;
 
+    glm::uvec2 GetImportedLightEnclosure(LightId id) const;
+    bool       HasLampShades() const
+    {
+        return !m_importedEnclosures.empty();
+    }
+    void     SetGIEnclosures(const HeapVector<RenderingLight>& lights, bool includeLampShades);
+    bool     IsGIEnclosureDisabled(uint32_t instance, uint32_t material) const;
+    bool     IsLightFixture(uint32_t instance, uint32_t subMeshIndex) const;
+    bool     SubMeshCastsShadows(uint32_t instance, uint32_t subMeshIndex, const sg::SubMesh& subMesh) const;
+    uint32_t GetRayMeshVariant(uint32_t instance) const;
+
     bool ReplaceLights(HeapVector<LightEntry>& entries);
 
     const CameraLightSettings& GetCameraLight() const
@@ -375,12 +388,14 @@ private:
     // transform-only commits reuse the result instead of walking the indices.
     bool IsSubMeshBoundsValid(const sg::SubMesh& subMesh);
 
-    // glTF has no per-primitive shadow flag, so a lamp's emitting surface is inferred, once per
-    // scene: an emissive triangle primitive whose world bounds, grown by their own diagonal,
-    // contain an imported point or spot light. Engines leave such bulb meshes out of shadow
-    // casting because the punctual light stands in for them; otherwise a light placed inside
-    // its bulb is fully blocked. Sets sg::SubMesh::castsShadows and returns the fixtures found.
+    // glTF has no per-primitive shadow flag, so a lamp's emitting surface is inferred per instance,
+    // once per scene: an emissive triangle primitive whose world AABB lies within a tight Euclidean
+    // bulb margin of an imported point or spot light. Engines leave such bulb meshes out of shadow
+    // casting because the punctual light stands in for them; otherwise a light placed inside its bulb
+    // is fully blocked. Records per-(instance, subMeshIndex) entries in m_lightFixtures without
+    // mutating shared sg::SubMesh::castsShadows, and returns the fixture instances found.
     uint32_t MarkLightFixtures();
+    void     BuildRayMeshVariants();
 
     bool ComputeGeometryBounds(sg::AABB&                 bounds,
                                sg::AABB                  (&classBounds)[2],
@@ -407,8 +422,17 @@ private:
 
     bool m_animationLoop{true};
 
-    HeapVector<LightId>  m_importedLightIds;
-    HeapVector<uint32_t> m_indices;
+    HeapVector<LightId> m_importedLightIds;
+    struct ImportedEnclosure
+    {
+        LightId    lightId;
+        glm::uvec2 surface; // Renderable instance and material.
+    };
+    HeapVector<ImportedEnclosure> m_importedEnclosures;
+    HeapVector<glm::uvec2>        m_disabledGIEnclosures;
+    HeapVector<uint32_t>          m_rayMeshVariants;
+    HeapVector<glm::uvec2>        m_lightFixtures; // (renderable instance, sub-mesh index).
+    HeapVector<uint32_t>          m_indices;
     // Loaded topology is immutable; shared instances reuse one unique vertex list.
     HashMap<const sg::Mesh*, HeapVector<uint32_t>>  m_meshVertexIndices;
     HeapVector<uint32_t>                            m_instanceClasses;

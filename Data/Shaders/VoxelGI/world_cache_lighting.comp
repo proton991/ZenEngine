@@ -20,7 +20,6 @@ void main()
     bool countChanged = lookupCounts.w != count + 1u;
     cacheStats        = uvec4(0u, 0u, previousActive, 0u);
     lookupCounts      = uvec4(0u, 0u, 0u, count + 1u);
-    seedCounts        = uvec4(0u);
     for (uint index = 0u; index <= count; ++index)
     {
         SceneLight light    = index == count ? sceneUbo.cameraLight : sceneUbo.lights[index];

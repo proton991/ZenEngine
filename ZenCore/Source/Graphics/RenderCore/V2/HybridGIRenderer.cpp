@@ -904,20 +904,15 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                          || m_previousHardwareMask != hardwareMask || m_previousVisibility != visibility;
     const bool cacheRequested = !reference && (cacheSettings.worldRadianceCache || probeRequested);
     const bool cacheReady     = countValid && m_prepared && cacheRequested
-                             && m_worldCache.Prepare(voxelGI, cacheSettings, *m_scene, outputExtent, worldReset,
-                                                     m_screenProbes.GetRadianceCacheBytes());
+                             && m_worldCache.Prepare(voxelGI, cacheSettings, *m_scene, outputExtent, worldReset);
     if (!cacheReady)
     {
         m_worldCache.Destroy();
     }
     const VoxelGISettings& settings = requested.pixelGather && !cacheReady ? fallback : cacheSettings;
-    const bool refine = settings.probeCacheRefine && settings.probeRadianceCache != VoxelGISettings::ProbeRadianceCache::Off
-                     && hardwareProbes && settings.specularOcclusion && settings.temporal && reflections;
-    // The Lumen probe layout needs the ray-tracing pipeline; other tiers keep the anchored probes.
-    const bool lumenProbes = hardwareProbes && settings.probeMode == VoxelGISettings::ScreenProbeMode::Lumen;
-    const bool probes      = probeRequested && cacheReady
-                          && m_screenProbes.Prepare(outputExtent, settings.specularOcclusion, voxelGI.UsesRayTracingPipeline(),
-                                                    settings.temporal, refine, lumenProbes);
+    const bool probes               = probeRequested && cacheReady
+                                   && m_screenProbes.Prepare(outputExtent, settings.specularOcclusion, voxelGI.UsesRayTracingPipeline(),
+                                                             settings.temporal);
     if (!probes && m_probePath)
     {
         m_screenProbes.Destroy();
@@ -1009,13 +1004,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                  || (relax && reflections != m_previousReflections)
                  || settings.referenceSamples != m_previousSettings.referenceSamples
                  || settings.referenceTileStride != m_previousSettings.referenceTileStride
-                 || settings.probeCacheRefine != m_previousSettings.probeCacheRefine
-                 || settings.probeCachePrefetch != m_previousSettings.probeCachePrefetch
-                 || settings.probeCacheMatureMix != m_previousSettings.probeCacheMatureMix
-                 || settings.probeRadianceCache != m_previousSettings.probeRadianceCache
-                 || settings.probeMode != m_previousSettings.probeMode
-                 || (probes && !lumenProbes
-                     && settings.anchoredProbeHistoryFrames != m_previousSettings.anchoredProbeHistoryFrames)
+                 || (probes && settings.anchoredProbeHistoryFrames != m_previousSettings.anchoredProbeHistoryFrames)
                  || settings.samplingPhase != m_previousSettings.samplingPhase || settings.samples != m_previousSettings.samples
                  || settings.rayProvider != m_previousSettings.rayProvider
                  || settings.normalBiasVoxels != m_previousSettings.normalBiasVoxels
@@ -1096,12 +1085,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
             // Only enabled reflections store intensity-scaled hit radiance in the probe history.
             const bool probeReset = !m_valid || reflections != m_previousReflections
                                  || (reflections && settings.indirectIntensity != m_previousSettings.indirectIntensity);
-            VoxelGISettings previousPixelSettings = m_previousSettings;
-            if (lumenProbes)
-            {
-                previousPixelSettings.anchoredProbeHistoryFrames = settings.anchoredProbeHistoryFrames;
-            }
-            const bool pixelReset = settings != previousPixelSettings;
+            const bool pixelReset = settings != m_previousSettings;
             m_screenProbes.Record(voxelGI, *m_scene, m_worldCache, m_uniforms, m_recordedProjectionView, m_sampler, probeReset,
                                   pixelReset, skyLight);
             m_outputSky            = m_screenProbes.GetSky();

@@ -282,6 +282,29 @@ float EditorController::GetSceneSpan() const
     return m_scene.GetSceneBounds(bounds) ? std::max(bounds.GetMaxExtent(), 0.01f) : 1.0f;
 }
 
+const std::string* EditorController::GetLightEnclosureMaterialName(rc::LightId id) const
+{
+    const rc::RenderScene* scene = m_viewport.GetRenderScene();
+    const std::string*     name  = nullptr;
+    if (scene != nullptr)
+    {
+        const glm::uvec2 enclosure = scene->GetImportedLightEnclosure(id);
+        if (enclosure.x < scene->GetRenderableNodes().size())
+        {
+            const sg::Node* fixture = scene->GetRenderableNodes()[enclosure.x];
+            for (const sg::SubMesh* primitive : fixture->GetComponent<sg::Mesh>()->GetSubMeshes())
+            {
+                if (primitive->GetMaterial()->index == enclosure.y)
+                {
+                    name = &primitive->GetMaterial()->GetName();
+                    break;
+                }
+            }
+        }
+    }
+    return name;
+}
+
 float EditorController::GetMaxLightIntensity(rc::SceneLightType type) const
 {
     sg::AABB bounds;
