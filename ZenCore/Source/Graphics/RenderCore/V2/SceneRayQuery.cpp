@@ -24,7 +24,9 @@ bool SameGeometry(VectorView<const RHIAccelerationStructureGeometry> first,
     {
         same = first[i].vertexCount == second[i].vertexCount && first[i].vertexStride == second[i].vertexStride
             && first[i].indexCount == second[i].indexCount && first[i].indexOffset == second[i].indexOffset
-            && first[i].opaque == second[i].opaque && first[i].pOpacityMicromap == second[i].pOpacityMicromap
+            && first[i].opaque == second[i].opaque
+            && first[i].noDuplicateAnyHitInvocation == second[i].noDuplicateAnyHitInvocation
+            && first[i].pOpacityMicromap == second[i].pOpacityMicromap
             && first[i].pOpacityIndexBuffer == second[i].pOpacityIndexBuffer;
     }
     return same;
@@ -66,6 +68,48 @@ uint64_t HashPositions(const HeapVector<asset::Vertex>& vertices, uint32_t begin
 }
 } // namespace
 
+bool MaterialIsTransmissive(const sg::MaterialData& material)
+{
+    return material.sheenColorTransmission.w > 0.0f || material.diffuseTransmissionColorFactor.w > 0.0f;
+}
+
+RayTransmissionMode RenderScene::GetRayTransmissionMode() const
+{
+    RayTransmissionMode result = RayTransmissionMode::Binary;
+    for (const sg::MaterialData& material : m_materialsData)
+    {
+        if (material.sheenColorTransmission.w > 0.0f && material.volumeIridescence.x > 0.0f)
+        {
+            result = RayTransmissionMode::Volume;
+            break;
+        }
+        if (MaterialIsTransmissive(material) || material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend))
+        {
+            result = RayTransmissionMode::Thin;
+        }
+    }
+    return result;
+}
+
+const char* RayTransmissionShaderSuffix(RayTransmissionMode mode)
+{
+    const char* suffix = "";
+    if (mode == RayTransmissionMode::Binary)
+    {
+        suffix = "Binary";
+    }
+    else if (mode == RayTransmissionMode::Thin)
+    {
+        suffix = "Thin";
+    }
+    return suffix;
+}
+
+bool MaterialIsOpaqueRayGeometry(const sg::MaterialData& material)
+{
+    return material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Opaque) && !MaterialIsTransmissive(material);
+}
+
 bool MaterialMayOcclude(const sg::MaterialData& material, float vertexAlpha)
 {
     bool occludes = material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Opaque);
@@ -73,9 +117,9 @@ bool MaterialMayOcclude(const sg::MaterialData& material, float vertexAlpha)
     {
         const float alpha =
             vertexAlpha * (material.surfaceProperties.w > 0.5f ? material.diffuseFactor.a : material.baseColorFactor.a);
-        occludes =
-            alpha
-            >= (material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Mask) ? material.surfaceProperties.x : 0.5f);
+        occludes = material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Mask)
+                     ? alpha >= material.surfaceProperties.x
+                     : alpha > 0.0f;
     }
     return occludes;
 }
@@ -307,7 +351,9 @@ bool SceneRayQuery::PrepareMesh(RenderScene&            scene,
         const bool         castsShadows =
             variant == UINT32_MAX ? primitive->castsShadows : scene.SubMeshCastsShadows(variant, subMeshIndex, *primitive);
         if (primitive->topology == sg::MeshTopology::Triangles && castsShadows != lightFixtures
-            && (variant == UINT32_MAX || !scene.IsGIEnclosureDisabled(variant, primitive->GetMaterial()->index))
+            && (variant == UINT32_MAX
+                || (!scene.IsGIEnclosureDisabled(variant, primitive->GetMaterial()->index)
+                    && !scene.IsRestingDecal(variant, subMeshIndex)))
             && primitive->GetIndexCount() != 0 && PrimitiveMayOcclude(scene, *primitive, primitive->GetMaterial()->index))
         {
             const uint32_t                   material = primitive->GetMaterial()->index;
@@ -318,11 +364,15 @@ bool SceneRayQuery::PrepareMesh(RenderScene&            scene,
             geometry.vertexCount   = static_cast<uint32_t>(scene.GetVertices().size());
             geometry.indexOffset   = uint64_t(primitive->GetFirstIndex()) * sizeof(uint32_t);
             geometry.indexCount    = primitive->GetIndexCount();
-            // Only mask and blend candidates need the coverage test; every other surface,
-            // single-sided or not, blocks in both directions. Mode edits rebuild.
-            geometry.opaque =
-                material >= scene.GetMaterialsData().size()
-                || scene.GetMaterialsData()[material].surfaceProperties.y == static_cast<float>(sg::AlphaMode::Opaque);
+            // Keep opaque=true only for truly opaque, non-transmissive surfaces so hardware early-out
+            // stays fast. Transmissive and blended geometries set noDuplicateAnyHitInvocation so
+            // unordered any-hit traversal never double-counts an interface.
+            const bool validMaterial = material < scene.GetMaterialsData().size();
+            geometry.opaque          = !validMaterial || MaterialIsOpaqueRayGeometry(scene.GetMaterialsData()[material]);
+            geometry.noDuplicateAnyHitInvocation =
+                !geometry.opaque && validMaterial
+                && (scene.GetMaterialsData()[material].surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend)
+                    || MaterialIsTransmissive(scene.GetMaterialsData()[material]));
             SharedPtr<SceneOpacityMicromap> previousMicromap;
             const size_t                    geometryIndex = build.geometries.size();
             if (coverageSource != nullptr && geometryIndex < coverageSource->geometries.size()
@@ -729,16 +779,33 @@ bool SceneRayQuery::PrepareHitShading(RenderScene& scene, uint64_t budgetBytes)
             HeapVector<RayHitMaterial> compact(std::max(materials.size(), size_t(1)));
             for (size_t i = 0; i < materials.size(); ++i)
             {
-                const sg::MaterialData& source   = materials[i];
-                RayHitMaterial&         target   = compact[i];
-                const bool              specular = source.surfaceProperties.w > 0.5f;
-                target.baseColorFactor           = specular ? source.diffuseFactor : source.baseColorFactor;
-                target.emissiveFactor            = source.emissiveFactor;
-                target.surfaceProperties         = source.surfaceProperties;
-                target.specularFactor            = source.specularGlossiness;
-                target.normalEncoding            = source.normalEncoding;
-                target.textureSampling           = source.textureSampling;
-                target.factors                   = Vec4(source.metallicFactor, source.roughnessFactor, 0, 0);
+                const sg::MaterialData& source           = materials[i];
+                RayHitMaterial&         target           = compact[i];
+                const bool              specular         = source.surfaceProperties.w > 0.5f;
+                bool                    hasExtraTextures = source.occlusionTexIndex >= 0;
+                for (uint32_t slot = 0; slot < 17; ++slot)
+                {
+                    if (slot != 2 && slot != 3 && source.featureTextures[slot].properties.x >= 0.0f)
+                    {
+                        hasExtraTextures = true;
+                    }
+                }
+                target.baseColorFactor                   = specular ? source.diffuseFactor : source.baseColorFactor;
+                target.emissiveFactor                    = source.emissiveFactor;
+                target.surfaceProperties                 = source.surfaceProperties;
+                target.materialProperties                = source.materialProperties;
+                target.specularColorIor                  = source.specularColorIor;
+                target.specularFactor                    = source.specularGlossiness;
+                target.clearcoatSheenSpecular            = source.clearcoatSheenSpecular;
+                target.sheenColorTransmission            = source.sheenColorTransmission;
+                target.volumeIridescence                 = source.volumeIridescence;
+                target.attenuationColorDispersion        = source.attenuationColorDispersion;
+                target.iridescenceAnisotropy             = source.iridescenceAnisotropy;
+                target.diffuseTransmissionColorFactor    = source.diffuseTransmissionColorFactor;
+                target.volumeScatterColorRetroreflection = source.volumeScatterColorRetroreflection;
+                target.normalEncoding                    = source.normalEncoding;
+                target.textureSampling                   = source.textureSampling;
+                target.factors     = Vec4(source.metallicFactor, source.roughnessFactor, hasExtraTextures ? 1.0f : 0.0f, 0.0f);
                 target.textures[0] = specular ? source.featureTextures[2]
                                               : sg::MaterialTextureData{Vec4(source.bcTexIndex, source.bcTexSet, 0, 0),
                                                                         source.textureTransforms[0]};

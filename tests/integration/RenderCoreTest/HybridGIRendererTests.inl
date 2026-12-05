@@ -109,8 +109,9 @@ TEST_F(RenderCoreTest, ReSTIRHistoriesSurviveLightEditsAndFollowDeclinedModeChan
     gi.SetRenderScene(&scene);
     ASSERT_TRUE(gi.Init());
     VoxelGISettings settings;
-    settings.rayProvider = VoxelGISettings::RayProvider::Hardware;
-    settings.restirGI    = true;
+    settings.rayProvider            = VoxelGISettings::RayProvider::Hardware;
+    settings.restirGI               = true;
+    settings.pixelResolutionDivisor = 1; // Frame 8 switches from full to half to exercise history invalidation.
     ASSERT_TRUE(gi.SetSettings(settings));
     DeferredLightingRenderer renderer(device);
     renderer.Init();

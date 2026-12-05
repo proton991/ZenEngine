@@ -4,10 +4,7 @@
 #define GLOSSY_RAW_READ
 #include "glossy_reflection.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
-// Lumen's reflection temporal filter keeps at most twelve frames (r.Lumen.Reflections.Temporal.MaxFramesAccumulated),
-// whatever changed.
-const float kGlossyHistoryFrames = 12.0;
-void        main()
+void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (GlossyInView(p))
@@ -115,18 +112,25 @@ void        main()
                 // support across a curved surface while still reducing one-sided history.
                 survivingAge /= sqrt(clamp(weight, .01, 1.0));
             }
-            moments         /= max(weight, 1e-20);
-            float age        = weight >= .01 ? min(survivingAge + 1.0, kGlossyHistoryFrames) : 1.0;
-            float luminance  = GlossyLuma(current.rgb);
-            vec4  nextFast   = mix(fast, current, 1.0 / min(age, 4.0));
-            result.position  = uvec4(floatBitsToUint(guide.position), guide.identity);
-            result.normal    = uvec4(floatBitsToUint(EncodeGBufferNormal(guide.normal)),
-                                     packUnorm2x16(vec2(guide.roughness, glossyRaw[index * 2u + 1u].y)),
-                                     packUnorm2x16(EncodeGBufferNormal(guide.geometric)));
-            result.slow      = mix(slow, current, 1.0 / age);
-            result.fast      = nextFast;
-            result.moments   = vec4(mix(moments.x, luminance * luminance, 1.0 / min(age, 8.0)), distance, age,
-                                    mix(moments.w, luminance, 1.0 / min(age, 8.0)));
+            moments /= max(weight, 1e-20);
+            // With the same receiver, view and scene, each mirror ray measures the same endpoint.
+            // Its Monte Carlo skylight can converge instead of continually replacing settled samples.
+            bool  samePath = hybrid.provider.x != 0u && guide.roughness < glossy.control.w && glossy.extent.z == 1u
+                          && hybrid.resolution.w != 0u;
+            float ageLimit = samePath ? 4096.0 : kGlossyHistoryFrames;
+            // Drop a settled mirror estimate on a scene edit. Continuous edits still use the short history.
+            bool  stale = glossy.extent.z == 2u && guide.roughness < glossy.control.w && survivingAge > kGlossyHistoryFrames;
+            float age   = weight >= .01 && !stale ? min(survivingAge + 1.0, ageLimit) : 1.0;
+            float luminance = GlossyLuma(current.rgb);
+            vec4  nextFast  = mix(fast, current, 1.0 / min(age, 4.0));
+            result.position = uvec4(floatBitsToUint(guide.position), guide.identity);
+            result.normal   = uvec4(floatBitsToUint(EncodeGBufferNormal(guide.normal)),
+                                    packUnorm2x16(vec2(guide.roughness, glossyRaw[index * 2u + 1u].y)),
+                                    packUnorm2x16(EncodeGBufferNormal(guide.geometric)));
+            result.slow     = mix(slow, current, 1.0 / age);
+            result.fast     = nextFast;
+            result.moments  = vec4(mix(moments.x, luminance * luminance, 1.0 / min(age, 8.0)), distance, age,
+                                   mix(moments.w, luminance, 1.0 / min(age, 8.0)));
         }
         glossyCurrent[index] = result;
     }

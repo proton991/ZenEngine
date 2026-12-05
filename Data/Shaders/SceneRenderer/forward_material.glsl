@@ -405,7 +405,7 @@ void main()
             float distanceToLight;
             vec3  radiance   = EvaluateLight(i == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[i],
                                              inWorldPos, L, distanceToLight);
-            float visibility = 1.0;
+            vec3  visibility = vec3(1.0);
             // All reflection lobes vanish below their surface. Transmission can light the back hemisphere.
             // Test that support before tracing, and evaluate the material only for visible lights.
             float nl  = dot(N, L);
@@ -419,12 +419,14 @@ void main()
             if (!gl_HelperInvocation && lit)
             {
                 bool traced = i < int(sceneUbo.lightInfo.x) && ((receiverVisibility.x >> uint(i)) & 1u) != 0u;
-                visibility  = traced ? float((receiverVisibility.y >> uint(i)) & 1u)
+                visibility  = traced ? vec3(float((receiverVisibility.y >> uint(i)) & 1u))
                                      : SceneLightVisibility(i == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : i, inWorldPos,
                                                             shadowNormal);
             }
 #endif
-            vec3 direct  = lit && visibility > 0.0 ? SurfaceDirect(s, N, coatN, T, B, V, L) * radiance * visibility : vec3(0.0);
+            vec3 direct  = lit && any(greaterThan(visibility, vec3(0.0)))
+                             ? SurfaceDirect(s, N, coatN, T, B, V, L) * radiance * visibility
+                             : vec3(0.0);
             color       += direct;
 #ifdef LIGHTING_CAPTURE
             capturedDirect           += direct;

@@ -529,7 +529,6 @@ TEST(VoxelGIRuntimeSettings, OptimalConfigurationFollowsCapabilityAndKeepsConten
         EXPECT_EQ(GetGIMethod(settings.cone), std::get<2>(device));
         EXPECT_TRUE(settings.cone.worldRadianceCache);
         EXPECT_FALSE(settings.cone.restirGI);
-        EXPECT_EQ(settings.cone.pixelResolutionDivisor, 1u);
         EXPECT_EQ(GetGIDenoiser(settings.cone), GIDenoiser::Spatiotemporal);
         EXPECT_EQ(GetGIShadows(settings.cone), GIShadows::RayTracedReuse);
         EXPECT_EQ(settings.cone.indirectIntensity, 2.0f);
@@ -591,6 +590,12 @@ TEST(VoxelGIRuntimeSettings, ConfigurationKeysTurnTheOptimalConfigurationOff)
 
 TEST(VoxelGIRuntimeSettings, PixelGatherRunsOnlyOnThePipelineAndRestoresAuthoredFallback)
 {
+    std::istringstream     methodOnly("voxel_gi_method=pixel-gather\n");
+    platform::ConfigLoader methodConfig(methodOnly);
+    VoxelGIRuntimeSettings defaults;
+    ASSERT_TRUE(LoadVoxelGIRuntimeSettings(methodConfig, defaults));
+    EXPECT_EQ(defaults.cone.pixelResolutionDivisor, 2u);
+
     VoxelGIRuntimeSettings authored;
     authored.cone.pixelResolutionDivisor = 4;
     authored.cone.historyFrames          = 23;
@@ -809,7 +814,7 @@ TEST(VoxelGIRuntimeSettings, EditingAConfigurationFieldMakesOptimalSettingsCusto
     EXPECT_TRUE(IsOptimalVoxelGIConfiguration(settings));
     EXPECT_EQ(GetVoxelGIPreset(settings), VoxelGIPreset::Optimal);
     VoxelGIRuntimeSettings edited      = settings;
-    edited.cone.pixelResolutionDivisor = 2;
+    edited.cone.pixelResolutionDivisor = 1;
     EXPECT_TRUE(edited.optimal);
     EXPECT_FALSE(IsOptimalVoxelGIConfiguration(edited));
     EXPECT_EQ(GetVoxelGIPreset(edited), VoxelGIPreset::Custom);
@@ -819,7 +824,7 @@ TEST(VoxelGIRuntimeSettings, EditingAConfigurationFieldMakesOptimalSettingsCusto
     gpu.rayTracing = {true, false, RHIShaderInvocationReorder::eNone, 32, 32, 64, 4096, 2, 1048576, 32};
     ResolveVoxelGIAutomaticProvider(edited, gpu);
     EXPECT_FALSE(edited.optimal);
-    EXPECT_EQ(edited.cone.pixelResolutionDivisor, 2u);
+    EXPECT_EQ(edited.cone.pixelResolutionDivisor, 1u);
     edited                     = settings;
     edited.shadowMapResolution = 512;
     EXPECT_FALSE(IsOptimalVoxelGIConfiguration(edited));

@@ -241,6 +241,11 @@ bool RenderScene::IsGIEnclosureDisabled(uint32_t, uint32_t) const
     return false;
 }
 
+bool RenderScene::IsRestingDecal(uint32_t, uint32_t) const
+{
+    return false;
+}
+
 bool RenderScene::IsLightFixture(uint32_t, uint32_t) const
 {
     return false;

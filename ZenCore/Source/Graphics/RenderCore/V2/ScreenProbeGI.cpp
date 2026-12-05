@@ -259,7 +259,8 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
     texture.texFormat.width     = m_extent.x;
     texture.texFormat.height    = m_extent.y;
     texture.texFormat.depth     = 1;
-    texture.texFormat.format    = DataFormat::eR32UInt;
+    const bool transmitting     = scene.GetRayTransmissionMode() != RayTransmissionMode::Binary;
+    texture.texFormat.format    = transmitting ? DataFormat::eR32G32B32A32UInt : DataFormat::eR32UInt;
     texture.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
     const RDGTexture sources = graph.GetResourceManager()->CreateTexture(texture);
     // A compact sun seen through small openings dominates sparse probe estimates. Shadow rays
@@ -285,7 +286,8 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
     for (uint32_t stage = 0; stage < 2; ++stage)
     {
         RDGComputePassDesc pass;
-        pass.SetShaderProgramName(stage == 0 ? "ScreenProbeSourcesCoarseSP" : "ScreenProbeSourcesSP");
+        pass.SetShaderProgramName(
+            NameID(fmt::format("ScreenProbeSources{}{}SP", stage == 0 ? "Coarse" : "", transmitting ? "" : "Binary")));
         pass.SetPassTag(stage == 0 ? "ScreenProbeSourcesCoarse" : "ScreenProbeSources");
         BindHybridReceiverGuides(pass, sampler, receiver);
         pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
@@ -585,7 +587,8 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         findHits.BindStorageBuffer("ScreenProbeHits", hits);
         AddTracePass(std::move(findHits), ZEN_SCREEN_PROBE_RAYS, count * slotBatches);
         RDGComputePassDesc shadeHits;
-        shadeHits.SetShaderProgramName(NameID(fmt::format("ScreenProbeShadeHits{}SP", bits)));
+        shadeHits.SetShaderProgramName(NameID(
+            fmt::format("ScreenProbeShadeHits{}{}SP", RayTransmissionShaderSuffix(scene.GetRayTransmissionMode()), bits)));
         shadeHits.SetPassTag("ScreenProbeShadeHits");
         BindTrace(shadeHits, voxelGI, scene, cache, receiver, sampler);
         voxelGI.BindSecondaryBRDF(shadeHits);

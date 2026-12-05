@@ -1,6 +1,10 @@
 #ifndef ZEN_LIGHT_VISIBILITY_CACHE_GLSL
 #define ZEN_LIGHT_VISIBILITY_CACHE_GLSL
-// Light-visibility cache for ray hits (gi.limits.w set). For every class cell and surface class
+// Light-visibility cache for ray hits (gi.limits.w set).
+// Fallback scope: this 1-bit-per-light voxel/compute visibility cache serves only the non-HW-RT
+// compute/voxel-cache path (Doc/HybridGI/HWRTMaterialAndGICleanupPlan.md). Hardware ray-traced
+// paths bypass this cache and evaluate full RGB transmittance via scene_ray_transmittance.glsl.
+// For every class cell and surface class
 // (voxel_surface_class.glsl) it keeps one bit per scene light: whether the light reaches that
 // class's surfaces, traced once per injection from the class owner. A hit evaluates each visible
 // light's attenuation and cosine at its own position and normal, and traces near lights

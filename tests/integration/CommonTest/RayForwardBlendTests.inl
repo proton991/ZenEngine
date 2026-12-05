@@ -183,17 +183,57 @@ TEST_P(RayQueryIntegrationTest, TransparentLayersKeepTheirShadowsAndOpaqueReceiv
                 captured->Unmap();
             }
             EXPECT_EQ(direct.w, 1);
-            if (scenario == 3 || (scenario >= 8 && scenario % 2 == 0))
+            // Analytic pre-tonemap direct irradiance (incident * cos / pi * RGB transmittance) at the opaque receiver center:
+            // scenarios 0-1: four alpha=0.5 blend layers -> (0.5)^4 / pi
+            // scenario 2:    shifted instance 1 leaves two alpha=0.5 blend layers -> (0.5)^2 / pi
+            // scenario 3:    layers disabled -> unobstructed 1 / pi
+            // scenarios 4,6,7: four transmissive (transmission=1, specW=0, alpha=0.5, RGBY colors) clear layers
+            //                  -> (0.25, 0.25, 0.125) / pi
+            // scenario 5:    same + Beer-Lambert (attenuation=0.1, d=1, exit-only sum hitT=5) -> * 1e-5
+            // scenarios 8-11: scenario 4 directional + unobstructed green point light (0.1 / 0.25^2 / pi = 1.6 / pi)
+            //                 + unobstructed red camera light (1.6 / pi) on even scenarios.
+            const float invPi = 1.0f / glm::pi<float>();
+            Vec3        expectedDirect(0.0f);
+            if (scenario == 0 || scenario == 1)
             {
-                EXPECT_GT(direct.r, .01f);
+                expectedDirect = Vec3(0.0625f * invPi);
+            }
+            else if (scenario == 2)
+            {
+                expectedDirect = Vec3(0.25f * invPi);
+            }
+            else if (scenario == 3)
+            {
+                expectedDirect = Vec3(invPi);
+            }
+            else if (scenario == 5)
+            {
+                expectedDirect = Vec3(0.25f, 0.25f, 0.125f) * (1e-5f * invPi);
             }
             else
             {
-                EXPECT_NEAR(direct.r, 0, 1e-5f);
+                expectedDirect = Vec3(0.25f, 0.25f, 0.125f) * invPi;
+                if (scenario >= 8)
+                {
+                    // Center pixel (48, 48) in a 96x96 viewport sits half a pixel off-axis on the z = -4.5 backdrop.
+                    const float halfPixelOffset = (1.0f / static_cast<float>(side)) * 4.5f * std::tan(glm::radians(30.0f));
+                    const Vec3  toLight(-halfPixelOffset, halfPixelOffset, 0.25f);
+                    const float distSq           = glm::dot(toLight, toLight);
+                    const float cosTheta         = toLight.z / std::sqrt(distSq);
+                    const float localIrradiance  = (0.1f * cosTheta / distSq) * invPi;
+                    expectedDirect.g            += localIrradiance;
+                    if (scenario % 2 == 0)
+                    {
+                        expectedDirect.r += localIrradiance;
+                    }
+                }
             }
-            if (scenario >= 8)
+            EXPECT_NEAR(direct.r, expectedDirect.r, 5e-4f);
+            EXPECT_NEAR(direct.g, expectedDirect.g, 5e-4f);
+            EXPECT_NEAR(direct.b, expectedDirect.b, 5e-4f);
+            if (scenario == 5)
             {
-                EXPECT_GT(direct.g, .01f);
+                EXPECT_LT(direct.r, 1e-5f);
             }
             EXPECT_NEAR(guides[center * ZEN_HYBRID_CAPTURE_COMPONENTS + 8].z, -4.5f, 1e-4f);
             EXPECT_EQ(guides[center * ZEN_HYBRID_CAPTURE_COMPONENTS + 8].w, 1);

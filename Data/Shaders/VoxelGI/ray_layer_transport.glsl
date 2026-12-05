@@ -1,0 +1,98 @@
+#ifndef ZEN_RAY_LAYER_TRANSPORT
+#define ZEN_RAY_LAYER_TRANSPORT
+struct RayLayer
+{
+    vec3 position;
+    vec3 normal;
+    vec3 transmission;
+    uint material;
+    uint crossing;
+};
+RayLayer ReadRayLayer(HybridRayResult hit, vec3 direction, uint seed, out vec3 radiance)
+{
+#ifdef HYBRID_RAY_PIPELINE
+    radiance = hitPayload.radiance;
+    return RayLayer(hit.position, hit.normal, hitPayload.continuationTransmittance, hitPayload.material,
+                    hitPayload.continuation);
+#else
+    Material material = LoadRayHitMaterial(hit.triangle.z);
+    float    coverage;
+    vec3     transmittance;
+    bool     continues = RayLayerContinuation(hit.triangle, hit.barycentrics, material, direction, coverage, transmittance);
+    uint     crossing  = RayLayerCrossing(continues, coverage, material, hit.triangle, direction);
+    radiance           = HardwareHitRadiance(hit, seed) * coverage;
+    return RayLayer(hit.position, hit.normal, transmittance, hit.triangle.z, crossing);
+#endif
+}
+#include "ray_optical_interface.glsl"
+// Continue from the common first intersection. Thin panes and alpha coverage keep their
+// straight transmitted ray. A fully covered solid interface changes the optical medium.
+vec3 TraceOpticalLayers(RayLayer layer,
+                        vec3     direction,
+                        float    firstDistance,
+                        uint     seed,
+                        float    skyScale,
+                        int      channel,
+                        out bool dispersive)
+{
+    vec3           radiance = vec3(0);
+    vec3           weight   = vec3(1);
+    RayMediumState media;
+    BeginRayMedia(media);
+    dispersive = false;
+    for (uint i = 0u; i < kRayContinuationLimit; ++i)
+    {
+        bool reflected = AdvanceRayInterface(layer.crossing, layer.material, layer.normal, layer.transmission,
+                                             i == 0u ? firstDistance : 0.0, channel, media, direction, weight, dispersive);
+        if (all(lessThanEqual(weight, vec3(1e-4))))
+        {
+            break;
+        }
+        vec3 origin   = HybridTraceOrigin(layer.position, reflected ? layer.normal : -layer.normal, 0.0);
+        uint nextSeed = seed ^ ((i + 1u) * 0x9e3779b9u);
+#ifdef HYBRID_RAY_PIPELINE
+        rayShading.x = nextSeed;
+#endif
+        HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
+        if (!hit.hit)
+        {
+            if (hit.valid)
+            {
+                radiance += weight * textureLod(coneEnvironmentMap, EnvironmentDirection(direction), 0.0).rgb * skyScale;
+            }
+            break;
+        }
+        weight *= RayMediumAttenuation(media.materials[media.depth], length(hit.position - layer.position));
+        vec3 nextRadiance;
+        layer     = ReadRayLayer(hit, direction, nextSeed, nextRadiance);
+        radiance += weight * nextRadiance;
+        if (layer.crossing == 0u)
+        {
+            break;
+        }
+    }
+    return radiance;
+}
+
+vec3 TransmittedHitRadiance(RayLayer first, vec3 direction, float firstDistance, uint seed, float skyScale)
+{
+#ifdef HYBRID_RAY_PIPELINE
+    uint firstFlags = hitPayload.skipNormalMap;
+    uint firstSeed  = rayShading.x;
+#endif
+    bool dispersive;
+    vec3 result = TraceOpticalLayers(first, direction, firstDistance, seed, skyScale, 1, dispersive);
+    if (dispersive)
+    {
+        // All wavelengths share the first hit. Only dispersive paths require separate continuations.
+        bool unused;
+        result.r = TraceOpticalLayers(first, direction, firstDistance, seed, skyScale, 0, unused).r;
+        result.b = TraceOpticalLayers(first, direction, firstDistance, seed, skyScale, 2, unused).b;
+    }
+#ifdef HYBRID_RAY_PIPELINE
+    hitPayload.skipNormalMap = firstFlags;
+    rayShading.x             = firstSeed;
+#endif
+    return result;
+}
+#endif

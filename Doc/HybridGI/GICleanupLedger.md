@@ -249,3 +249,26 @@ In the W/S contact replay at original light intensities, moving wall/floor/conta
 On the sunlit 135° turn, frame 67 had 85 positive and zero negative 16×16 blocks. Frame 175 had 155 positive and 13 negative blocks. The pre-cleanup counts were 94/0 and 154/8, respectively. [Sunlit turn scores](../../build/checks/gi-cleanup-20261205/qualified-review/sunlit-off-s0/score.json)
 
 At the held, brightness-matched stair pose, Nsight GPU Trace measured **30.05 ms median and 31.17 ms p95** across 30 frames at base clocks with Anchored 32. Framebuffer, renderer and GI all reported 3840×2160. Median pass times included 4.980 ms gather, 1.934 ms specular spatial, 0.450 ms prefilter and 0.422 ms spatial. This stair workload has no paired pre-cleanup GPU trace for a timing delta. [Trace summary and frame samples](../../build/checks/gi-cleanup-20261205/qualified-review/nsight-stairs32/summary.json)
+
+## Shade-on material and probe follow-up
+
+| Decision | Evidence |
+| --- | --- |
+| Remove the observation-age transition and radiance-dependent neighbor weighting for bounced diffuse light. Keep the existing two filter passes and geometry rejection. | With the same transmitting shades, 24 lights and 32-frame history, the stair turn and scroll return error fell from 1.027 and 0.935 to 0.220 and 0.293 display levels. The two saved stair cameras use different views and motions. |
+| Keep the enclosure switch as an explicit user override for legacy assets. | The original Sponza lamp glass has zero authored transmission. The companion asset adds thin-glass transmission to that one material. The renderer uses the imported optical properties for both assets. Shade exclusion removes geometry and changes the reference lighting. |
+| Keep the binary visibility and compact light-source texture for scenes with binary blockers. | Opaque scenes can answer each light with one bit. A transmitting scene needs fractional RGB. The material classification selects the existing passes' variants at runtime, including after an edit to a pane. |
+| Keep the special handling for an emitting light's own bulb and for opaque-backed coplanar decals. | The lantern test checks light through glass, the shadow behind a metal bar and the shadow behind an unrelated emissive surface. The direct playground includes both freestanding partial coverage and a decal resting on a wall. |
+
+The checkout includes the playable material scene, both stair replays and short clips with native-resolution stair crops. [Shade-on comparison](MaterialAcceptance/index.html) · [Playground contract](MaterialPlaygroundContract.md)
+
+### Whole-screen turn acceptance
+
+The archived three-turn replay passed the first-frame noise threshold on every leg. The return leg took 2.064 seconds to settle against the 1.000-second limit. The first visit and revisit settled in 0.131 and 0.132 seconds. This leaves the whole-screen settling gate open. The stair-region measurements cover a different motion and region, and the turn measurements do not identify which lighting component prolongs the return. [Turn measurements and frame-by-frame scores](MaterialAcceptance/measurements.json)
+
+### Hardware material review
+
+ReSTIR keeps the outgoing radiance and weight at the stored sample. A receiver that reconnects through glass applies its RGB transmittance once to the displayed result. Mixed lit and ineligible shadow taps at opaque silhouettes now take the normal visibility refinement path. Screen probes and the world cache accumulate escaped sky separately from surface bounce, including when glass refracts the ray onto a different part of the sky.
+
+Moving, hiding or deforming the geometry supporting a decal now updates its ray classification at geometry commit. The direct-light reference and the GPU regression use the same symmetric tint per closed-glass interface, including for lights inside the shell. [Material contract](MaterialPlaygroundContract.md)
+
+The opaque-only 4K timing gate remains open. The matched lean and reviewed captures measured 15.650 and 18.152 ms median. The glass playground measured 17.319 and 43.445 ms with identical scene inputs. Glass Sponza measured 27.500 and 66.961 ms. Probe hit shading alone took 15.399 ms in the reviewed playground. The report includes per-pass counters and device-local memory for Anchored probes and half-resolution Pixel Gather. [Matched traces and test results](MaterialAcceptance/index.html)

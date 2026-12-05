@@ -96,7 +96,7 @@ struct VoxelGISettings : PixelGatherControls
     uint32_t samplingPhase{0};                 // Independent GI sample sequence for matched-camera replays.
     // Pixel GI history/trace resolution divisor; final lighting remains at the view resolution.
     // 1, 2 or 4, or 0 for automatic (ResolvePixelResolutionDivisor). Reference and ray-count diagnostics use 1.
-    uint32_t pixelResolutionDivisor{1};
+    uint32_t pixelResolutionDivisor{2};
     bool     restirGI{false};           // HW per-pixel reservoir reuse; opt-in until acceptance measurements pass.
     uint32_t restirSpatialSamples{4};   // Spatial neighbors per signal, 1..4.
     bool     worldRadianceCache{false}; // Directional multi-bounce cache; retained pixel GI stays available for comparison.

@@ -1265,10 +1265,7 @@ void DeferredLightingRenderer::AddLightingPass(const RenderView&    view,
     {
         voxelGI->BindLightingInputs(lighting);
 
-        if (!pipelineShadows)
-        {
-            voxelGI->BindShadowInputs(lighting, shadows);
-        }
+        voxelGI->BindShadowInputs(lighting, shadows);
     }
     else if (mapShadowedPBR)
     {
@@ -1905,7 +1902,8 @@ void DeferredLightingRenderer::BuildForwardGraph(const RenderView&    view,
     }
 
     // Measure the linear HDR scene before the display transform and display-space alpha blend.
-    const uint64_t luminanceBytes = uint64_t(width) * height * 2u * sizeof(float);
+    const uint64_t luminanceFloats = m_luminanceCaptureRGB ? 5u : 2u;
+    const uint64_t luminanceBytes  = uint64_t(width) * height * luminanceFloats * sizeof(float);
     if (m_luminanceReadback != nullptr && m_luminanceReadback->GetRequiredSize() >= luminanceBytes)
     {
         RDGBufferDesc luminance;
@@ -1918,10 +1916,11 @@ void DeferredLightingRenderer::BuildForwardGraph(const RenderView&    view,
         measure.SetPassTag("CaptureLinearLuminance");
         measure.BindSampledTexture("sourceColor", m_pColorSampler, color);
         const uint32_t probeAge = uint32_t(hybrid && m_hybrid->GetScreenProbeCount() != 0u);
+        const uint32_t flags    = probeAge | (m_luminanceCaptureRGB ? 2u : 0u);
         measure.BindSampledTexture("sourceAge", m_pColorSampler, probeAge != 0u ? m_hybrid->GetRawBounceOutput() : color);
         measure.BindStorageBuffer("LinearLuminance", packed, RDGContentGuarantee::eFullWrite);
-        graph->AddComputePass(std::move(measure)).RecordPassCommands([width, height, probeAge](RDGPassCmdEncoder& encoder) {
-            encoder.SetPushConstants(probeAge);
+        graph->AddComputePass(std::move(measure)).RecordPassCommands([width, height, flags](RDGPassCmdEncoder& encoder) {
+            encoder.SetPushConstants(flags);
             encoder.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
         });
         graph->AddTransferPass("ReadLinearLuminance")

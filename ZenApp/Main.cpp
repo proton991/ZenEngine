@@ -432,6 +432,10 @@ bool ParseOptions(int              argc,
         {
             options.captureLinear = true;
         }
+        else if (argument == "--capture-linear-rgb")
+        {
+            options.captureLinearRGB = true;
+        }
         else if (argument == "--fixed-step")
         {
             options.fixedStep = true;
@@ -491,9 +495,9 @@ bool ParseOptions(int              argc,
     {
         error = "--capture requires --frames or --start-paused";
     }
-    if (error.empty() && options.captureLinear && options.capture.empty())
+    if (error.empty() && (options.captureLinear || options.captureLinearRGB) && options.capture.empty())
     {
-        error = "--capture-linear requires --capture";
+        error = "--capture-linear and --capture-linear-rgb require --capture";
     }
     if (error.empty() && options.hybridRayCounts && (options.frames < 2 || !options.groundTruth.empty()))
     {
@@ -555,6 +559,8 @@ int RuntimeMain(int argc, char** argv)
                "       [--scene-path=<keys.json> or --light-path=<keys.json> (with --fixed-step)]\n"
                "       [--capture-start=N (writes <capture>.frame-N.ppm each frame from N)]\n"
                "       [--capture-frames=a,b,c-d (writes <capture>.frame-N.ppm at only these frames)]\n"
+               "       [--capture-linear (writes .luma.f32 and .age.f32 beside each capture)]\n"
+               "       [--capture-linear-rgb (writes interleaved linear HDR .rgb.f32 beside each capture)]\n"
                "GI options, the engine.cfg keys voxel_gi_<name> and the editor's GI settings (Copy as ZenApp arguments):\n"
             << GetGIOptionHelp()
             << "ZenApp --ground-truth=<dataset-directory> --output=<new-run-directory> [--frames=128]\n"

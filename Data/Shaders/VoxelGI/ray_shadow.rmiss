@@ -1,8 +1,10 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_tracing : require
-layout(location = 1) rayPayloadInEXT uint shadowed;
+#include "ray_shadow_payload.glsl"
+layout(location = 1) rayPayloadInEXT RayShadowPayload shadowPayload;
 void main()
 {
-    // The low bit is visibility; diagnostic any-hit shaders retain a candidate count above it.
-    shadowed &= ~1u;
+    // The low bit is occlusion; any-hit shaders accumulate RGB transmittance and candidate counts.
+    shadowPayload.state &= ~1u;
 }

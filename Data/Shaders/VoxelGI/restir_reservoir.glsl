@@ -1,7 +1,7 @@
 #ifndef ZEN_RESTIR_RESERVOIR
 #define ZEN_RESTIR_RESERVOIR
 #include "../Common/gbuffer.glsl"
-// Six scalar words: no vec3 std430 padding. Persistent weight is w_sum/(M*target).
+// Six scalar words. The weight magnitude is w_sum/(M*target). A negative sign marks a partially transmitting receiver segment.
 struct PackedGIReservoir
 {
     float x;
@@ -52,7 +52,7 @@ GIReservoir UnpackGIReservoir(PackedGIReservoir p)
 {
     GIReservoir r =
         GIReservoir(vec3(p.x, p.y, p.z), DecodeGBufferNormal(vec2(uvec2(p.normalCount, p.normalCount >> 12u) & 4095u) / 4095.0),
-                    UnpackGIRadiance(p.radiance), p.weight, (p.normalCount >> 24u) & 127u);
+                    UnpackGIRadiance(p.radiance), abs(p.weight), (p.normalCount >> 24u) & 127u);
     r.weight = (p.normalCount & 0x80000000u) != 0u ? r.weight : 0.0;
     return r;
 }

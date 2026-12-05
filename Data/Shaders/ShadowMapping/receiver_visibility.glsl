@@ -12,8 +12,13 @@ layout(set = 1, binding = 4) uniform sampler2D receiverAlbedo;
 #ifdef RECEIVER_VISIBILITY_REFINE
 layout(set = 1, binding = 6) uniform usampler2D coarseVisibility;
 #endif
-// Forward layers read the scene-light eligibility and visibility masks in xy.
-// With fewer than 32 scene lights, the spare high visibility bit stores the camera light.
+// Per-light 2-bit encoding in (x, y) for scene lights 0..31:
+//   (0, 0): not eligible / zero contribution
+//   (1, 0): exact binary occluded (0)
+//   (1, 1): exact binary unobstructed (1)
+//   (0, 1): fractional/chromatic transmittance (skip coarse reuse; deferred evaluates exact RGB)
+// With fewer than 32 scene lights, bit 31 of (x, y) carries the camera light with the same 2-bit code.
+// With 32 scene lights (WIDE), z carries: 0 = exact 0, 1 = exact 1, 2 = fractional RGB.
 #ifdef RECEIVER_VISIBILITY_WIDE
 layout(set = 1, binding = 5, rgba32ui) uniform writeonly uimage2D receiverVisibility;
 #else
@@ -32,9 +37,12 @@ void main()
         vec3 position      = texelFetch(receiverPosition, p, 0).xyz;
         vec3 normal        = DecodeGBufferNormal(texelFetch(receiverNormal, p, 0).rg);
         vec3 surfaceNormal = DecodeGBufferNormal(unpackUnorm2x16(texelFetch(receiverSurface, p, 0).r));
+        uint sceneMask     = sceneUbo.lightInfo.x >= 32.0 ? 0xffffffffu : (1u << uint(sceneUbo.lightInfo.x)) - 1u;
 #ifdef RECEIVER_VISIBILITY_REFINE
         uvec4 allVisible = uvec4(0xffffffffu), anyVisible = uvec4(0);
-        bool  support = true;
+        bool  support          = true;
+        bool  cameraFractional = false;
+        uint  fractionalMask   = 0u;
         ivec2 base =
             ivec2(floor((vec2(p) - float(ZEN_RECEIVER_VISIBILITY_STRIDE / 2)) / float(ZEN_RECEIVER_VISIBILITY_STRIDE)));
         bool exact = all(equal(p % ZEN_RECEIVER_VISIBILITY_STRIDE, ivec2(ZEN_RECEIVER_VISIBILITY_STRIDE / 2)));
@@ -53,11 +61,16 @@ void main()
             uvec4 bits         = texelFetch(coarseVisibility, q, 0);
             allVisible        &= bits;
             anyVisible        |= bits;
+            fractionalMask    |= bits.y & ~bits.x & sceneMask;
+#    ifdef RECEIVER_VISIBILITY_WIDE
+            cameraFractional = cameraFractional || bits.z == 2u;
+#    else
+            cameraFractional = cameraFractional || (((bits.y & ~bits.x) & 0x80000000u) != 0u);
+#    endif
         }
         // Small fixtures close to a point light can cast sub-grid shadows even when all
         // four samples agree. Keep exact visibility on these bright nearby receivers.
-        uint closeCandidates =
-            anyVisible.y & (sceneUbo.lightInfo.x >= 32.0 ? 0xffffffffu : (1u << uint(sceneUbo.lightInfo.x)) - 1u);
+        uint closeCandidates = anyVisible.y & sceneMask;
         while (support && !exact && closeCandidates != 0u)
         {
             int lightIndex    = findLSB(closeCandidates);
@@ -66,7 +79,8 @@ void main()
             support =
                 light.directionType.w == 0.0 || length(light.positionRange.xyz - position) >= .025 / max(gi.volume.y, 1e-20);
         }
-        bool copy = support && (exact || all(equal(allVisible, anyVisible)));
+        // Never coarsen across fractional/transmissive coarse taps.
+        bool copy = support && fractionalMask == 0u && !cameraFractional && (exact || all(equal(allVisible, anyVisible)));
         if (copy)
         {
             visibility = allVisible;
@@ -74,18 +88,46 @@ void main()
         else
 #endif
         {
-            uint pending       = sceneUbo.lightInfo.x >= 32.0 ? 0xffffffffu : (1u << uint(sceneUbo.lightInfo.x)) - 1u;
+            uint pending       = sceneMask;
             bool cameraPending = true;
 #ifdef RECEIVER_VISIBILITY_REFINE
             if (support)
             {
-                visibility  = allVisible;
-                pending    &= (allVisible.x ^ anyVisible.x) | (allVisible.y ^ anyVisible.y);
+                visibility    = allVisible;
+                pending      &= (allVisible.x ^ anyVisible.x) | (allVisible.y ^ anyVisible.y) | fractionalMask;
+                visibility.x &= ~pending;
+                visibility.y &= ~pending;
 #    ifdef RECEIVER_VISIBILITY_WIDE
-                cameraPending = allVisible.z != anyVisible.z;
+                cameraPending = allVisible.z != anyVisible.z || cameraFractional;
+                if (cameraPending)
+                {
+                    visibility.z = 0u;
+                }
 #    else
-                cameraPending = ((allVisible.y ^ anyVisible.y) & 0x80000000u) != 0u;
+                cameraPending =
+                    (((allVisible.x ^ anyVisible.x) | (allVisible.y ^ anyVisible.y)) & 0x80000000u) != 0u || cameraFractional;
+                if (cameraPending)
+                {
+                    visibility.x &= ~0x80000000u;
+                    visibility.y &= ~0x80000000u;
+                }
 #    endif
+            }
+            // The bitmask cannot store RGB. Ask the consumer to trace each ambiguous
+            // light once at the shaded receiver instead of tracing and discarding its color here.
+            uint deferred  = support ? pending & fractionalMask : 0u;
+            visibility.x  &= ~deferred;
+            visibility.y  |= deferred;
+            pending       &= ~deferred;
+            if (support && cameraPending && cameraFractional)
+            {
+#    ifdef RECEIVER_VISIBILITY_WIDE
+                visibility.z = 2u;
+#    else
+                visibility.x &= 0x7fffffffu;
+                visibility.y |= 0x80000000u;
+#    endif
+                cameraPending = false;
             }
 #endif
             while (pending != 0u || cameraPending)
@@ -111,16 +153,18 @@ void main()
                 if (dot(normal, direction) > 0.0 && any(greaterThan(incoming, vec3(0))))
 #endif
                 {
-                    bool visible = true;
+                    bool exactBinary = true;
+                    bool visible     = true;
                     if (gi.limits.z > 0.5 && (index == MAX_SCENE_LIGHTS || light.coneShadow.z > 0.0))
                     {
 #ifdef RECEIVER_VISIBILITY_REFINE
                         uint bit    = 1u << uint(min(index, 31));
-                        bool agreed = support && (allVisible.x & bit) != 0u && ((allVisible.y ^ anyVisible.y) & bit) == 0u;
+                        bool agreed = support && (allVisible.x & bit) != 0u && ((allVisible.y ^ anyVisible.y) & bit) == 0u
+                                   && (fractionalMask & bit) == 0u;
                         bool reused = (allVisible.y & bit) != 0u;
                         if (index == MAX_SCENE_LIGHTS)
                         {
-                            // Camera-light eligibility has no separate bit; retain its exact query.
+                            // Camera-light eligibility has no separate coarse agreement bit; retain exact query.
                             agreed = false;
                         }
                         if (agreed)
@@ -130,21 +174,26 @@ void main()
                         else
 #endif
                         {
-                            visible = !CachedLightOccluded(index, position, surfaceNormal, light)
-                                   && HardwareLightVisibility(position, surfaceNormal, light) > 0.0;
+                            vec3 transmittance = CachedLightOccluded(index, position, surfaceNormal, light)
+                                                   ? vec3(0.0)
+                                                   : HardwareLightTransmittance(position, surfaceNormal, light);
+                            bool exactZero     = all(lessThanEqual(transmittance, vec3(0.0)));
+                            bool exactOne      = all(greaterThanEqual(transmittance, vec3(1.0)));
+                            exactBinary        = exactZero || exactOne;
+                            visible            = exactOne || !exactBinary;
                         }
                     }
                     if (index == MAX_SCENE_LIGHTS)
                     {
 #ifdef RECEIVER_VISIBILITY_WIDE
-                        visibility.z = uint(visible);
+                        visibility.z = exactBinary ? uint(visible) : 2u;
 #else
-                        visibility.y |= uint(visible) << 31u;
+                        visibility.xy |= uvec2(uint(exactBinary), uint(visible)) << 31u;
 #endif
                     }
                     else
                     {
-                        visibility.xy |= uvec2(1u, uint(visible)) << uint(index);
+                        visibility.xy |= uvec2(uint(exactBinary), uint(visible)) << uint(index);
                     }
                 }
             }

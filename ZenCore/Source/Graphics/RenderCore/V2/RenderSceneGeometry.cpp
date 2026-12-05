@@ -2,6 +2,7 @@
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/V2/RenderScene.h"
 #include "Graphics/RenderCore/V2/VoxelResourcePlanning.h"
+#include "ZenFoundation/Templates/FlatHashMap.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -145,6 +146,295 @@ uint32_t RenderScene::MarkLightFixtures()
         }
     }
     return static_cast<uint32_t>(m_lightFixtures.size());
+}
+
+namespace
+{
+struct RestingOpaqueTri
+{
+    Vec3     a;
+    Vec3     ab;
+    Vec3     ac;
+    Vec3     normal;
+    sg::AABB bounds;
+    uint32_t instance;
+    uint32_t subMesh;
+};
+
+uint64_t HashRestingCell(int32_t x, int32_t y, int32_t z)
+{
+    return (static_cast<uint64_t>(static_cast<uint32_t>(x)) * 73856093ull)
+         ^ (static_cast<uint64_t>(static_cast<uint32_t>(y)) * 19349663ull)
+         ^ (static_cast<uint64_t>(static_cast<uint32_t>(z)) * 83492791ull);
+}
+
+bool BoundsOverlap(const sg::AABB& first, const sg::AABB& second)
+{
+    const Vec3 aMin = first.GetMin();
+    const Vec3 aMax = first.GetMax();
+    const Vec3 bMin = second.GetMin();
+    const Vec3 bMax = second.GetMax();
+    return aMin.x <= bMax.x && aMax.x >= bMin.x && aMin.y <= bMax.y && aMax.y >= bMin.y && aMin.z <= bMax.z && aMax.z >= bMin.z;
+}
+
+bool TriangleSupportsDecalPoint(const RestingOpaqueTri& tri,
+                                const Vec3&             center,
+                                const Vec3&             normal,
+                                float                   maxDist,
+                                uint32_t                decalInstance,
+                                uint32_t                decalSubMesh)
+{
+    bool supported = false;
+    if (tri.instance != decalInstance || tri.subMesh != decalSubMesh)
+    {
+        const float cosAngle = glm::dot(normal, tri.normal);
+        const Vec3  lo       = tri.bounds.GetMin() - Vec3(maxDist);
+        const Vec3  hi       = tri.bounds.GetMax() + Vec3(maxDist);
+        if (std::abs(cosAngle) >= 0.85f && glm::all(glm::greaterThanEqual(center, lo))
+            && glm::all(glm::lessThanEqual(center, hi)))
+        {
+            const float t = glm::dot(tri.a - center, tri.normal) / cosAngle;
+            if (std::isfinite(t) && std::abs(t) <= maxDist)
+            {
+                const Vec3  q   = center + normal * t;
+                const Vec3  aq  = q - tri.a;
+                const float d00 = glm::dot(tri.ab, tri.ab);
+                const float d01 = glm::dot(tri.ab, tri.ac);
+                const float d11 = glm::dot(tri.ac, tri.ac);
+                const float d20 = glm::dot(aq, tri.ab);
+                const float d21 = glm::dot(aq, tri.ac);
+                const float den = d00 * d11 - d01 * d01;
+                if (std::abs(den) > 1e-18f)
+                {
+                    const float inv = 1.0f / den;
+                    const float v   = (d11 * d20 - d01 * d21) * inv;
+                    const float w   = (d00 * d21 - d01 * d20) * inv;
+                    supported       = v >= -1e-4f && w >= -1e-4f && v + w <= 1.0f + 1e-4f;
+                }
+            }
+        }
+    }
+    return supported;
+}
+} // namespace
+
+bool RenderScene::FindRestingDecals(const SubMeshWorldBounds& bounds, HeapVector<glm::uvec2>& detected) const
+{
+    detected.clear();
+    bool                   hasBlendCandidates = false;
+    HeapVector<glm::uvec2> candidates;
+    sg::AABB               blendBounds;
+    bool                   hasBounds = false;
+    for (const sg::Node* node : m_pScene->GetRenderableNodes())
+    {
+        const uint32_t                  instance  = node->GetRenderableIndex();
+        const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+        for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
+        {
+            const sg::SubMesh* primitive = subMeshes[subMeshIndex];
+            const uint32_t     matIndex  = primitive->GetMaterial()->index;
+            if (primitive->topology == sg::MeshTopology::Triangles && primitive->GetIndexCount() >= 3
+                && matIndex < m_materialsData.size())
+            {
+                const sg::MaterialData& mat      = m_materialsData[matIndex];
+                const bool nonTransmissiveBlend  = mat.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend)
+                                                && mat.sheenColorTransmission.w <= 0.0f
+                                                && mat.diffuseTransmissionColorFactor.w <= 0.0f;
+                hasBlendCandidates              |= nonTransmissiveBlend;
+                if (nonTransmissiveBlend && GetInstanceMask(instance) != 0)
+                {
+                    candidates.push_back(glm::uvec2(instance, subMeshIndex));
+                    const sg::AABB& worldBounds = bounds.bounds[bounds.ranges[instance].x + subMeshIndex];
+                    if (IsFiniteBounds(worldBounds))
+                    {
+                        if (!hasBounds)
+                        {
+                            blendBounds = worldBounds;
+                            hasBounds   = true;
+                        }
+                        else
+                        {
+                            blendBounds = sg::AABB(glm::min(blendBounds.GetMin(), worldBounds.GetMin()),
+                                                   glm::max(blendBounds.GetMax(), worldBounds.GetMax()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!candidates.empty() && hasBounds)
+    {
+        const float maxDist  = std::min(0.05f * m_sceneUnitScale, 0.005f);
+        const float cellSize = std::max(maxDist * 2.0f, 0.004f);
+        const float invCell  = 1.0f / cellSize;
+        sg::AABB    queryBounds(blendBounds.GetMin() - Vec3(maxDist), blendBounds.GetMax() + Vec3(maxDist));
+
+        HeapVector<RestingOpaqueTri>                opaqueTris;
+        FlatHashMap<uint64_t, HeapVector<uint32_t>> grid;
+        HeapVector<uint32_t>                        largeTris;
+        for (const sg::Node* node : m_pScene->GetRenderableNodes())
+        {
+            const uint32_t instance = node->GetRenderableIndex();
+            if (GetInstanceMask(instance) != 0)
+            {
+                const Mat4&                     model     = m_nodesData[instance].modelMatrix;
+                const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+                for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
+                {
+                    const sg::SubMesh* primitive = subMeshes[subMeshIndex];
+                    const uint32_t     matIndex  = primitive->GetMaterial()->index;
+                    if (primitive->topology == sg::MeshTopology::Triangles && primitive->GetIndexCount() >= 3
+                        && matIndex < m_materialsData.size())
+                    {
+                        const sg::MaterialData& mat = m_materialsData[matIndex];
+                        const bool      trulyOpaque = mat.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Opaque)
+                                                   && mat.sheenColorTransmission.w <= 0.0f
+                                                   && mat.diffuseTransmissionColorFactor.w <= 0.0f;
+                        const sg::AABB& subBounds   = bounds.bounds[bounds.ranges[instance].x + subMeshIndex];
+                        if (trulyOpaque && (!IsFiniteBounds(subBounds) || BoundsOverlap(subBounds, queryBounds)))
+                        {
+                            const uint32_t first = primitive->GetFirstIndex();
+                            const uint32_t count = primitive->GetIndexCount();
+                            for (uint32_t i = 0; i + 2 < count && first + i + 2 < m_indices.size(); i += 3)
+                            {
+                                const uint32_t i0 = m_indices[first + i];
+                                const uint32_t i1 = m_indices[first + i + 1];
+                                const uint32_t i2 = m_indices[first + i + 2];
+                                if (i0 < m_vertices.size() && i1 < m_vertices.size() && i2 < m_vertices.size())
+                                {
+                                    const Vec3     p0(model * Vec4(Vec3(m_vertices[i0].pos), 1.0f));
+                                    const Vec3     p1(model * Vec4(Vec3(m_vertices[i1].pos), 1.0f));
+                                    const Vec3     p2(model * Vec4(Vec3(m_vertices[i2].pos), 1.0f));
+                                    const Vec3     lo = glm::min(p0, glm::min(p1, p2));
+                                    const Vec3     hi = glm::max(p0, glm::max(p1, p2));
+                                    const sg::AABB triBounds(lo, hi);
+                                    if (BoundsOverlap(triBounds, queryBounds))
+                                    {
+                                        const Vec3  ab     = p1 - p0;
+                                        const Vec3  ac     = p2 - p0;
+                                        const Vec3  crossN = glm::cross(ab, ac);
+                                        const float len    = glm::length(crossN);
+                                        if (len > 1e-12f)
+                                        {
+                                            const uint32_t triIndex = static_cast<uint32_t>(opaqueTris.size());
+                                            opaqueTris.push_back({p0, ab, ac, crossN / len, triBounds, instance, subMeshIndex});
+                                            const glm::ivec3 cMin(glm::floor((lo - Vec3(maxDist)) * invCell));
+                                            const glm::ivec3 cMax(glm::floor((hi + Vec3(maxDist)) * invCell));
+                                            const int64_t    span = int64_t(cMax.x - cMin.x + 1) * int64_t(cMax.y - cMin.y + 1)
+                                                                  * int64_t(cMax.z - cMin.z + 1);
+                                            if (span > 64)
+                                            {
+                                                largeTris.push_back(triIndex);
+                                            }
+                                            else
+                                            {
+                                                for (int32_t z = cMin.z; z <= cMax.z; ++z)
+                                                {
+                                                    for (int32_t y = cMin.y; y <= cMax.y; ++y)
+                                                    {
+                                                        for (int32_t x = cMin.x; x <= cMax.x; ++x)
+                                                        {
+                                                            grid[HashRestingCell(x, y, z)].push_back(triIndex);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!opaqueTris.empty())
+        {
+            for (const glm::uvec2& candidate : candidates)
+            {
+                const uint32_t  instance     = candidate.x;
+                const uint32_t  subMeshIndex = candidate.y;
+                const sg::Node* node         = nullptr;
+                for (const sg::Node* n : m_pScene->GetRenderableNodes())
+                {
+                    if (n->GetRenderableIndex() == instance)
+                    {
+                        node = n;
+                        break;
+                    }
+                }
+                if (node != nullptr)
+                {
+                    const sg::SubMesh* primitive = node->GetComponent<sg::Mesh>()->GetSubMeshes()[subMeshIndex];
+                    const Mat4&        model     = m_nodesData[instance].modelMatrix;
+                    const uint32_t     first     = primitive->GetFirstIndex();
+                    const uint32_t     triCount  = primitive->GetIndexCount() / 3u;
+                    const uint32_t     step      = std::max(1u, triCount / 128u);
+                    uint32_t           valid     = 0;
+                    uint32_t           resting   = 0;
+                    for (uint32_t t = 0; t < triCount && valid < 128u; t += step)
+                    {
+                        const uint32_t base = first + t * 3u;
+                        if (base + 2u < m_indices.size())
+                        {
+                            const uint32_t i0 = m_indices[base];
+                            const uint32_t i1 = m_indices[base + 1u];
+                            const uint32_t i2 = m_indices[base + 2u];
+                            if (i0 < m_vertices.size() && i1 < m_vertices.size() && i2 < m_vertices.size())
+                            {
+                                const Vec3  p0(model * Vec4(Vec3(m_vertices[i0].pos), 1.0f));
+                                const Vec3  p1(model * Vec4(Vec3(m_vertices[i1].pos), 1.0f));
+                                const Vec3  p2(model * Vec4(Vec3(m_vertices[i2].pos), 1.0f));
+                                const Vec3  crossN = glm::cross(p1 - p0, p2 - p0);
+                                const float len    = glm::length(crossN);
+                                if (len > 1e-12f)
+                                {
+                                    ++valid;
+                                    const Vec3       center = (p0 + p1 + p2) * (1.0f / 3.0f);
+                                    const Vec3       normal = crossN / len;
+                                    bool             hit    = false;
+                                    const glm::ivec3 cell(glm::floor(center * invCell));
+                                    const FlatHashMap<uint64_t, HeapVector<uint32_t>>::const_iterator it =
+                                        grid.find(HashRestingCell(cell.x, cell.y, cell.z));
+                                    if (it != grid.end())
+                                    {
+                                        for (uint32_t triIdx : it->second)
+                                        {
+                                            if (TriangleSupportsDecalPoint(opaqueTris[triIdx], center, normal, maxDist,
+                                                                           instance, subMeshIndex))
+                                            {
+                                                hit = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    for (size_t k = 0; !hit && k < largeTris.size(); ++k)
+                                    {
+                                        if (TriangleSupportsDecalPoint(opaqueTris[largeTris[k]], center, normal, maxDist,
+                                                                       instance, subMeshIndex))
+                                        {
+                                            hit = true;
+                                        }
+                                    }
+                                    if (hit)
+                                    {
+                                        ++resting;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (valid > 0u && resting * 4u >= valid * 3u)
+                    {
+                        detected.push_back(candidate);
+                    }
+                }
+            }
+        }
+    }
+    return hasBlendCandidates;
 }
 
 bool RenderScene::IsSubMeshBoundsValid(const sg::SubMesh& subMesh)
@@ -315,7 +605,7 @@ bool RenderScene::UpdateVertices(uint32_t first, VectorView<const asset::Vertex>
 bool RenderScene::UpdateMaterial(uint32_t material, const sg::MaterialData& sourceData)
 {
     sg::MaterialData data = sourceData;
-    data.textureSampling  = m_pRenderDevice->GetTextureSamplingParameters();
+    data.textureSampling  = MaterialTextureSampling(sourceData);
     if (material < m_materialsData.size())
     {
         data.textureSampling.z = m_materialsData[material].textureSampling.z;
@@ -433,6 +723,7 @@ bool RenderScene::UpdateMaterial(uint32_t material, const sg::MaterialData& sour
         const bool coverageChanged =
             previous.baseColorFactor.a != data.baseColorFactor.a || previous.bcTexIndex != data.bcTexIndex
             || previous.bcTexSet != data.bcTexSet || previous.sheenColorTransmission.w != data.sheenColorTransmission.w
+            || previous.diffuseTransmissionColorFactor.w != data.diffuseTransmissionColorFactor.w
             || previous.materialProperties.z != data.materialProperties.z
             || previous.surfaceProperties.w != data.surfaceProperties.w || previous.diffuseFactor.a != data.diffuseFactor.a
             || std::memcmp(&previous.featureTextures[2], &data.featureTextures[2], sizeof(data.featureTextures[2])) != 0
@@ -440,6 +731,10 @@ bool RenderScene::UpdateMaterial(uint32_t material, const sg::MaterialData& sour
             || previous.textureTransforms[0].row0 != data.textureTransforms[0].row0
             || previous.textureTransforms[0].row1 != data.textureTransforms[0].row1
             || previous.textureTransforms[0].atlasRegion != data.textureTransforms[0].atlasRegion;
+        if (coverageChanged)
+        {
+            m_restingDecalsDirty = true;
+        }
 
         for (const sg::Node* node : m_pScene->GetRenderableNodes())
         {
@@ -761,32 +1056,43 @@ bool RenderScene::CommitGeometryUpdates()
     }
     if (valid && (m_dirtyClasses != 0 || m_verticesDirty || m_materialsDirty || m_triangleRecordsDirty))
     {
-        const bool                        geometryChanged = m_dirtyClasses != 0 || m_verticesDirty || m_triangleRecordsDirty;
         HeapVector<InstanceTriangleRange> ranges;
         HeapVector<uint32_t>              materialTriangles;
-        const HeapVector<glm::uvec4>      triangles =
-            m_triangleRecordsDirty ? BuildTriangleRecords(ranges, materialTriangles) : HeapVector<glm::uvec4>();
-        const uint32_t triangleCount = m_triangleRecordsDirty ? static_cast<uint32_t>(triangles.size()) : m_voxelTriangleCount;
-        const RHIGPUInfo&        gpu = m_pRenderDevice->GetGPUInfo();
-        uint64_t                 nodeBytes = 0, triangleBytes = 0, vertexBytes = 0, materialBytes = 0, uvBytes = 0;
-        sg::AABB                 bounds;
-        sg::AABB                 classBounds[2];
-        HeapVector<ShadowCaster> shadowCasters;
-        SubMeshWorldBounds       subMeshBounds;
+        const RHIGPUInfo&                 gpu       = m_pRenderDevice->GetGPUInfo();
+        uint64_t                          nodeBytes = 0, triangleBytes = 0, vertexBytes = 0, materialBytes = 0, uvBytes = 0;
+        sg::AABB                          bounds;
+        sg::AABB                          classBounds[2];
+        HeapVector<ShadowCaster>          shadowCasters;
+        SubMeshWorldBounds                subMeshBounds;
         valid = (!m_verticesDirty || RefreshUVCoordinates())
-             && ComputeGeometryBounds(bounds, classBounds, shadowCasters, subMeshBounds)
-             && ValidateGIStorageBuffer(std::max(m_nodesData.size(), size_t(1)), sizeof(sg::NodeData), gpu, nodeBytes)
-                    == GIResourceStatus::eSuccess
-             && ValidateGIStorageBuffer(triangleCount, sizeof(glm::uvec4), gpu, triangleBytes) == GIResourceStatus::eSuccess
-             && ValidateGIStorageBuffer(std::max(m_vertices.size(), size_t(1)), sizeof(asset::Vertex), gpu, vertexBytes)
-                    == GIResourceStatus::eSuccess
-             && ValidateGIStorageBuffer(std::max(m_materialsData.size(), size_t(1)), sizeof(sg::MaterialData), gpu,
-                                        materialBytes)
-                    == GIResourceStatus::eSuccess
-             && ValidateGIStorageBuffer(m_uvCoordinates.size(), sizeof(Vec2), gpu, uvBytes) == GIResourceStatus::eSuccess;
+             && ComputeGeometryBounds(bounds, classBounds, shadowCasters, subMeshBounds);
+        HeapVector<glm::uvec2> decals;
+        bool                   hasBlendCandidates = m_hasBlendCandidates;
+        bool                   decalsChanged      = false;
+        if (valid && (m_restingDecalsDirty || (m_hasBlendCandidates && (m_dirtyClasses != 0 || m_verticesDirty))))
+        {
+            hasBlendCandidates = FindRestingDecals(subMeshBounds, decals);
+            decalsChanged      = !std::equal(decals.begin(), decals.end(), m_restingDecals.begin(), m_restingDecals.end());
+        }
+        const bool                   rebuildRecords  = m_triangleRecordsDirty || decalsChanged;
+        const bool                   geometryChanged = m_dirtyClasses != 0 || m_verticesDirty || rebuildRecords;
+        const HeapVector<glm::uvec4> triangles =
+            valid && rebuildRecords ? BuildTriangleRecords(ranges, materialTriangles, decalsChanged ? decals : m_restingDecals)
+                                    : HeapVector<glm::uvec4>();
+        const uint32_t triangleCount = rebuildRecords ? static_cast<uint32_t>(triangles.size()) : m_voxelTriangleCount;
+        valid                        = valid
+                                    && ValidateGIStorageBuffer(std::max(m_nodesData.size(), size_t(1)), sizeof(sg::NodeData), gpu, nodeBytes)
+                                           == GIResourceStatus::eSuccess
+                                    && ValidateGIStorageBuffer(triangleCount, sizeof(glm::uvec4), gpu, triangleBytes) == GIResourceStatus::eSuccess
+                                    && ValidateGIStorageBuffer(std::max(m_vertices.size(), size_t(1)), sizeof(asset::Vertex), gpu, vertexBytes)
+                                           == GIResourceStatus::eSuccess
+                                    && ValidateGIStorageBuffer(std::max(m_materialsData.size(), size_t(1)), sizeof(sg::MaterialData), gpu,
+                                                               materialBytes)
+                                           == GIResourceStatus::eSuccess
+                                    && ValidateGIStorageBuffer(m_uvCoordinates.size(), sizeof(Vec2), gpu, uvBytes) == GIResourceStatus::eSuccess;
         if (valid)
         {
-            RHIBuffer* records = !m_triangleRecordsDirty ? m_pVoxelTriangleBuffer
+            RHIBuffer* records = !rebuildRecords ? m_pVoxelTriangleBuffer
                                : triangles.empty()
                                    ? nullptr
                                    : m_pRenderDevice->CreateStorageBuffer(static_cast<uint32_t>(triangleBytes),
@@ -806,7 +1112,16 @@ bool RenderScene::CommitGeometryUpdates()
                 && m_uvBuffers.Update(*m_pRenderDevice, m_uvCoordinates.data(), static_cast<uint32_t>(uvBytes), "scene_uv");
             if (valid)
             {
-                if (m_triangleRecordsDirty)
+                m_restingDecalsDirty = false;
+                m_hasBlendCandidates = hasBlendCandidates;
+                if (decalsChanged)
+                {
+                    m_restingDecals = std::move(decals);
+                    BuildRayMeshVariants();
+                    m_dirtyClasses        |= GI_ALL;
+                    m_dirtySurfaceClasses |= GI_ALL;
+                }
+                if (rebuildRecords)
                 {
                     m_pRenderDevice->DestroyBuffer(m_pVoxelTriangleBuffer);
                     m_instanceTriangleRanges = std::move(ranges);
@@ -858,7 +1173,7 @@ bool RenderScene::CommitGeometryUpdates()
                 m_verticesDirty        = false;
                 m_triangleRecordsDirty = false;
             }
-            else if (m_triangleRecordsDirty)
+            else if (rebuildRecords)
             {
                 m_pRenderDevice->DestroyBuffer(records);
             }

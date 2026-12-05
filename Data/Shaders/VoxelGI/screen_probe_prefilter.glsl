@@ -39,20 +39,32 @@ void main()
             uint address = ProbeRecordAddress(
                 ProbeRecordSlot(index, sampleIndex % ZEN_SCREEN_PROBE_RAYS, sampleIndex / ZEN_SCREEN_PROBE_RAYS));
             // The trace has already resolved these samples for diffuse lighting.
-            bool sky      = (probeHits[address] & (kHitValid | kHitSurface)) == kHitValid;
-            vec4 ray      = ProbeHitSample(address);
-            vec3 incoming = ProbeHitRadiance(address);
+            uint flags = probeHits[address];
+            bool sky   = (flags & (kHitValid | kHitSurface)) == kHitValid;
+            vec4 ray   = ProbeHitSample(address);
+            vec4 sampleLighting;
+            if ((flags & kHitTransmittedSky) != 0u)
+            {
+                sampleLighting =
+                    vec4(ProbeUnpackRGBE(probeHits[address + 1u]) + hitGain * ProbeUnpackRGBE(probeHits[address + 2u]),
+                         uintBitsToFloat(probeHits[address + 3u]));
+            }
+            else
+            {
+                sampleLighting = vec4(ProbeHitRadiance(address) * (sky ? 1.0 : hitGain), float(sky));
+            }
 #else
             uint address = ProbeSpecularRayAddress(index, sampleIndex);
             vec2 rg = screenRays[address], blueDensity = screenRays[address + 1u];
-            vec4 ray      = vec4(DecodeGBufferNormal(screenRays[address + 2u]), abs(blueDensity.y));
-            bool sky      = blueDensity.y < 0.0;
-            vec3 incoming = vec3(rg, blueDensity.x);
+            vec4 ray            = vec4(DecodeGBufferNormal(screenRays[address + 2u]), abs(blueDensity.y));
+            bool sky            = blueDensity.y < 0.0;
+            vec3 incoming       = vec3(rg, blueDensity.x);
+            vec4 sampleLighting = vec4(incoming * (sky ? 1.0 : hitGain), float(sky));
 #endif
             float nl                      = max(dot(probe.normal.xyz, ray.xyz), 0.0);
             sampleCells[sampleIndex]      = ProbeOctBin(ray.xyz);
             sampleDirections[sampleIndex] = vec4(ray.xyz, nl > 0.0 ? 1.0 / ray.w : 0.0);
-            radiance[sampleIndex]         = vec4(incoming * (sky ? 1.0 : hitGain), float(sky));
+            radiance[sampleIndex]         = sampleLighting;
         }
         barrier();
         // The radiance atlas: the 64 cells of the octahedral direction map that the proposal CDF also bins

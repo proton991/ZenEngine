@@ -171,20 +171,22 @@ void main()
             continue;
         }
 
-        float visibility = 1.0;
+        vec3 visibility = vec3(1.0);
 #if defined(VOXEL_GI) || defined(SCENE_SHADOW_MAPS)
         visibility = SceneLightVisibility(i == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : i, worldPos, surfaceNormal);
 #endif
 #ifdef RECEIVER_LIGHT_VISIBILITY
-        // The camera light is not recorded.
+        // The camera light is not recorded. Only exact binary 0/1 results are reused by resting decals.
         if (i < int(sceneUbo.lightInfo.x))
         {
-            bool exact       = visibility <= 0.0 || visibility >= 1.0;
-            lightVisibility |= uvec2(exact ? 1u : 0u, exact && visibility >= 1.0 ? 1u : 0u) << uint(i);
+            bool exactZero   = all(lessThanEqual(visibility, vec3(0.0)));
+            bool exactOne    = all(greaterThanEqual(visibility, vec3(1.0)));
+            bool exact       = exactZero || exactOne;
+            lightVisibility |= uvec2(exact ? 1u : 0u, exactOne ? 1u : 0u) << uint(i);
         }
 #endif
         // Occluded lights have no material response. Retain their exact visibility above for forward reuse.
-        if (visibility <= 0.0)
+        if (all(lessThanEqual(visibility, vec3(0.0))))
         {
             continue;
         }

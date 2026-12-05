@@ -185,7 +185,9 @@ float HitLightVisibility(HybridRayResult hit, SceneLight light, int lightIndex)
         vec3  direction       = delta / max(distanceToLight, 1e-20);
         // Exclude the endpoint itself, without dropping a finite interval before it.
         distanceToLight = uintBitsToFloat(floatBitsToUint(distanceToLight) - uint(distanceToLight > 0.0));
-        visibility      = distanceToLight > 0.0 && HardwareOccluded(origin, direction, distanceToLight) ? 0.0 : 1.0;
+        visibility      = distanceToLight > 0.0
+                            ? dot(HardwareRayTransmittance(origin, direction, distanceToLight), vec3(0.2126, 0.7152, 0.0722))
+                            : 1.0;
     }
     else
 #endif
@@ -575,7 +577,7 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
                 diffuseDistance += length(hit.position - position);
                 diffuseHitCount += 1.0;
             }
-            vec3  radiance = TraceHitRadiance(hit, w, hitSeed, rejected);
+            vec3  radiance = TraceHitRadiance(hit, w, position, hitSeed, rejected);
             float limit    = HitIntensityLimit(radiance);
             {
                 vec3 diffuseRadiance = LimitGatherRay(radiance, weight, limit);
@@ -674,23 +676,39 @@ DiffuseResult TraceDiffuse(ivec2 p, vec3 position, vec3 n, vec3 ng, uint sequenc
                 for (uint j = 0u; j < sourceRays; ++j)
                 {
                     float           pdf;
-                    vec2            u      = HybridSkySample(uvec2(p), sequence * sourceRays + j, seed + 0x8000u + k * 0x1000u);
-                    vec3            w      = SampleEnvironmentTile(environmentSourceTiles[k], u, pdf);
-                    HybridRayResult source = MakeHybridRayResult(true, position, vec3(0), ivec3(-1), true);
+                    vec2            u = HybridSkySample(uvec2(p), sequence * sourceRays + j, seed + 0x8000u + k * 0x1000u);
+                    vec3            w = SampleEnvironmentTile(environmentSourceTiles[k], u, pdf);
+                    vec3            sourceTrans = vec3(0.0);
+                    HybridRayResult source      = MakeHybridRayResult(true, position, vec3(0), ivec3(-1), true);
                     if (pdf > 0.0 && dot(n, w) > 0.0 && dot(ng, w) > 0.0)
                     {
-                        source       = TraceFeature(SKY_PROVIDER, position, ng, w, false);
+#    if defined(HYBRID_HARDWARE_PROVIDER)
+                        if (FeatureHardware(SKY_PROVIDER))
+                        {
+#        if defined(HYBRID_COUNT_RAYS)
+                            issuedRayFeature = 0u;
+#        endif
+                            sourceTrans  = HardwareRayTransmittance(HybridTraceOrigin(position, ng, 0.0), w, 1e20);
+                            source.valid = true;
+                            source.hit   = all(lessThanEqual(sourceTrans, vec3(0.0)));
+                        }
+                        else
+#    endif
+                        {
+                            source      = TraceFeature(SKY_PROVIDER, position, ng, w, false);
+                            sourceTrans = source.valid && !source.hit ? vec3(1.0) : vec3(0.0);
+                        }
                         sourceValid -= source.valid ? 0u : 1u;
                     }
-                    if (source.valid && !source.hit)
+                    if (source.valid && any(greaterThan(sourceTrans, vec3(0.0))))
                     {
-                        vec3 radiance  = textureLod(coneEnvironmentMap, EnvironmentDirection(w), 0).rgb;
+                        vec3 radiance  = textureLod(coneEnvironmentMap, EnvironmentDirection(w), 0).rgb * sourceTrans;
                         sourceSky     += radiance * max(dot(n, w), 0.0) / (HYBRID_PI * pdf * float(sourceRays)) * scale;
 #    if defined(HYBRID_RESTIR)
                         if (reflectFromDiffuse && restirOptions.w != 0u)
                         {
                             float lobe = GISpecularDensity(n, diffuseReflectionView, w, diffuseReflectionRoughness) / pdf;
-                            sourceReflection += EscapedReflection(w, diffuseReflectionRoughness, lobe, scale);
+                            sourceReflection += EscapedReflection(w, diffuseReflectionRoughness, lobe, scale) * sourceTrans;
                         }
 #    endif
                         uint  face;
@@ -750,13 +768,13 @@ void TraceSpecular(ivec2      p,
 #if !defined(HYBRID_ABLATE_REFLECTION)
         if (hybrid.rejection.y > 0.0)
     {
-        vec3 view =
-            sceneUbo.viewPosition.w < 0.5 ? normalize(sceneUbo.lightInfo.yzw) : normalize(sceneUbo.viewPosition.xyz - position);
-        float roughness       = clamp(texelFetch(receiverRoughness, p, 0).g, 0.04, 1.0);
-        uint  specularSamples = hybrid.sampling.y > 4u ? hybrid.sampling.y : 1u;
-        specular.a            = 0.0;
-        float hitCount        = 0.0;
-        vec2  completed       = vec2(specularSamples); // Visibility and reflection samples with a result.
+        precise vec3 viewRaw   = sceneUbo.viewPosition.w < 0.5 ? sceneUbo.lightInfo.yzw : sceneUbo.viewPosition.xyz - position;
+        precise vec3 view      = viewRaw / sqrt(dot(viewRaw, viewRaw));
+        float        roughness = clamp(texelFetch(receiverRoughness, p, 0).g, 0.04, 1.0);
+        uint         specularSamples = hybrid.sampling.y > 4u ? hybrid.sampling.y : 1u;
+        specular.a                   = 0.0;
+        float hitCount               = 0.0;
+        vec2  completed              = vec2(specularSamples); // Visibility and reflection samples with a result.
         for (uint i = 0u; i < specularSamples; ++i)
         {
             vec3 w = HybridSpecularDirection(n, view, roughness, uvec2(p), hybrid.sampling.x * specularSamples + i, 0x1234u);
@@ -794,7 +812,7 @@ void TraceSpecular(ivec2      p,
 #    if defined(HYBRID_COUNT_RAYS)
                     issuedRayFeature = 3u;
 #    endif
-                    vec3 radiance = TraceHitRadiance(hit, w, hitSeed, rejected);
+                    vec3 radiance = TraceHitRadiance(hit, w, position, hitSeed, rejected);
                     radiance      = LimitGatherRay(radiance, 1.0, HitIntensityLimit(radiance));
                     AccumulateReflection(hit, w, position, radiance, hitSeed, roughness, rejected, specular, reflection,
                                          reflectionPrevious, hitCount);

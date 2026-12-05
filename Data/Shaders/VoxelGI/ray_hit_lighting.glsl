@@ -103,50 +103,219 @@ vec3 RayHitNormal(HybridRayResult hit, Material material, vec3 weights)
     return normal;
 }
 
-// Decode both reflection lobes from the same material texture fetches.
+// Decode reflection lobes from all supported material extensions (consistent across default MaterialBuffer
+// and --hybrid-hit-stream via LoadRayHitMaterial).
 vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission, out vec4 f0Roughness)
 {
-    vec4 colorA = LoadRayHitVertex(indices[hit.triangle.x]).color;
-    vec4 color  = colorA + (LoadRayHitVertex(indices[hit.triangle.x + 1u]).color - colorA) * hit.barycentrics.x
-                + (LoadRayHitVertex(indices[hit.triangle.x + 2u]).color - colorA) * hit.barycentrics.y;
-    vec3 reflectance;
+    uvec3 vertexIndices = RayVertexIndices(hit.triangle);
+    vec3  weights       = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
+    // Sample the bound extension maps through one texture instruction. This keeps the
+    // sampler/atlas arithmetic out of every individual material lobe.
+    const uint reflectanceSlots = (1u << 0u) | (1u << 1u) | (1u << 4u) | (1u << 5u) | (1u << 7u) | (1u << 8u) | (1u << 9u)
+                                | (1u << 11u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 16u);
+    uint       pendingTextures  = reflectanceSlots;
+    if (material.textureSampling.w >= 1.0)
+    {
+        pendingTextures &= uint(material.textureSampling.w) - 1u;
+    }
+    float tWeight = 1.0;
+    while (pendingTextures != 0u)
+    {
+        uint slot                    = uint(findLSB(pendingTextures));
+        pendingTextures             &= pendingTextures - 1u;
+        MaterialTextureData binding  = materialData[hit.triangle.z].featureTextures[slot];
+        vec4                texel    = RaySampleBoundFeature(binding, material.textureSampling.xy, vertexIndices, weights);
+        switch (slot)
+        {
+            case 0u: material.clearcoatSheenSpecular.w *= texel.a; break;
+            case 1u: material.specularColorIor.rgb *= texel.rgb; break;
+            case 4u: material.clearcoatSheenSpecular.x *= texel.r; break;
+            case 5u: material.clearcoatSheenSpecular.y *= texel.g; break;
+            case 7u: material.sheenColorTransmission.rgb *= texel.rgb; break;
+            case 8u: material.clearcoatSheenSpecular.z *= texel.a; break;
+            case 9u: material.sheenColorTransmission.w *= texel.r; break;
+            case 11u: material.volumeIridescence.z *= texel.r; break;
+            case 12u: tWeight *= texel.g; break;
+            case 13u: material.iridescenceAnisotropy.z *= texel.b; break;
+            case 14u: material.diffuseTransmissionColorFactor.w *= texel.a; break;
+            case 16u: material.volumeScatterColorRetroreflection.w *= texel.r; break;
+        }
+    }
+    vec4  colorA = LoadRayHitVertex(vertexIndices.x).color;
+    vec4  color  = colorA + (LoadRayHitVertex(vertexIndices.y).color - colorA) * hit.barycentrics.x
+                 + (LoadRayHitVertex(vertexIndices.z).color - colorA) * hit.barycentrics.y;
+    vec3  albedo;
+    vec3  f0;
+    float roughness;
+    float metal = 0.0;
     if (material.surfaceProperties.w > 0.5)
     {
         MaterialTextureData diffuse  = material.featureTextures[2];
         MaterialTextureData specular = material.featureTextures[3];
-        vec3                albedo = material.diffuseFactor.rgb * color.rgb
-                                   * RayHitTexture(hit, int(diffuse.properties.x), int(diffuse.properties.y), diffuse.transform,
-                                                   material.textureSampling.xy)
-                                         .rgb;
+        albedo         = material.diffuseFactor.rgb * color.rgb
+                       * RayHitTexture(hit, int(diffuse.properties.x), int(diffuse.properties.y), diffuse.transform,
+                                       material.textureSampling.xy)
+                             .rgb;
         vec4 specGloss = RayHitTexture(hit, int(specular.properties.x), int(specular.properties.y), specular.transform,
                                        material.textureSampling.xy);
-        vec3 f0        = clamp(material.specularGlossiness.rgb * specGloss.rgb, vec3(0), vec3(1));
-        f0Roughness    = vec4(f0, clamp(1.0 - material.specularGlossiness.w * specGloss.a, 0.04, 1.0));
-        reflectance    = albedo * (1.0 - max(max(f0.r, f0.g), f0.b));
+        f0             = clamp(material.specularGlossiness.rgb * specGloss.rgb, vec3(0.0), vec3(1.0));
+        roughness      = clamp(1.0 - material.specularGlossiness.w * specGloss.a, 0.04, 1.0);
     }
     else
     {
-        vec3  albedo = material.baseColorFactor.rgb * color.rgb
-                     * RayHitTexture(hit, material.bcTexIndex, material.bcTexSet, material.textureTransforms[0],
-                                     material.textureSampling.xy)
-                           .rgb;
-        vec2  mr     = RayHitTexture(hit, material.mrTexIndex, material.mrTexSet, material.textureTransforms[1],
-                                     material.textureSampling.xy)
-                           .gb;
-        float metal  = clamp(material.metallicFactor * mr.y, 0.0, 1.0);
-        f0Roughness =
-            vec4(mix(vec3(0.04), clamp(albedo, vec3(0), vec3(1)), metal), clamp(material.roughnessFactor * mr.x, 0.04, 1.0));
-        reflectance = albedo * (0.96 * (1.0 - metal));
+        albedo        = material.baseColorFactor.rgb * color.rgb
+                      * RayHitTexture(hit, material.bcTexIndex, material.bcTexSet, material.textureTransforms[0],
+                                      material.textureSampling.xy)
+                            .rgb;
+        vec2 mr       = RayHitTexture(hit, material.mrTexIndex, material.mrTexSet, material.textureTransforms[1],
+                                      material.textureSampling.xy)
+                            .gb;
+        metal         = clamp(material.metallicFactor * mr.y, 0.0, 1.0);
+        roughness     = clamp(material.roughnessFactor * mr.x, 0.04, 1.0);
+        bool  infIor  = material.specularColorIor.w == 0.0;
+        float ior     = infIor ? 1e6 : max(material.specularColorIor.w, 1.0);
+        float dielF0  = infIor ? 1.0 : ((ior - 1.0) / (ior + 1.0)) * ((ior - 1.0) / (ior + 1.0));
+        float specW   = material.clearcoatSheenSpecular.w;
+        vec3  specCol = material.specularColorIor.rgb;
+        vec3  baseF0  = min(vec3(dielF0) * specCol, vec3(1.0)) * specW;
+        f0            = mix(baseF0, clamp(albedo, vec3(0.0), vec3(1.0)), metal);
     }
-    emission = vec3(0);
-    if (gi.lighting.z != 0.0 && any(notEqual(material.emissiveFactor.rgb, vec3(0))))
+
+    // KHR_materials_unlit: self-illuminated base color with zero diffuse/specular reflection.
+    if (material.materialProperties.y > 0.5)
     {
-        emission = material.emissiveFactor.rgb * gi.lighting.z
+        emission    = albedo;
+        f0Roughness = vec4(0.0, 0.0, 0.0, 1.0);
+        return vec3(0.0);
+    }
+
+    float transmission = material.sheenColorTransmission.w;
+
+    float diffTrans    = material.diffuseTransmissionColorFactor.w;
+
+
+    float ao           = 1.0;
+    if (material.occlusionTexIndex >= 0 && material.materialProperties.x > 0.0)
+    {
+        float occSample = RayHitTexture(hit, material.occlusionTexIndex, material.aoTexSet, material.textureTransforms[3],
+                                        material.textureSampling.xy)
+                              .r;
+        ao              = mix(1.0, occSample, material.materialProperties.x);
+    }
+
+    // KHR_materials_iridescence: approximate thin-film spectral shift at normal incidence.
+    if (material.volumeIridescence.z > 0.0)
+    {
+        float iridFactor = material.volumeIridescence.z;
+        float iridIor    = max(material.volumeIridescence.w, 1.0);
+
+        float thickness  = mix(material.iridescenceAnisotropy.x, material.iridescenceAnisotropy.y, tWeight);
+        if (iridFactor > 0.0 && thickness > 0.0)
+        {
+            float opd   = 2.0 * iridIor * thickness;
+            vec3  phase = 2.0 * 3.14159265 * opd / vec3(650.0, 530.0, 460.0);
+            float r12   = ((iridIor - 1.0) / (iridIor + 1.0)) * ((iridIor - 1.0) / (iridIor + 1.0));
+            vec3 iridF0 = clamp(vec3(r12) + (1.0 - r12) * (0.5 + 0.5 * cos(phase)) * max(f0, vec3(0.08)), vec3(0.0), vec3(1.0));
+            f0          = mix(f0, iridF0, iridFactor);
+        }
+    }
+
+    vec3 reflectance  = material.surfaceProperties.w > 0.5 ? albedo * (1.0 - max(max(f0.r, f0.g), f0.b))
+                                                           : albedo * (vec3(1.0) - f0) * (1.0 - metal);
+    reflectance      *= (1.0 - transmission) * (1.0 - diffTrans) * ao;
+
+    // KHR_materials_sheen: energy-conserving grazing velvet reflectance.
+    if (any(greaterThan(material.sheenColorTransmission.rgb, vec3(0.0))))
+    {
+        vec3  sheenCol = material.sheenColorTransmission.rgb;
+        float sheenMax = max(max(sheenCol.r, sheenCol.g), sheenCol.b);
+        if (sheenMax > 0.0)
+        {
+            float sheenRough  = clamp(material.clearcoatSheenSpecular.z, 0.04, 1.0);
+            float sheenAlbedo = clamp(0.15 + 0.35 * sheenRough, 0.0, 0.5);
+            reflectance       = reflectance * (1.0 - sheenMax * sheenAlbedo) + sheenCol * (sheenAlbedo * ao);
+        }
+    }
+
+    // KHR_materials_anisotropy: widen effective bounce roughness slightly along the anisotropic spread.
+    if (material.iridescenceAnisotropy.z > 0.0)
+    {
+        float aniso = material.iridescenceAnisotropy.z;
+        roughness   = clamp(mix(roughness, sqrt(roughness), 0.35 * aniso), 0.04, 1.0);
+    }
+
+    // KHR_materials_clearcoat: top-coat attenuation of base + clearcoat specular energy.
+    float coatAttenuation = 1.0;
+    if (material.clearcoatSheenSpecular.x > 0.0)
+    {
+        float coat       = material.clearcoatSheenSpecular.x;
+        float coatRough  = clamp(material.clearcoatSheenSpecular.y, 0.04, 1.0);
+        coatAttenuation  = clamp(1.0 - coat * 0.04, 0.0, 1.0);
+        reflectance     *= coatAttenuation;
+        f0               = clamp(f0 * coatAttenuation + vec3(0.04 * coat), vec3(0.0), vec3(1.0));
+        roughness        = mix(roughness, min(roughness, coatRough), coat * 0.5);
+    }
+
+    // KHR_materials_retroreflection: preserve directional reflection boost into bounce lobe.
+    if (material.volumeScatterColorRetroreflection.w > 0.0)
+    {
+        float retro = material.volumeScatterColorRetroreflection.w;
+        f0          = mix(f0, min(f0 * 1.25 + vec3(0.04), vec3(1.0)), retro * 0.5);
+    }
+
+    f0Roughness = vec4(f0, roughness);
+    emission    = vec3(0.0);
+    if (gi.lighting.z != 0.0 && any(notEqual(material.emissiveFactor.rgb, vec3(0.0))))
+    {
+        emission = material.emissiveFactor.rgb * gi.lighting.z * coatAttenuation
                  * RayHitTexture(hit, material.emissiveTexIndex, material.emissiveTexSet, material.textureTransforms[4],
                                  material.textureSampling.xy)
                        .rgb;
     }
     return reflectance;
+}
+
+// Diffuse-transmission weight (KHR_materials_diffuse_transmission + volume attenuation + volume scatter).
+vec3 RayHitDiffuseTransmissionFactor(HybridRayResult hit, Material material)
+{
+    vec3 factor = vec3(0.0);
+    if (material.diffuseTransmissionColorFactor.w > 0.0 && material.materialProperties.y <= 0.5)
+    {
+        uvec3 vertexIndices = RayVertexIndices(hit.triangle);
+        vec3  weights       = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
+        float diffTrans =
+            material.diffuseTransmissionColorFactor.w * RaySampleFeatureTexture(material, 14, vertexIndices, weights).a;
+        if (diffTrans > 0.0)
+        {
+            vec3 diffColor =
+                material.diffuseTransmissionColorFactor.rgb * RaySampleFeatureTexture(material, 15, vertexIndices, weights).rgb;
+            float transmission = material.sheenColorTransmission.w;
+            if (transmission > 0.0)
+            {
+                transmission *= RaySampleFeatureTexture(material, 9, vertexIndices, weights).r;
+            }
+            float metal   = RaySampleMetallic(material, vertexIndices, weights);
+            vec3  fresnel = RayDielectricFresnel(material, vertexIndices, weights, 0.5);
+            vec3  att     = vec3(1.0);
+            float thick   = material.volumeIridescence.x * RaySampleFeatureTexture(material, 10, vertexIndices, weights).g;
+            if (thick > 0.0 && material.volumeIridescence.y > 0.0)
+            {
+                vec3  scale = nodesData[hit.triangle.y].surfaceScale.xyz;
+                float slabD = thick * (scale.x + scale.y + scale.z) / 3.0;
+                att = pow(max(material.attenuationColorDispersion.rgb, vec3(1e-6)), vec3(slabD / material.volumeIridescence.y));
+            }
+            vec3 ms = material.volumeScatterColorRetroreflection.rgb;
+            vec3 ss = vec3(0.0);
+            if (any(greaterThan(ms, vec3(0.0))))
+            {
+                vec3 tr = 4.09712 + 4.20863 * ms - sqrt(9.59217 + 41.6808 * ms + 17.7126 * ms * ms);
+                ss      = clamp(vec3(1.0) - tr * tr, vec3(0.0), vec3(1.0));
+            }
+            factor =
+                (vec3(1.0) - fresnel) * (1.0 - metal) * (1.0 - transmission) * diffColor * diffTrans * att * (vec3(1.0) - ss);
+        }
+    }
+    return factor;
 }
 #    ifndef HYBRID_RECORDED_HIT_SHADING
 #        ifdef NATIVE_WORLD_CACHE_PIXEL
@@ -231,21 +400,33 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
 #        if defined(NATIVE_GLOSSY_CACHE)
     }
 #        endif
+    vec3 diffuseTransmission = vec3(0.0);
+    vec3 diffTransFactor     = RayHitDiffuseTransmissionFactor(hit, material);
+    if (any(greaterThan(diffTransFactor, vec3(0.0))))
+    {
+        HybridRayResult backHit = hit;
+        backHit.normal          = -hit.normal;
+        vec3 backDiffuse        = SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true, false);
+        diffuseTransmission     = diffTransFactor * backDiffuse;
+    }
 #        ifdef HYBRID_COUNT_RAYS
     issuedRayPurpose = previousPurpose;
 #        endif
 #        if defined(NATIVE_WORLD_CACHE) && !defined(NATIVE_WORLD_CACHE_PIXEL)
-    return emission + reflectance * diffuse;
+    return emission + reflectance * diffuse + diffuseTransmission;
 #        else
-    return (emission + reflectance * diffuse) * gi.volume.w;
+    return (emission + reflectance * diffuse + diffuseTransmission) * gi.volume.w;
 #        endif
 }
 #    endif
 #endif
 
-// Passes that only shade recorded hits trace nothing themselves.
-#ifndef HYBRID_RECORDED_HIT_SHADING
-vec3 TraceHitRadiance(HybridRayResult hit, vec3 direction, uint seed, out bool rejected)
+// Passes that only shade recorded hits or run as closest-hit stages trace nothing themselves.
+#if !defined(HYBRID_RECORDED_HIT_SHADING) && !defined(HYBRID_CLOSEST_HIT)
+#    ifdef HYBRID_HARDWARE_PROVIDER
+#        include "ray_layer_transport.glsl"
+#    endif
+vec3 TraceHitRadiance(HybridRayResult hit, vec3 direction, vec3 origin, uint seed, out bool rejected)
 {
     vec3 value;
 #    ifdef HYBRID_HARDWARE_PROVIDER
@@ -256,12 +437,13 @@ vec3 TraceHitRadiance(HybridRayResult hit, vec3 direction, uint seed, out bool r
 #        endif
     if (hit.hit && materialAvailable)
     {
-        rejected = false;
-#        if defined(HYBRID_RAY_PIPELINE) && !defined(HYBRID_CLOSEST_HIT)
-        value = hitPayload.radiance;
-#        else
-        value = HardwareHitRadiance(hit, seed);
-#        endif
+        rejected       = false;
+        RayLayer first = ReadRayLayer(hit, direction, seed, value);
+        if (first.crossing != 0u)
+        {
+            float skyScale  = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y * gi.volume.w;
+            value          += TransmittedHitRadiance(first, direction, length(hit.position - origin), seed, skyScale);
+        }
     }
     else
 #    endif

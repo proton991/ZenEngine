@@ -7,6 +7,8 @@ uint ProbeRecordSlot(uint index, uint ray, uint batch)
 // sample; then the sample direction and its probability density. Zero flags mark a sample still
 // to be traced. Slots without a sample this frame are never read.
 const uint kHitRecorded = 1u, kHitResolved = 2u, kHitSurface = 4u, kHitValid = 8u;
+// A surface path which escapes stores separate packed sky and surface radiance, then its sky transmittance.
+const uint kHitTransmittedSky = 16u;
 #if defined(SCREEN_PROBE_SAMPLE_HITS)
 #    define SCREEN_PROBE_HITS_ACCESS writeonly
 #elif defined(SCREEN_PROBE_HITS_READ) || defined(SCREEN_PROBE_PREFILTER_HITS)

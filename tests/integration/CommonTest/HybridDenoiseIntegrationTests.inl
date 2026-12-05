@@ -146,6 +146,7 @@ protected:
         {
             preblur.BindSampledTexture(NameID(fmt::format("raw{}", names[signal])), sampler, raw[signal]->GetDefaultView());
         }
+        preblur.BindSampledTexture("rawSpecularSky", sampler, raw[2]->GetDefaultView());
         preblur.BindSampledTexture("rawReflection", sampler, reflection->GetDefaultView());
         preblur.BindSampledTexture("rawDiffuseDistance", sampler, distance->GetDefaultView());
         const char* const historyNames[] = {"previousLength", "previousReflection", "previousPosition", "previousNormal",

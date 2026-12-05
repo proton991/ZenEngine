@@ -20,7 +20,7 @@ layout(std430, set = 6, binding = 6) writeonly buffer LightOccluders
 {
     LightOccluder lightOccluders[];
 };
-// The nearest shadow caster seen from the light; its own fixture is not one.
+// The nearest truly opaque shadow caster seen from the light; fixtures, transmissive and blended surfaces are skipped.
 uvec4 TraceLightOccluder(vec3 origin, vec3 direction)
 {
     uvec4 triangle = uvec4(0xffffffffu);
@@ -36,10 +36,36 @@ uvec4 TraceLightOccluder(vec3 origin, vec3 direction)
         triangle = occluderTriangle;
     }
 #else
-    HardwareRayHit hit = HardwareMaskedQuery(origin, direction, 1e20, true, ZEN_RAY_MASK_SHADOW_CASTER);
-    if (hit.ray.hit)
+    float end;
+    if (HardwareRayInterval(origin, direction, 1e20, end))
     {
-        triangle = hit.ray.triangle;
+#    ifdef HYBRID_COUNT_RAYS
+        ++issuedHardwareRays[issuedRayFeature];
+#    endif
+        rayQueryEXT query;
+        rayQueryInitializeEXT(query, sceneAccelerationStructure, 0u, ZEN_RAY_MASK_SHADOW_CASTER, origin, 0.0, direction, end);
+        while (rayQueryProceedEXT(query))
+        {
+#    ifdef HYBRID_COUNT_RAYS
+            ++hardwareCandidates[issuedRayFeature];
+#    endif
+            if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+            {
+                uvec4 candidate = RayTriangle(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false),
+                                              rayQueryGetIntersectionGeometryIndexEXT(query, false),
+                                              rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+                if (RayCandidateHardOpaque(candidate))
+                {
+                    rayQueryConfirmIntersectionEXT(query);
+                }
+            }
+        }
+        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+        {
+            triangle = RayTriangle(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true),
+                                   rayQueryGetIntersectionGeometryIndexEXT(query, true),
+                                   rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+        }
     }
 #endif
     return triangle;
@@ -66,7 +92,7 @@ void main()
         direction[axes.x] = uv.x;
         direction[axes.y] = uv.y;
         uvec4 triangle    = TraceLightOccluder(light.positionRange.xyz, normalize(direction));
-        if (triangle.x != 0xffffffffu && materialData[triangle.z].surfaceProperties.y == 0.0)
+        if (triangle.x != 0xffffffffu && RayCandidateHardOpaque(triangle))
         {
             vec3 a        = RaySurfacePosition(triangle, vec2(0));
             result.origin = vec4(a, 1);

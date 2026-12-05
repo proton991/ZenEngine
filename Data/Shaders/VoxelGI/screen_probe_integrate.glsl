@@ -31,10 +31,21 @@ void ProbeAccumulateHits(ScreenProbe probe, uint index, uint ray, uint batches, 
     {
         for (uint batch = 0u; batch < batches; ++batch)
         {
-            uint address = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
-            uint flags   = probeHits[address];
-            ProbeAddSample(moments, basis, probe.normal.xyz, ProbeHitSample(address), ProbeHitRadiance(address),
-                           (flags & kHitSurface) != 0u, (flags & kHitValid) != 0u);
+            uint address   = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
+            uint flags     = probeHits[address];
+            vec4 sampleRay = ProbeHitSample(address);
+            if ((flags & kHitTransmittedSky) != 0u)
+            {
+                ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, ProbeUnpackRGBE(probeHits[address + 1u]), false,
+                               true);
+                ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, ProbeUnpackRGBE(probeHits[address + 2u]), true,
+                               true);
+            }
+            else
+            {
+                ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, ProbeHitRadiance(address),
+                               (flags & kHitSurface) != 0u, (flags & kHitValid) != 0u);
+            }
         }
     }
     for (uint signal = 0u; signal < 2u; ++signal)

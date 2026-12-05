@@ -19,10 +19,12 @@ HybridRayResult HardwareTraceRay(vec3 origin, vec3 direction, float maximumDista
         float end;
         if (HardwareRayInterval(origin, direction, maximumDistance, end))
         {
-            hitPayload.material      = 0xffffffffu;
-            hitPayload.radiance      = vec3(0);
-            hitPayload.seed          = rayShading.x;
-            hitPayload.skipNormalMap = rayShading.y;
+            hitPayload.material                  = 0xffffffffu;
+            hitPayload.radiance                  = vec3(0);
+            hitPayload.continuationTransmittance = vec3(0);
+            hitPayload.continuation              = 0u;
+            hitPayload.seed                      = rayShading.x;
+            hitPayload.skipNormalMap             = rayShading.y;
 #    ifdef HYBRID_COUNT_RAYS
             ++issuedHardwareRays[issuedRayFeature];
             ++traceBreakdown[issuedRayPurpose != 0u ? issuedRayPurpose : (issuedRayFeature == 3u ? 3u : 0u)];

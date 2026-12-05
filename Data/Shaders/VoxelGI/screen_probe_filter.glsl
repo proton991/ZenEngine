@@ -24,12 +24,13 @@ shared vec4 directionSums[6][64];
 #define PROBE_SIGNALS 2u
 #define SignalValues  vec2
 
+const int kMaxFilterTaps = 12;
 // Bit i selects a tile offset of magnitude i. At the minimum supported spacing
 // the 192-pixel footprint covers 24 tiles on each side.
 uint ProbeFilterSupport(float radius, float age)
 {
-    int reach = min(int(ceil(radius)), 12);
-    if (radius <= 12.0)
+    int reach = min(int(ceil(radius)), kMaxFilterTaps);
+    if (radius <= float(kMaxFilterTaps))
     {
         return (1u << (reach + 1)) - 1u;
     }
@@ -100,7 +101,8 @@ void main()
 #ifdef PROBE_FILTER_VERTICAL
         float age = probe.normal.w;
 #endif
-        SignalValues sampleAge, centerNoise, rawResolved;
+        SignalValues sampleAge, centerNoise;
+        float        skyResolved = 0.0;
         SignalValues groupLuma[3], groupWeight[3];
         SignalValues firstOffset = SignalValues(0), secondOffset = SignalValues(0);
         vec3         offsetIrradiance[PROBE_SIGNALS];
@@ -116,13 +118,10 @@ void main()
             age = min(age, raw.z);
 #endif
             float meanNoise     = ProbeMeanNoise(raw);
-            float noiseRatio    = ProbeMeanNoiseRatio(raw, meanNoise);
             centerNoise[signal] = meanNoise;
-            rawResolved[signal] = 1.0 - smoothstep(.10, .35, noiseRatio);
-            if (signal == 1u)
+            if (signal == 0u)
             {
-                // Wait for independent bounce observations before preserving a new lighting edge.
-                rawResolved[signal] *= smoothstep(1.0, 8.0, ProbeHistoryWindow(raw.z));
+                skyResolved = 1.0 - smoothstep(.10, .35, ProbeMeanNoiseRatio(raw, meanNoise));
             }
             total[signal]          = max(probeLighting[ProbeLightingAddress(index, signal * 4u + 3u)].w, 1.0);
             sampleAge[signal]      = ProbeSampleAge(raw.z, total[signal]);
@@ -155,9 +154,12 @@ void main()
             // samples accumulate instead of changing the image at an age threshold.
             SignalValues radii = clamp(512.0 * inversesqrt(max(sampleAge, SignalValues(1))), SignalValues(8), SignalValues(192))
                                / float(screenProbe.spacing);
-            vec4         nearest      = ProbeNearSurface(index);
-            vec2         axis         = vec2(1.0, 0.0);
-            float        minimumReach = 0.0;
+            // Use the same geometric kernel for bounced light on exposure and after convergence.
+            // Its support fits the existing tap budget without sparse outer rings.
+            radii.y            = min(float(kMaxFilterTaps), 192.0 / float(screenProbe.spacing));
+            vec4  nearest      = ProbeNearSurface(index);
+            vec2  axis         = vec2(1.0, 0.0);
+            float minimumReach = 0.0;
             if (nearest.w > 0.0)
             {
                 vec4  clip    = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
@@ -275,34 +277,21 @@ void main()
                                 {
                                     value[3][channel] += dot(value[channel].yzw, delta);
                                 }
-                                vec4  b          = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
-                                float variance   = centerNoise[signal] + ProbeMeanNoise(b);
-                                float difference = dot(value[3].rgb, vec3(.2126, .7152, .0722)) - centerLuma[signal];
-                                // A fresh probe has few rays; a stable neighbor can have
-                                // thousands. Preserve resolved lighting edges while using that
-                                // mature history to repair uncertain newly exposed receivers.
-                                // Count samples, not frames: a young probe's sun and sky estimates
-                                // resolve within a few frames and must not spread across sun shadows.
-                                // Full edge stopping from 32 sample frames: a later ramp kept newly
-                                // exposed probes blurred across lighting edges for over two seconds.
-                                float batches = probeLighting[ProbeLightingAddress(other, signal * 4u + 3u)].w;
-                                float confidence =
-                                    clamp((min(sampleAge[signal], ProbeSampleAge(b.z, batches)) - 4.0) / 28.0, 0.0, 1.0);
-                                confidence = max(confidence, rawResolved[signal]);
-                                if (signal == 0u)
-                                {
-                                    confidence = max(confidence, coldSky);
-                                }
-                                // Cap how strongly a mature neighbor outweighs a young center probe across a gradient.
-                                float neighborBatches = min(max(batches, 1.0), 4.0 * centerBatches[signal]);
-                                float edge   = mix(1.0, exp(-difference * difference / max(8.0 * variance, 1e-12)), confidence);
+                                float luma   = HybridLuminance(value[3].rgb);
                                 float kernel = exp(-dist2 / spread[signal]) * clamp(radii[signal] + 1.0 - dist, 0.0, 1.0);
-                                float weight = spatial * kernel * neighborBatches * edge;
-                                // Environment-importance rays resolve local sky visibility even at
-                                // disocclusion. Keep their repair footprint close to the receiver.
+                                float weight = spatial * kernel * centerBatches[signal];
                                 if (signal == 0u)
                                 {
-                                    weight *= exp(-skyFalloff * dist2);
+                                    vec4  b          = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
+                                    float batches    = max(probeLighting[ProbeLightingAddress(other, signal * 4u + 3u)].w, 1.0);
+                                    float age        = min(sampleAge[signal], ProbeSampleAge(b.z, batches));
+                                    float confidence = max(max(clamp((age - 4.0) / 28.0, 0.0, 1.0), skyResolved), coldSky);
+                                    float variance   = centerNoise[signal] + ProbeMeanNoise(b);
+                                    float difference = luma - centerLuma[signal];
+                                    float edge =
+                                        mix(1.0, exp(-difference * difference / max(8.0 * variance, 1e-12)), confidence);
+                                    weight = spatial * kernel * min(batches, 4.0 * centerBatches[signal]) * edge
+                                           * exp(-skyFalloff * dist2);
                                 }
                                 firstOffset[signal]      += axisOffset * weight;
                                 secondOffset[signal]     += axisOffset * axisOffset * weight;
@@ -323,7 +312,7 @@ void main()
                                 int  ordinal                = sign(offset) * bitCount(support[signal] & (bit - 1u));
                                 uint group                  = uint(ordinal + 24) % 3u;
                                 groupWeight[group][signal] += weight;
-                                groupLuma[group][signal]   += (difference + centerLuma[signal]) * weight;
+                                groupLuma[group][signal]   += luma * weight;
                                 total[signal]              += weight;
                             }
                         }

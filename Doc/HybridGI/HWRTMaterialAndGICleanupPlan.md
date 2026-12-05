@@ -1,5 +1,11 @@
 # GI cleanup and hardware ray-traced material handling
 
+The [verification report](MaterialAcceptance/index.html) compares the original opaque Sponza panes, the explicitly transmitting panes and the shade-excluded control at the supplied stair cameras. It includes signed error maps, short clips, linear receiver measurements and GPU timings. The [deletion ledger](GICleanupLedger.md) records the filter and visibility decisions.
+
+For an editor check, open the processed `Cache/SceneAssets/NewSponza_Main_glTF_003/glass-lamps.zenasset`, enable the lamp shades and use the eye and target in the linked camera files. For a standalone check, launch release ZenApp with the prepared turn or scroll setup. The material generator rebuilds both setup files for the current checkout. [Turn camera](MaterialAcceptance/turn-camera.json) · [Scroll camera](MaterialAcceptance/scroll-camera.json) · [Sponza material generator](../../tools/make_sponza_glass_asset.py)
+
+To rescore the stair flash at 4K after generating the package, run `build/venv/Scripts/python.exe tools/gi_cleanup_replay.py --tag verify-glass --suite scroll --glass-lamps --modes anchored32 --conds on --no-profile`. Use `--suite turn` for the stationary turn. Both replays use the original fixed stair measurement regions.
+
 The first deliverable is a lean GI renderer that passes the existing replays **with the lamp shades excluded and all lights enabled**. The final deliverable is a renderer that passes those replays **with correctly authored shades included**, lets the metal frame cast a shadow, and handles the same materials and lights elsewhere in the scene. Between them, build a small material playground that can reproduce a failure independently of Sponza.
 
 **Scope and repository boundaries.** Material transport fixes target the **hardware ray-traced** paths (inline ray query, RT pipeline any-hit/closest-hit, and SER hit-object traversal). Preserve the existing Compute-field, voxel-cache and raster shadow-map paths without silently breaking their tests, and document any remaining divergence explicitly. Expect coordinated changes in `ZenRHI` (acceleration-structure geometry flags), `ZenAssetProcessor` (enclosure/asset schema) and `ZenTest`, following the submodule dependency order (`ZenFoundation` → `ZenRHI` & `ZenAssetProcessor` → `ZenTest` → `ZenEngine`).

@@ -36,6 +36,7 @@ struct RuntimeOptions
     bool                         requireValidation{};
     bool                         fixedStep{false};
     bool                         captureLinear{false};
+    bool                         captureLinearRGB{false};
     bool                         startPaused{false};
     bool                         rhiOverride{false};
     bool                         noUI{false};

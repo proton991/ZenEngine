@@ -110,25 +110,32 @@ vec3 HybridCosineSample(vec3 normal, vec2 u, out float pdf)
 // Heitz's isotropic GGX visible-normal sampling, including the projected-disk warp.
 vec3 HybridGGXSample(vec3 normal, vec3 view, float roughness, vec2 u)
 {
-    mat3  basis  = HybridBasis(normal);
-    vec3  v      = transpose(basis) * view;
-    float alpha  = max(roughness * roughness, 0.0016);
-    vec3  vh     = normalize(vec3(alpha * v.xy, max(v.z, 1e-5)));
-    float lensq  = dot(vh.xy, vh.xy);
-    vec3  t1     = lensq > 0.0 ? vec3(-vh.y, vh.x, 0) / sqrt(lensq) : vec3(1, 0, 0);
-    vec3  t2     = cross(vh, t1);
-    float radius = sqrt(u.x), phi = 2.0 * HYBRID_PI * u.y;
-    float x = radius * cos(phi), y = radius * sin(phi);
-    float s = 0.5 * (1.0 + vh.z);
-    y       = (1.0 - s) * sqrt(max(1.0 - x * x, 0.0)) + s * y;
-    vec3 nh = x * t1 + y * t2 + sqrt(max(1.0 - x * x - y * y, 0.0)) * vh;
-    vec3 h  = basis * normalize(vec3(alpha * nh.xy, max(0.0, nh.z)));
-    return reflect(-view, h);
+    precise mat3  basis  = HybridBasis(normal);
+    precise vec3  v      = transpose(basis) * view;
+    precise float alpha  = max(roughness * roughness, 0.0016);
+    precise vec3  vhRaw  = vec3(alpha * v.xy, max(v.z, 1e-5));
+    precise vec3  vh     = vhRaw / sqrt(dot(vhRaw, vhRaw));
+    precise float lensq  = dot(vh.xy, vh.xy);
+    precise vec3  t1     = lensq > 0.0 ? vec3(-vh.y, vh.x, 0) / sqrt(lensq) : vec3(1, 0, 0);
+    precise vec3  t2     = cross(vh, t1);
+    precise float radius = sqrt(u.x);
+    precise float phi    = 2.0 * HYBRID_PI * u.y;
+    precise float x      = radius * cos(phi);
+    precise float y      = radius * sin(phi);
+    precise float s      = 0.5 * (1.0 + vh.z);
+    precise float yDisk  = (1.0 - s) * sqrt(max(1.0 - x * x, 0.0)) + s * y;
+    precise float zDisk  = sqrt(max(1.0 - x * x - yDisk * yDisk, 0.0));
+    precise vec3  nh     = x * t1 + yDisk * t2 + zDisk * vh;
+    precise vec3  hRaw   = vec3(alpha * nh.xy, max(0.0, nh.z));
+    precise vec3  h      = basis * (hRaw / sqrt(dot(hRaw, hRaw)));
+    precise vec3  dir    = reflect(-view, h);
+    return dir;
 }
 float HybridSmithG1(float cosine, float alpha)
 {
-    float a2 = alpha * alpha;
-    return cosine > 0.0 ? 2.0 * cosine / (cosine + sqrt(a2 + (1.0 - a2) * cosine * cosine)) : 0.0;
+    precise float a2 = alpha * alpha;
+    precise float g1 = cosine > 0.0 ? 2.0 * cosine / (cosine + sqrt(a2 + (1.0 - a2) * cosine * cosine)) : 0.0;
+    return g1;
 }
 const uint HYBRID_SPECULAR_CANDIDATES = 16u;
 // Samples the environment-specular lobe f*cos over the upper hemisphere of n, which is the

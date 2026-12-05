@@ -20,5 +20,5 @@ void main()
     values[index + 2u]  = vec4(HardwareOccluded(origin, vec3(0, 0, -1), 1.0), HardwareOccluded(origin, vec3(0, 0, 1), 1e20),
                                HardwareOccluded(origin, vec3(1, 0, 0), 1e20), 1);
     HybridRayResult up  = HardwareTraceRay(origin, vec3(0, 0, 1), 1e20, true);
-    values[index + 4u]  = vec4(up.hit ? up.position.z : -1.0, 0, 0, 1);
+    values[index + 4u]  = vec4(up.hit ? up.position.z : -1.0, HardwareRayTransmittance(origin, vec3(0, 0, 1), 1.0));
 }

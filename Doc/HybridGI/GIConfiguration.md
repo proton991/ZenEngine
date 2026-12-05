@@ -110,7 +110,9 @@ reachable only from screen probes. The new `shadowReuse` setting applies it to p
 
 Select **Pixel gather** in the Method list or launch with `--gi-method=pixel-gather`. On a usable
 RT pipeline it selects per-pixel diffuse and reflection ReSTIR, world-cache hit shading, spatial
-visibility and shadow reuse. The method uses the selected pixel resolution divisor.
+visibility and shadow reuse. Pixel gather defaults to half resolution per axis. At 3840×2160 it
+traces GI at 1920×1080. **GI resolution** in the editor and `--gi-pixel-resolution-divisor` in
+ZenApp can override this default.
 
 | ZenApp setting | Pixel gather | Effect |
 |---|---:|---|

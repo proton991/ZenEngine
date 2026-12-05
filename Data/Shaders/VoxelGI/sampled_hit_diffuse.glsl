@@ -1,9 +1,9 @@
 #ifndef ZEN_SAMPLED_HIT_DIFFUSE
 #define ZEN_SAMPLED_HIT_DIFFUSE
 #include "world_record_bound.glsl"
-float HitDiffuseVisibility(HybridRayResult hit, SceneLight light, int index)
+vec3 HitDiffuseVisibility(HybridRayResult hit, SceneLight light, int index)
 {
-    float visibility = 1.0;
+    vec3 visibility = vec3(1.0);
 #ifndef HYBRID_ABLATE_SHADOW
     bool occluded = false;
 #    ifdef ZEN_LIGHT_OCCLUDERS
@@ -11,9 +11,9 @@ float HitDiffuseVisibility(HybridRayResult hit, SceneLight light, int index)
         CachedLightOccluded(index == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : index, hit.position, hit.normal, light);
 #    endif
 #    ifdef HYBRID_FIELD_TRAVERSAL
-    visibility = occluded ? 0.0 : NativeFieldVisibility(hit.position, hit.normal, light);
+    visibility = occluded ? vec3(0.0) : vec3(NativeFieldVisibility(hit.position, hit.normal, light));
 #    else
-    visibility = occluded ? 0.0 : HardwareLightVisibility(hit.position, hit.normal, light);
+    visibility = occluded ? vec3(0.0) : HardwareLightTransmittance(hit.position, hit.normal, light);
 #    endif
 #endif
     return visibility;
@@ -97,14 +97,14 @@ vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool include
         {
             vec3 origin = HybridTraceOrigin(hit.position, hit.normal, 0.0);
 #    ifdef HYBRID_FIELD_TRAVERSAL
-            HybridRayResult skyHit  = NativeTraceRay(hit.position, hit.normal, direction, 1e20, false);
-            bool            visible = skyHit.valid && !skyHit.hit;
+            HybridRayResult skyHit           = NativeTraceRay(hit.position, hit.normal, direction, 1e20, false);
+            vec3            skyTransmittance = skyHit.valid && !skyHit.hit ? vec3(1.0) : vec3(0.0);
 #    else
-            bool visible = !HardwareOccluded(origin, direction, 1e20);
+            vec3 skyTransmittance = HardwareRayTransmittance(origin, direction, 1e20);
 #    endif
-            if (visible)
+            if (any(greaterThan(skyTransmittance, vec3(0.0))))
             {
-                diffuse += textureLod(coneEnvironmentMap, EnvironmentDirection(direction), 0).rgb
+                diffuse += textureLod(coneEnvironmentMap, EnvironmentDirection(direction), 0).rgb * skyTransmittance
                          * (skyScale * cosine / (HYBRID_PI * pdf));
             }
         }

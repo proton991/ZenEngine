@@ -38,14 +38,15 @@ void main()
                         weight *= float(abs(center.moments.y - sampleHistory.moments.y) <= max(.005, .1 * center.moments.y));
                     }
                     weight *= exp(-(mirror ? .5 : 1.0 / 18.0) * float(offset * offset));
-                    // A mirror can reflect different lamps at adjacent receivers on the same
-                    // plane. Preserve this radiance edge even on the first frame.
-                    weight *= min(sampleHistory.moments.z, 4.0) / max(min(center.moments.z, 4.0), 1.0);
-                    weight *= !mirror && center.moments.z < 4.0
-                                ? 1.0
-                                : exp(-abs(GlossyLuma(value.rgb) - centerLuma) / max(3.0 * sqrt(variance), .02));
-                    result += value * weight;
-                    total  += weight;
+                    // Nearby mirror rays can hit different objects. Fade neighbor repair once the
+                    // center has accumulated beyond the short history used on moving paths.
+                    float centerSamples  = min(center.moments.z, 4.0) + max(center.moments.z - kGlossyHistoryFrames, 0.0);
+                    weight              *= min(sampleHistory.moments.z, 4.0) / max(centerSamples, 1.0);
+                    weight              *= !mirror && center.moments.z < 4.0
+                                             ? 1.0
+                                             : exp(-abs(GlossyLuma(value.rgb) - centerLuma) / max(3.0 * sqrt(variance), .02));
+                    result              += value * weight;
+                    total               += weight;
                 }
             }
         }

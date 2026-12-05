@@ -330,3 +330,189 @@ TEST_P(RayQueryIntegrationTest, BakedMicromapSubdivisionsPreserveCoverageAndRedu
         GTEST_SKIP() << "Four-state opacity micromaps unavailable";
     }
 }
+
+TEST_P(RayQueryIntegrationTest, SceneOpacityMicromapExcludesBlendAndTransmissiveAndRejectsStaleCache)
+{
+    if (device->GetGPUInfo().rayQuery.opacityMicromap)
+    {
+        ShaderProgramManager::GetInstance().BuildShaderPrograms(device);
+        device->InitializeRendererServer();
+        sg::Scene source;
+        source.GetAABB()                         = sg::AABB(Vec3(-1), Vec3(1));
+        constexpr uint32_t        kTriangleCount = 128; // >= 384 indices required by SceneOpacityMicromap::Prepare
+        HeapVector<asset::Vertex> vertices;
+        HeapVector<uint32_t>      indices;
+        vertices.reserve(kTriangleCount * 3);
+        indices.reserve(kTriangleCount * 3);
+        for (uint32_t tri = 0; tri < kTriangleCount; ++tri)
+        {
+            const float x0 = -0.9f + 0.01f * static_cast<float>(tri);
+            const Vec3  p[3]{{x0, -0.5f, 0.0f}, {x0 + 0.008f, -0.5f, 0.0f}, {x0, 0.5f, 0.0f}};
+            const Vec2  uv[3]{{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}};
+            for (uint32_t c = 0; c < 3; ++c)
+            {
+                asset::Vertex v{};
+                v.pos    = Vec4(p[c], 1.0f);
+                v.normal = Vec4(0, 0, 1, 0);
+                v.color  = Vec4(1.0f);
+                v.uv0    = uv[c];
+                indices.push_back(static_cast<uint32_t>(vertices.size()));
+                vertices.push_back(v);
+            }
+        }
+        UniquePtr<sg::Texture> alphaTex = MakeUnique<sg::Texture>("OMM mask test texture");
+        alphaTex->index                 = 0;
+        alphaTex->width = alphaTex->height = 8;
+        alphaTex->format                   = asset::Format::R8G8B8A8_UNORM;
+        alphaTex->bytesData.resize(8 * 8 * 4, 255);
+        for (uint32_t y = 0; y < 8; ++y)
+        {
+            for (uint32_t x = 0; x < 8; ++x)
+            {
+                alphaTex->bytesData[(y * 8 + x) * 4 + 3] = (x + y) % 2 == 0 ? 0 : 255;
+            }
+        }
+        UniquePtr<sg::Material> material    = MakeUnique<sg::Material>("omm mask material");
+        material->index                     = 0;
+        material->data.baseColorFactor      = Vec4(1.0f);
+        material->data.bcTexIndex           = 0;
+        material->data.bcTexSet             = 0;
+        material->data.surfaceProperties    = Vec4(0.5f, static_cast<float>(sg::AlphaMode::Mask), 1.0f, 0.0f);
+        material->data.materialProperties.z = 1.0f;
+        UniquePtr<sg::Mesh>    mesh         = MakeUnique<sg::Mesh>("omm mask mesh");
+        UniquePtr<sg::SubMesh> subMesh = MakeUnique<sg::SubMesh>("omm mask submesh", 0, kTriangleCount * 3, kTriangleCount * 3);
+        subMesh->SetMaterial(0, material.Get());
+        subMesh->SetBounds(sg::AABB(Vec3(-1), Vec3(1)));
+        mesh->AddSubMesh(subMesh.Get());
+        mesh->SetAABB(Vec3(-1), Vec3(1));
+        UniquePtr<sg::Node> node = MakeUnique<sg::Node>(0, "omm mask node");
+        node->SetData(0, Mat4(1.0f));
+        node->AddComponent(mesh.Get());
+        source.AddRenderableNode(node.Get());
+        HeapVector<UniquePtr<sg::Node>> nodes;
+        nodes.push_back(std::move(node));
+        source.SetNodes(std::move(nodes));
+        source.AddComponent(std::move(alphaTex));
+        source.AddComponent(std::move(subMesh));
+        source.AddComponent(std::move(mesh));
+        source.AddComponent(std::move(material));
+
+        sg::Camera camera(Vec3(0, 0, 2), Vec3(0), 1);
+        SceneData  data{};
+        data.pScene      = &source;
+        data.pVertices   = vertices.data();
+        data.numVertices = static_cast<uint32_t>(vertices.size());
+        data.pIndices    = indices.data();
+        data.numIndices  = static_cast<uint32_t>(indices.size());
+        data.pCamera     = &camera;
+        asset::PrepareScenePlacement(source, asset::ScenePlacement::PreserveAuthored);
+        RenderScene scene(device, data);
+        ASSERT_TRUE(scene.Init());
+        ASSERT_TRUE(scene.Update());
+
+        RHIAccelerationStructureGeometry geometry;
+        geometry.pVertexBuffer = scene.GetVertexBuffer();
+        geometry.pIndexBuffer  = scene.GetIndexBuffer();
+        geometry.vertexCount   = static_cast<uint32_t>(vertices.size());
+        geometry.vertexStride  = sizeof(asset::Vertex);
+        geometry.indexCount    = static_cast<uint32_t>(indices.size());
+        geometry.opaque        = false;
+
+        // 1. Pure AlphaMode::Mask without transmission must produce an OMM.
+        SharedPtr<SceneOpacityMicromap> maskOmm = SceneOpacityMicromap::Prepare(device, scene, geometry, 0);
+        ASSERT_TRUE(maskOmm);
+        ASSERT_NE(maskOmm->GetStructure(), nullptr);
+        const std::string cachePath = maskOmm->GetCachePath();
+        ASSERT_FALSE(cachePath.empty());
+        // Remove any prior entry, bake cleanly, and verify cache write + v2 reload.
+        std::error_code fsErr;
+        std::filesystem::remove(cachePath, fsErr);
+        maskOmm.Reset();
+        maskOmm = SceneOpacityMicromap::Prepare(device, scene, geometry, 0);
+        ASSERT_TRUE(maskOmm);
+        EXPECT_FALSE(maskOmm->IsCached());
+
+        const uint64_t                   scratchBytes = std::max<uint64_t>(maskOmm->GetScratchBytes(), 256u);
+        const uint64_t                   alignment    = device->GetGPUInfo().rayQuery.scratchAlignment;
+        RHIFlags<RHIBufferUsageFlagBits> scratchUsage;
+        scratchUsage.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eDeviceAddress);
+        RHIBuffer* scratch =
+            Buffer(static_cast<uint32_t>(scratchBytes + alignment), scratchUsage, nullptr, RHIBufferAllocateType::eGPU);
+        const uint64_t scratchOff = (alignment - scratch->GetDeviceAddress() % alignment) % alignment;
+        RenderGraph&   graph      = *device->GetCurrentFrameRDG();
+        ASSERT_TRUE(graph.Begin());
+        maskOmm->Record(scene, scratch, scratchOff);
+        ASSERT_TRUE(graph.End()) << graph.GetResult().message;
+        ASSERT_TRUE(device->ExecuteRenderGraph(graph));
+        maskOmm->OnExecuted(RenderFrameResult::eSubmitted);
+        device->WaitForIdle();
+        maskOmm->PollCache();
+        device->NextFrame();
+
+        // Reload with v2 cache must hit cache.
+        SharedPtr<SceneOpacityMicromap> cachedOmm = SceneOpacityMicromap::Prepare(device, scene, geometry, 0);
+        ASSERT_TRUE(cachedOmm);
+        EXPECT_TRUE(cachedOmm->IsCached());
+        cachedOmm.Reset();
+
+        // Corrupt header version to v1 (stale pre-fix cache): must be rejected (IsCached == false).
+        {
+            std::fstream file(cachePath, std::ios::in | std::ios::out | std::ios::binary);
+            ASSERT_TRUE(file.is_open());
+            const uint64_t staleVersion = 1;
+            file.seekp(0);
+            file.write(reinterpret_cast<const char*>(&staleVersion), sizeof(staleVersion));
+            file.flush();
+        }
+        SharedPtr<SceneOpacityMicromap> staleReload = SceneOpacityMicromap::Prepare(device, scene, geometry, 0);
+        ASSERT_TRUE(staleReload);
+        EXPECT_FALSE(staleReload->IsCached());
+        staleReload.Reset();
+
+        // 2. AlphaMode::Blend must NEVER produce an OMM (even when passing previous Mask OMM).
+        sg::MaterialData edited    = scene.GetMaterialsData()[0];
+        edited.surfaceProperties.y = static_cast<float>(sg::AlphaMode::Blend);
+        ASSERT_TRUE(scene.UpdateMaterial(0, edited));
+        EXPECT_FALSE(SceneOpacityMicromap::Prepare(device, scene, geometry, 0, maskOmm));
+
+        // 3. AlphaMode::Mask + KHR_materials_transmission must NEVER produce an OMM.
+        edited.surfaceProperties.y      = static_cast<float>(sg::AlphaMode::Mask);
+        edited.sheenColorTransmission.w = 0.5f;
+        ASSERT_TRUE(scene.UpdateMaterial(0, edited));
+        EXPECT_FALSE(SceneOpacityMicromap::Prepare(device, scene, geometry, 0, maskOmm));
+
+        // 4. AlphaMode::Mask + KHR_materials_diffuse_transmission must NEVER produce an OMM.
+        edited.sheenColorTransmission.w         = 0.0f;
+        edited.diffuseTransmissionColorFactor.w = 0.5f;
+        ASSERT_TRUE(scene.UpdateMaterial(0, edited));
+        EXPECT_FALSE(SceneOpacityMicromap::Prepare(device, scene, geometry, 0, maskOmm));
+
+        // 5. SceneRayQuery drops the OMM and rebuilds BLAS cleanly when flipping Mask -> Blend -> Mask.
+        edited.diffuseTransmissionColorFactor.w = 0.0f;
+        ASSERT_TRUE(scene.UpdateMaterial(0, edited));
+        SceneRayQuery queries(device);
+        for (uint32_t step = 0; step < 3; ++step)
+        {
+            edited.surfaceProperties.y =
+                step == 1 ? static_cast<float>(sg::AlphaMode::Blend) : static_cast<float>(sg::AlphaMode::Mask);
+            ASSERT_TRUE(scene.UpdateMaterial(0, edited));
+            ASSERT_TRUE(scene.Update());
+            RenderGraph& stepGraph = *device->GetCurrentFrameRDG();
+            ASSERT_TRUE(stepGraph.Begin());
+            ASSERT_TRUE(queries.BuildRenderGraph(scene));
+            ASSERT_TRUE(stepGraph.End()) << stepGraph.GetResult().message;
+            ASSERT_TRUE(device->ExecuteRenderGraph(stepGraph));
+            queries.OnRenderGraphExecuted(RenderFrameResult::eSubmitted);
+            device->WaitForIdle();
+            device->NextFrame();
+        }
+        queries.Destroy();
+        maskOmm.Reset();
+        scene.Destroy();
+        std::filesystem::remove(cachePath, fsErr);
+    }
+    else
+    {
+        GTEST_SKIP() << "Four-state opacity micromaps unavailable";
+    }
+}

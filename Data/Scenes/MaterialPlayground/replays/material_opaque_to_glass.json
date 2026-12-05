@@ -1,0 +1,54 @@
+{
+  "target": "material",
+  "index": 20,
+  "keys": [
+    {
+      "frame": 1,
+      "color": [
+        0.8,
+        0.8,
+        0.8
+      ],
+      "emission": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "alpha": 1.0,
+      "alphaMode": "opaque",
+      "transmission": 0.0
+    },
+    {
+      "frame": 20,
+      "color": [
+        0.3,
+        0.9,
+        1.0
+      ],
+      "emission": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "alpha": 1.0,
+      "alphaMode": "opaque",
+      "transmission": 1.0
+    },
+    {
+      "frame": 40,
+      "color": [
+        0.8,
+        0.8,
+        0.8
+      ],
+      "emission": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "alpha": 1.0,
+      "alphaMode": "opaque",
+      "transmission": 0.0
+    }
+  ]
+}

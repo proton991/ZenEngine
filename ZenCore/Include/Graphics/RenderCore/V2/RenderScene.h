@@ -23,6 +23,15 @@ namespace zen::rc
 {
 struct RenderingLight;
 
+enum class RayTransmissionMode
+{
+    Binary,
+    Thin,
+    Volume
+};
+
+const char* RayTransmissionShaderSuffix(RayTransmissionMode mode);
+
 struct SceneData
 {
     sg::Scene*           pScene;
@@ -234,6 +243,7 @@ public:
     }
     void     SetGIEnclosures(const HeapVector<RenderingLight>& lights, bool includeLampShades);
     bool     IsGIEnclosureDisabled(uint32_t instance, uint32_t material) const;
+    bool     IsRestingDecal(uint32_t instance, uint32_t subMeshIndex) const;
     bool     IsLightFixture(uint32_t instance, uint32_t subMeshIndex) const;
     bool     SubMeshCastsShadows(uint32_t instance, uint32_t subMeshIndex, const sg::SubMesh& subMesh) const;
     uint32_t GetRayMeshVariant(uint32_t instance) const;
@@ -340,12 +350,16 @@ public:
     // (SceneLight::indirectIntensity). Direct lighting binds GetSceneUniformData. Both follow the last Update.
     const uint8_t* GetIndirectSceneUniformData() const;
 
+    RayTransmissionMode GetRayTransmissionMode() const;
+
     const HeapVector<sg::MaterialData>& GetMaterialsData() const
     {
         return m_materialsData;
     }
 
 private:
+    Vec4 MaterialTextureSampling(const sg::MaterialData& material) const;
+
     bool m_normalMapsEnabled{true};
     // The base and clearcoat normal textures of each material's last source data. Uploaded data
     // drops them while normal maps are disabled; UpdateMaterial callers need not be scene materials.
@@ -395,6 +409,7 @@ private:
     // is fully blocked. Records per-(instance, subMeshIndex) entries in m_lightFixtures without
     // mutating shared sg::SubMesh::castsShadows, and returns the fixture instances found.
     uint32_t MarkLightFixtures();
+    bool     FindRestingDecals(const SubMeshWorldBounds& bounds, HeapVector<glm::uvec2>& detected) const;
     void     BuildRayMeshVariants();
 
     bool ComputeGeometryBounds(sg::AABB&                 bounds,
@@ -403,7 +418,8 @@ private:
                                SubMeshWorldBounds&       subMeshBounds);
 
     HeapVector<glm::uvec4> BuildTriangleRecords(HeapVector<InstanceTriangleRange>& ranges,
-                                                HeapVector<uint32_t>&              materialTriangles) const;
+                                                HeapVector<uint32_t>&              materialTriangles,
+                                                const HeapVector<glm::uvec2>&      decals) const;
 
     HeapVector<asset::Vertex> m_vertices;
 
@@ -430,8 +446,11 @@ private:
     };
     HeapVector<ImportedEnclosure> m_importedEnclosures;
     HeapVector<glm::uvec2>        m_disabledGIEnclosures;
+    HeapVector<glm::uvec2>        m_restingDecals; // (renderable instance, sub-mesh index).
     HeapVector<uint32_t>          m_rayMeshVariants;
     HeapVector<glm::uvec2>        m_lightFixtures; // (renderable instance, sub-mesh index).
+    bool                          m_restingDecalsDirty{false};
+    bool                          m_hasBlendCandidates{false};
     HeapVector<uint32_t>          m_indices;
     // Loaded topology is immutable; shared instances reuse one unique vertex list.
     HashMap<const sg::Mesh*, HeapVector<uint32_t>>  m_meshVertexIndices;

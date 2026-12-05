@@ -68,14 +68,14 @@ vec3 GIView(vec3 position, bool previous)
              ? (previous ? hybrid.previousViewDirection.xyz : normalize(sceneUbo.lightInfo.yzw))
              : normalize((previous ? hybrid.previousViewPosition.xyz : sceneUbo.viewPosition.xyz) - position);
 }
-bool GIVisible(GIReservoir r, vec3 position, vec3 geometric)
+vec3 GITransmittance(GIReservoir r, vec3 position, vec3 geometric)
 {
     vec3  origin         = HybridTraceOrigin(position, geometric, 0.0);
     vec3  endpointNormal = dot(r.normal, origin - r.position) >= 0.0 ? r.normal : -r.normal;
     vec3  endpoint       = HybridTraceOrigin(r.position, endpointNormal, 0.0);
     vec3  delta          = endpoint - origin;
     float distance       = length(delta);
-    return distance > 0.0 && !HardwareOccluded(origin, delta / max(distance, 1e-20), distance);
+    return distance > 0.0 ? HardwareRayTransmittance(origin, delta / max(distance, 1e-20), distance) : vec3(0.0);
 }
 struct GIReceiver
 {
@@ -103,6 +103,11 @@ float GISourceAtCenter(GIReservoir center, GIReceiver q, GIReceiver source, bool
 bool GISourceNeedsVisibility(GIReservoir center, GIReceiver q, GIReceiver source, float sourceAtCenter)
 {
     return center.weight > 0.0 && sourceAtCenter > 0.0 && any(notEqual(q.position, source.position));
+}
+float GIVisibleTargetFraction(GIReservoir sampleValue, GIReceiver source)
+{
+    vec3 tr = GITransmittance(sampleValue, source.position, source.geometric);
+    return GITarget(sampleValue.radiance * tr) / max(GITarget(sampleValue.radiance), 1e-30);
 }
 // One pair given its visibility-tested source-at-center density.
 float GIPairTested(inout GIReservoir result,
@@ -141,9 +146,9 @@ float GIPair(inout GIReservoir result,
              float             random)
 {
     float sourceAtCenter = GISourceAtCenter(center, q, source, specular);
-    if (GISourceNeedsVisibility(center, q, source, sourceAtCenter) && !GIVisible(center, source.position, source.geometric))
+    if (GISourceNeedsVisibility(center, q, source, sourceAtCenter))
     {
-        sourceAtCenter = 0.0;
+        sourceAtCenter *= GIVisibleTargetFraction(center, source);
     }
     return GIPairTested(result, center, other, q, source, specular, pairWeight, count, random, sourceAtCenter);
 }
@@ -236,17 +241,13 @@ void SpatialMain(ivec2 p)
             }
         }
     }
-    // Is each pending center sample visible from its neighbor? One trace site, little live state.
-    uint occluded = 0u;
+    // Modulate each pending center sample's pairwise MIS weight by transmittance instead of binary killing.
     while (pending != 0u)
     {
-        uint slot          = findLSB(pending);
-        pending           &= pending - 1u;
-        GIReceiver source  = GIReceiverGuide(GIUnpackPixel(neighbors[slot])).receiver;
-        if (!GIVisible(GICurrentReservoir(index, specular), source.position, source.geometric))
-        {
-            occluded |= 1u << slot;
-        }
+        uint slot             = findLSB(pending);
+        pending              &= pending - 1u;
+        GIReceiver source     = GIReceiverGuide(GIUnpackPixel(neighbors[slot])).receiver;
+        sourceAtCenter[slot] *= GIVisibleTargetFraction(GICurrentReservoir(index, specular), source);
     }
     // Merge, then decide the final visibility ray.
     q                    = GICenterReceiver(p);
@@ -264,9 +265,8 @@ void SpatialMain(ivec2 p)
             ivec2       pixel      = GIUnpackPixel(neighbors[k]);
             GIReceiver  source     = GIReceiverGuide(pixel).receiver;
             GIReservoir candidate  = GICurrentReservoir(GIIndex(pixel), specular);
-            float       tested     = (occluded & (1u << k)) != 0u ? 0.0 : sourceAtCenter[k];
             centerShare           += GIPairTested(result, fresh, candidate, q, source, specular, 1.0 / float(neighborCount),
-                                                  candidate.count, GIRandom(seed ^ (k + 0x511fu)), tested);
+                                                  candidate.count, GIRandom(seed ^ (k + 0x511fu)), sourceAtCenter[k]);
             totalCount            += candidate.count;
         }
         GIStream(result, fresh, centerShare * GIReceiverTarget(fresh, q, specular) * fresh.weight, 0u,
@@ -276,28 +276,40 @@ void SpatialMain(ivec2 p)
         GIFinalize(result, GIReceiverTarget(result, q, specular), restirWeightLimit);
         result.count       = min(totalCount, 127u);
         bool freshSelected = fresh.weight > 0.0 && all(equal(result.position, fresh.position));
-        finalRay           = result.weight > 0.0 && neighborCount > 0u && !freshSelected;
+        // A signed packed weight marks a fractional segment at this receiver. Its magnitude is
+        // still the reservoir weight; only the final observation gets the segment's color.
+        bool recheckCenter = (specular ? currentReflections[index].weight : currentReservoirs[index].weight) < 0.0;
+        finalRay           = result.weight > 0.0 && (freshSelected ? recheckCenter : neighborCount > 0u);
         value              = GIIntegrand(result, q.position, q.normal, q.geometric, q.view, q.roughness, specular);
         reach              = result.weight > 0.0 ? length(result.position - q.position) : 0.0;
     }
     PackedGIReservoir packed = PackGIReservoir(result);
-    // A reused sample that the receiver cannot see contributes nothing.
+    // Modulate a reused sample by RGB transmittance so clear/tinted glass transmits instead of killing it.
     if (finalRay)
     {
         GIReservoir reused = EmptyGIReservoir();
         reused.position    = result.position;
         reused.normal      = result.normal;
-        if (!GIVisible(reused, q.position, q.geometric))
+        vec3 tr            = GITransmittance(reused, q.position, q.geometric);
+        if (all(lessThanEqual(tr, vec3(0.0))))
         {
             packed.normalCount &= 0x7fffffffu;
             packed.weight       = 0.0;
             reach               = 0.0;
         }
+        else
+        {
+            value *= tr;
+            if (any(lessThan(tr, vec3(1.0))))
+            {
+                packed.weight = -packed.weight;
+            }
+        }
     }
     if (enabled)
     {
         vec4 observation = specular ? imageLoad(rawSpecular, p) : imageLoad(rawBounce, p);
-        observation.rgb  = value * packed.weight;
+        observation.rgb  = value * abs(packed.weight);
         if (specular)
         {
             imageStore(rawSpecular, p, observation);
@@ -376,58 +388,17 @@ void main()
             {
                 fresh = UnpackGIReservoir(specular ? currentReflections[index] : currentReservoirs[index]);
             }
-            GIReservoir result = EmptyGIReservoir();
+            GIReservoir result            = EmptyGIReservoir();
+            bool        fractionalSegment = false;
             if (enabled)
             {
                 uint  totalCount         = fresh.count;
                 float centerShare        = 1.0;
                 bool  visibilityRequired = false;
-#    ifdef RESTIR_SPATIAL
-                ivec2 neighbors[4];
-                uint  neighborCount = 0u;
-                if (restirOptions.x != 0u)
-                {
-                    float radius = 32.0 * float(textureSize(receiverDepth, 0).y) / 1080.0;
-                    for (uint k = 0u; k < 4u; ++k)
-                    {
-                        float angle    = 2.0 * HYBRID_PI * GIRandom(seed ^ (k * 3u + 0x4179u));
-                        float distance = radius * sqrt(GIRandom(seed ^ (k * 3u + 0x417au)));
-                        ivec2 pixel    = p + ivec2(round(distance * vec2(cos(angle), sin(angle))));
-                        // Only the opposite parity is read during this pass; none of those
-                        // reservoirs is concurrently written by this dispatch.
-                        pixel.x += ((pixel.x + pixel.y) & 1) == ((p.x + p.y) & 1) ? 1 : 0;
-                        if (HybridInView(pixel) && any(notEqual(p, pixel)) && texelFetch(receiverDepth, pixel, 0).r < 1.0)
-                        {
-                            float roughness = texelFetch(receiverRoughness, pixel, 0).g;
-                            if (GICompatibleSurface(identity, texelFetch(receiverSurface, pixel, 0).g, q.position, q.normal,
-                                                    q.geometric, HybridPosition(pixel), HybridNormal(pixel),
-                                                    HybridGeometricNormal(pixel), threshold)
-                                && (!specular || (roughness >= 0.3 && abs(roughness - q.roughness) <= 0.15 * q.roughness)))
-                            {
-                                neighbors[neighborCount++] = pixel;
-                            }
-                        }
-                    }
-                }
-                centerShare        = neighborCount > 0u ? 0.0 : 1.0;
-                visibilityRequired = neighborCount > 0u;
-                for (uint k = 0u; k < neighborCount; ++k)
-                {
-                    ivec2       pixel          = neighbors[k];
-                    vec3        sourcePosition = HybridPosition(pixel);
-                    GIReceiver  source = GIReceiver(sourcePosition, HybridNormal(pixel), HybridGeometricNormal(pixel),
-                                                    GIView(sourcePosition, false), texelFetch(receiverRoughness, pixel, 0).g);
-                    GIReservoir candidate =
-                        UnpackGIReservoir(specular ? currentReflections[GIIndex(pixel)] : currentReservoirs[GIIndex(pixel)]);
-                    centerShare += GIPair(result, fresh, candidate, q, source, specular, 1.0 / float(neighborCount),
-                                          candidate.count, GIRandom(seed ^ (k + 0x511fu)));
-                    totalCount  += candidate.count;
-                }
-#    else
-                vec4  motion = HybridMotion(p);
-                ivec2 pixel  = ivec2(floor(vec2(p) + motion.xy * 0.5 * vec2(textureSize(receiverDepth, 0)) + 0.5));
-                bool  reuse  = (specular ? hybrid.reflection.y : hybrid.bounce.y) != 0u && hybrid.rejection.z > 0.0
-                            && motion.z > 0.0 && HybridInView(pixel);
+                vec4  motion             = HybridMotion(p);
+                ivec2 pixel              = ivec2(floor(vec2(p) + motion.xy * 0.5 * vec2(textureSize(receiverDepth, 0)) + 0.5));
+                bool  reuse              = (specular ? hybrid.reflection.y : hybrid.bounce.y) != 0u && hybrid.rejection.z > 0.0
+                                        && motion.z > 0.0 && HybridInView(pixel);
                 if (reuse)
                 {
                     vec3       oldPosition = texelFetch(previousPosition, pixel, 0).xyz;
@@ -441,16 +412,17 @@ void main()
                             || (source.roughness >= 0.3
                                 && abs(source.roughness - q.roughness) <= HybridReflectionRoughnessTolerance(q.roughness))))
                     {
-                        GIReservoir old        = UnpackGIReservoir(specular ? previousReflections[GIIndex(pixel)]
-                                                                            : previousReservoirs[GIIndex(pixel)]);
-                        uint        historyCap = specular ? hybrid.reservoir.z : hybrid.reservoir.y;
-                        uint        count      = min(old.count, min(120u, historyCap * max(fresh.count, 1u)));
+                        PackedGIReservoir previous =
+                            specular ? previousReflections[GIIndex(pixel)] : previousReservoirs[GIIndex(pixel)];
+                        GIReservoir old   = UnpackGIReservoir(previous);
+                        fractionalSegment = previous.weight < 0.0;
+                        uint historyCap   = specular ? hybrid.reservoir.z : hybrid.reservoir.y;
+                        uint count        = min(old.count, min(120u, historyCap * max(fresh.count, 1u)));
                         centerShare = GIPair(result, fresh, old, q, source, specular, 1.0, count, GIRandom(seed ^ 0x3194a7bdu));
                         totalCount         += count;
                         visibilityRequired  = any(notEqual(q.position, source.position));
                     }
                 }
-#    endif
                 GIStream(result, fresh, centerShare * GIReceiverTarget(fresh, q, specular) * fresh.weight, 0u,
                          GIRandom(seed ^ 0x51bed19u));
                 // Pair weights already normalize the estimator; M is retained only for future reuse.
@@ -458,50 +430,31 @@ void main()
                 GIFinalize(result, GIReceiverTarget(result, q, specular), restirWeightLimit);
                 result.count       = min(totalCount, 127u);
                 bool freshSelected = fresh.weight > 0.0 && all(equal(result.position, fresh.position));
-                if (result.weight > 0.0 && visibilityRequired && !freshSelected && !GIVisible(result, position, q.geometric))
+                fractionalSegment  = fractionalSegment && !freshSelected;
+                if (result.weight > 0.0 && visibilityRequired && !freshSelected)
                 {
-                    result.weight = 0.0;
-                }
-#    ifdef RESTIR_SPATIAL
-                vec3 value =
-                    GIIntegrand(result, q.position, q.normal, q.geometric, q.view, q.roughness, specular) * result.weight;
-                vec4 observation = specular ? imageLoad(rawSpecular, p) : imageLoad(rawBounce, p);
-                observation.rgb  = value;
-                if (specular)
-                {
-                    imageStore(rawSpecular, p, observation);
-                }
-                else
-                {
-                    imageStore(rawBounce, p, observation);
-                }
-                if (hybrid.reservoir.w != 0u)
-                {
-                    // The denoiser's footprint and virtual reprojection must describe
-                    // the path selected by reuse, rather than the original ray batch.
-                    float distance = result.weight > 0.0 ? length(result.position - position) : 0.0;
-                    if (specular)
+                    vec3 tr = GITransmittance(result, position, q.geometric);
+                    if (all(lessThanEqual(tr, vec3(0.0))))
                     {
-                        vec4 guide = imageLoad(rawReflection, p);
-                        guide.x    = distance;
-                        imageStore(rawReflection, p, guide);
+                        result.weight = 0.0;
                     }
-                    else
-                    {
-                        imageStore(rawDiffuseDistance, p, vec4(distance));
-                    }
+                    fractionalSegment = result.weight > 0.0 && any(lessThan(tr, vec3(1.0)));
                 }
-#    endif
             }
             if (allocated || index == 0u)
             {
+                PackedGIReservoir packed = PackGIReservoir(result);
+                if (fractionalSegment)
+                {
+                    packed.weight = -packed.weight;
+                }
                 if (specular)
                 {
-                    outputReflections[index] = PackGIReservoir(result);
+                    outputReflections[index] = packed;
                 }
                 else
                 {
-                    outputReservoirs[index] = PackGIReservoir(result);
+                    outputReservoirs[index] = packed;
                 }
             }
         }

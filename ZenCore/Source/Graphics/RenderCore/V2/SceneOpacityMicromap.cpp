@@ -17,7 +17,7 @@ namespace zen::rc
 namespace
 {
 constexpr uint32_t kMaxStateBytes = 32u * 1024u * 1024u;
-constexpr uint64_t kCacheVersion  = 1;
+constexpr uint64_t kCacheVersion  = 2;
 struct Pattern
 {
     uint32_t values[9]{};
@@ -133,14 +133,22 @@ SharedPtr<SceneOpacityMicromap> SceneOpacityMicromap::Prepare(RenderDevice*     
     SharedPtr<SceneOpacityMicromap> result;
     // Small primitives do not amortize the extra build/storage. Uncommitted CPU
     // vertices cannot describe coverage in the current GPU snapshot.
+    // Binary-opaque OMM states are valid only for pure AlphaMode::Mask without transmission.
+    // Never bake fractional AlphaMode::Blend or transmissive triangles into an opaque OMM.
     if (device->GetGPUInfo().rayQuery.opacityMicromap && !geometry.opaque && geometry.indexCount >= 384
         && geometry.indexCount % 3 == 0 && material < scene.GetMaterialsData().size() && !scene.HasUncommittedVertices())
     {
-        SharedPtr<SceneOpacityMicromap> candidate = MakeShared<SceneOpacityMicromap>(device);
-        bool                            reused    = false;
-        if (candidate->Initialize(scene, geometry, material, previous, reused))
+        const sg::MaterialData& matData = scene.GetMaterialsData()[material];
+        const bool pureMask             = matData.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Mask)
+                                       && matData.sheenColorTransmission.w <= 0.0f && matData.diffuseTransmissionColorFactor.w <= 0.0f;
+        if (pureMask)
         {
-            result = reused ? previous : candidate;
+            SharedPtr<SceneOpacityMicromap> candidate = MakeShared<SceneOpacityMicromap>(device);
+            bool                            reused    = false;
+            if (candidate->Initialize(scene, geometry, material, previous, reused))
+            {
+                result = reused ? previous : candidate;
+            }
         }
     }
     return result;
@@ -159,9 +167,12 @@ bool SceneOpacityMicromap::Initialize(RenderScene&                            sc
         std::max(specular ? static_cast<int>(material.featureTextures[2].properties.y) : material.bcTexSet, 0));
     const sg::TextureTransformData& transform =
         specular ? material.featureTextures[2].transform : material.textureTransforms[0];
-    const float factor = specular ? material.diffuseFactor.a : material.baseColorFactor.a;
-    const float cutoff = material.surfaceProperties.y == float(sg::AlphaMode::Mask) ? material.surfaceProperties.x : .5f;
-    bool        valid  = std::isfinite(factor) && factor >= 0 && std::isfinite(cutoff);
+    const float factor    = specular ? material.diffuseFactor.a : material.baseColorFactor.a;
+    const float alphaMode = material.surfaceProperties.y;
+    const float cutoff    = material.surfaceProperties.x;
+    bool        valid     = alphaMode == static_cast<float>(sg::AlphaMode::Mask) && material.sheenColorTransmission.w <= 0.0f
+                         && material.diffuseTransmissionColorFactor.w <= 0.0f && std::isfinite(factor) && factor >= 0
+                         && std::isfinite(cutoff);
     for (uint32_t component = 0; component < 4; ++component)
     {
         valid &= std::isfinite(transform.row0[component]) && std::isfinite(transform.row1[component]);
@@ -271,6 +282,7 @@ bool SceneOpacityMicromap::Initialize(RenderScene&                            sc
         key.Update(&textureHash, sizeof(textureHash));
         key.Update(&shaderHash, sizeof(shaderHash));
         key.Update(&factor, sizeof(factor));
+        key.Update(&alphaMode, sizeof(alphaMode));
         key.Update(&cutoff, sizeof(cutoff));
         key.Update(&transform, sizeof(transform));
         const Vec4 sampling(material.textureSampling.x, material.textureSampling.y, 0.0f, 0.0f);

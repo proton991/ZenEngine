@@ -202,16 +202,26 @@ TEST_P(ReSTIRRayQueryTest, TemporalAndCheckerboardReuseRejectForeignSurfacesRese
         RHISampler*                   sampler   = device->CreateSampler({});
         constexpr float               pi        = 3.14159265358979323846f;
         constexpr uint32_t            packedOne = 256u | (256u << 9u) | (256u << 18u) | (16u << 27u);
-        HeapVector<PackedGIReservoir> queryResults(8 * 8);
+        HeapVector<PackedGIReservoir> queryResults(9 * 8);
+        const sg::MaterialData        opaque       = scene.GetMaterialsData()[0];
         uint32_t                      maxWeightULP = 0;
-        for (uint32_t scenario = 0; scenario < (SupportsHybridRayTracingPipeline(device->GetGPUInfo()) ? 16u : 8u); ++scenario)
+        for (uint32_t scenario = 0; scenario < (SupportsHybridRayTracingPipeline(device->GetGPUInfo()) ? 18u : 9u); ++scenario)
         {
             SCOPED_TRACE(scenario);
-            const uint32_t frame      = scenario % 8;
-            const bool     pipeline   = scenario >= 8;
-            const bool     reflection = frame >= 5;
+            const uint32_t frame      = scenario % 9;
+            const bool     pipeline   = scenario >= 9;
+            const bool     fractional = frame == 8;
+            const bool     reflection = frame >= 5 && !fractional;
             const bool     spatial    = frame == 3 || frame >= 6;
-            RenderGraph&   graph      = *device->GetCurrentFrameRDG();
+            if (fractional || (pipeline && frame == 0))
+            {
+                sg::MaterialData blocker    = scene.GetMaterialsData()[0];
+                blocker.surfaceProperties.y = static_cast<float>(fractional ? sg::AlphaMode::Blend : sg::AlphaMode::Opaque);
+                blocker.baseColorFactor.a   = fractional ? .5f : 1.0f;
+                ASSERT_TRUE(scene.UpdateMaterial(0, blocker));
+                ASSERT_TRUE(scene.Update());
+            }
+            RenderGraph& graph = *device->GetCurrentFrameRDG();
             ASSERT_TRUE(graph.Begin());
             ASSERT_TRUE(queries.BuildRenderGraph(scene));
             HeapVector<float>      depth(8, 0.5f), integral(8, 1.0f);
@@ -233,7 +243,12 @@ TEST_P(ReSTIRRayQueryTest, TemporalAndCheckerboardReuseRejectForeignSurfacesRese
             const PackedGIReservoir       fresh{0, 0, 1, 0x81ffffffu, packedOne, 1.0f / density};
             const PackedGIReservoir       previous{0, 0, 1, 0xe4ffffffu, packedOne + (1u << 27u), 1.0f / density};
             HeapVector<PackedGIReservoir> current(8, fresh), history(8, previous), empty(8, PackedGIReservoir{});
-            if (spatial)
+            if (fractional)
+            {
+                // Reuse the same segment through a half-coverage pane in two consecutive passes.
+                current[0].weight = -fresh.weight;
+            }
+            else if (spatial)
             {
                 // Four identical neighbors and one center: uniform pairwise MIS gives
                 // the center 1/5 of the estimate, rather than 1/2.
@@ -317,7 +332,8 @@ TEST_P(ReSTIRRayQueryTest, TemporalAndCheckerboardReuseRejectForeignSurfacesRese
                 pass.BindValue("uGISettings", gi);
                 pass.BindValue("uSceneData", scene.GetSceneUniformData(), sizeof(SceneUniformData));
                 ReSTIRUniformData restirData;
-                restirData.options = glm::uvec4(spatial ? 1 : 0, reflection ? 1 : 0, reflection ? 0 : 1, stage + 1);
+                restirData.options =
+                    glm::uvec4(spatial && !fractional ? 1 : 0, reflection ? 1 : 0, reflection ? 0 : 1, stage + 1);
                 pass.BindValue("uReSTIRData", restirData);
                 queries.BindInputs(pass, scene);
                 for (uint32_t i = 0; i < std::size(inputs); ++i)
@@ -355,6 +371,7 @@ TEST_P(ReSTIRRayQueryTest, TemporalAndCheckerboardReuseRejectForeignSurfacesRese
             graph.AddTransferPass("ReadReSTIRTemporal")
                 .CopyBuffer(reflection ? specularOutput : output, readback, {0, 0, 8 * sizeof(fresh)})
                 .NeverCull();
+            RHIBuffer* fractionalOutput    = fractional ? ReadSignal(graph, bounce, sampler) : nullptr;
             RHIBuffer* distanceReadbacks[] = {ReadSignal(graph, diffuseDistance, sampler),
                                               ReadSignal(graph, reflectionGuide, sampler)};
             ASSERT_TRUE(graph.End()) << graph.GetResult().message;
@@ -389,15 +406,24 @@ TEST_P(ReSTIRRayQueryTest, TemporalAndCheckerboardReuseRejectForeignSurfacesRese
                 const bool     valid        = i != 5 && i != 6;
                 const bool     reused       = (frame == 1 || frame == 4 || frame == 5) && (i == 0 || i == 7);
                 const uint32_t historyCount = reflection ? 7u : 20u;
-                const uint32_t count        = spatial && (i == 2 || i == 3) ? 5u : reused ? historyCount + 1u : 1u;
+                const uint32_t count = spatial && !fractional && (i == 2 || i == 3) ? 5u : reused ? historyCount + 1u : 1u;
                 EXPECT_EQ((result[i].normalCount >> 24u) & 127u, valid ? count : 0u);
                 const float radiance = float(result[i].radiance & 511u) * std::exp2(float(int(result[i].radiance >> 27u) - 24));
                 const float expected = !valid || (frame == 4 && i == 7) ? 0.0f
-                                     : spatial && i == 3                ? 1.8f
-                                     : spatial && i == 4                ? 2.0f
+                                     : spatial && !fractional && i == 3 ? 1.8f
+                                     : spatial && !fractional && i == 4 ? 2.0f
                                      : reused ? float(2u * historyCount + 1u) / float(historyCount + 1u)
                                               : 1.0f;
-                EXPECT_NEAR(radiance * result[i].weight * density, expected, 1e-4f);
+                EXPECT_NEAR(radiance * std::abs(result[i].weight) * density, expected, 1e-4f);
+            }
+            if (fractional)
+            {
+                EXPECT_FLOAT_EQ(result[0].weight, -fresh.weight);
+                EXPECT_EQ(result[0].radiance, packedOne);
+                const Vec4* observed = reinterpret_cast<const Vec4*>(fractionalOutput->Map());
+                ASSERT_NE(observed, nullptr);
+                EXPECT_NEAR(observed[0].x, .5f, .001f);
+                fractionalOutput->Unmap();
             }
             readback->Unmap();
             for (uint32_t signal = 0; signal < 2; ++signal)
@@ -417,6 +443,8 @@ TEST_P(ReSTIRRayQueryTest, TemporalAndCheckerboardReuseRejectForeignSurfacesRese
             }
             device->NextFrame();
         }
+        ASSERT_TRUE(scene.UpdateMaterial(0, opaque));
+        ASSERT_TRUE(scene.Update());
         RecordProperty("max_rt_weight_ulp", maxWeightULP);
         CheckLightOccluders(queries, scene);
         queries.Destroy();

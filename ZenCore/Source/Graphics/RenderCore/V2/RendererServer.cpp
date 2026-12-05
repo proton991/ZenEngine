@@ -35,13 +35,13 @@ void RendererServer::Init(const RenderingSettings* initialSettings)
 
     const bool automatic =
         IsOptimalVoxelGIConfiguration(settings) || settings.cone.rayProvider == VoxelGISettings::RayProvider::Auto;
-    m_giRequested       = settings;
-    m_giSelectionReason = ResolveVoxelGIAutomaticProvider(settings, m_pRenderDevice->GetGPUInfo());
-    m_giAutomaticTier   = automatic;
+    m_giRequested          = settings;
+    m_giSelectionReason    = ResolveVoxelGIAutomaticProvider(settings, m_pRenderDevice->GetGPUInfo());
+    m_giAutomaticTier      = automatic;
+    const uint32_t divisor = settings.cone.screenProbeGI ? 1u : settings.cone.pixelResolutionDivisor;
     LOGI("GI preset {}: {}; method={} tracing={} resolution_divisor={} denoiser={} shadows={}",
          GetVoxelGIPresetName(GetVoxelGIPreset(settings)), m_giSelectionReason, GetGIMethodName(GetGIMethod(settings.cone)),
-         GetGITracingName(GetGITracing(settings.cone)),
-         settings.cone.pixelResolutionDivisor == 0 ? std::string("auto") : std::to_string(settings.cone.pixelResolutionDivisor),
+         GetGITracingName(GetGITracing(settings.cone)), divisor == 0 ? std::string("auto") : std::to_string(divisor),
          GetGIDenoiserName(GetGIDenoiser(settings.cone)), GetGIShadowsName(GetGIShadows(settings.cone)));
     m_giSettings                = settings;
 

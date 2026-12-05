@@ -319,6 +319,24 @@ uint ProbePathSeed(uint seed, uint ray, uint batch)
 {
     return HybridHash(seed ^ HybridHash(ray) ^ HybridHash(ProbeSamplingFrame()) ^ HybridHash(batch));
 }
+#if defined(SCREEN_PROBE_TRACE_HITS) || defined(SCREEN_PROBE_SHADE_HITS)
+// Probes integrate the residual environment when per-pixel rays light the source tiles.
+vec3 ProbeMissRadiance(vec3 direction, bool valid)
+{
+    bool source        = false;
+    vec4 env           = screenProbe.environment[0];
+    vec3 cubeDirection = EnvironmentDirection(direction, env.y, screenProbe.orientation[0]);
+    if (env.z != 0.0)
+    {
+        uint  face;
+        vec2  uv, st;
+        uvec2 cell;
+        EnvironmentLocateCube(cubeDirection, face, uv, cell, st);
+        source = EnvironmentSourceTile(EnvironmentTileOf(face, cell));
+    }
+    return !valid || source ? vec3(0) : textureLod(coneEnvironmentMap, cubeDirection, 0).rgb * (env.x * gi.lighting.y);
+}
+#endif
 #ifdef SCREEN_PROBE_SAMPLE_HITS
 // Draw the direction of every recorded sample, one thread per probe ray. Samples below the probe's
 // horizon are resolved dark here; the rest wait for the hit trace.
@@ -359,22 +377,6 @@ void main()
     }
 }
 #elif defined(SCREEN_PROBE_TRACE_HITS)
-// Probes integrate the residual environment when per-pixel rays light the source tiles.
-vec3 ProbeMissRadiance(vec3 direction, bool valid)
-{
-    bool source        = false;
-    vec4 env           = screenProbe.environment[0];
-    vec3 cubeDirection = EnvironmentDirection(direction, env.y, screenProbe.orientation[0]);
-    if (env.z != 0.0)
-    {
-        uint  face;
-        vec2  uv, st;
-        uvec2 cell;
-        EnvironmentLocateCube(cubeDirection, face, uv, cell, st);
-        source = EnvironmentSourceTile(EnvironmentTileOf(face, cell));
-    }
-    return !valid || source ? vec3(0) : textureLod(coneEnvironmentMap, cubeDirection, 0).rgb * (env.x * gi.lighting.y);
-}
 void ProbeStoreTrace(uint address, vec3 direction, HybridRayResult hit)
 {
     if (hit.hit)
@@ -411,7 +413,37 @@ void main()
 }
 #elif defined(SCREEN_PROBE_SHADE_HITS)
 #    include "ray_hit_bounce.glsl"
-void ProbeShadeRecorded(uint address, uint seed)
+#    include "ray_optical_interface.glsl"
+vec3 ProbeRecordedSurface(HybridRayResult hit,
+                          Material        material,
+                          vec3            direction,
+                          uint            seed,
+                          bool            recordOpaqueHit,
+                          out vec3        normal)
+{
+    vec3 emission;
+    bool flipped;
+    normal = RayHitVertexNormal(hit, vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics), flipped);
+    vec4 cacheNormal;
+    vec3 reflectance   = RayHitBounceReflectance(hit, material, normal, -direction, emission, cacheNormal);
+    vec3 layerRadiance = emission;
+    if (any(greaterThan(reflectance, vec3(0.0))))
+    {
+        bool found, usable;
+        vec3 diffuse = WorldLookup(hit.position, hit.normal, cacheNormal.xyz, false, vec2(0), found, usable) * cacheNormal.w;
+        if (!usable)
+        {
+            diffuse = WorldMissDiffuse(hit, normal, seed);
+        }
+        if (recordOpaqueHit)
+        {
+            WorldCountProbe(seed, hit.position, hit.normal, found, usable);
+        }
+        layerRadiance += reflectance * diffuse;
+    }
+    return layerRadiance;
+}
+void ProbeShadeRecorded(uint address, uint seed, vec3 origin)
 {
     uint            flags     = probeHits[address];
     vec4            sampleRay = ProbeHitSample(address);
@@ -424,21 +456,67 @@ void ProbeShadeRecorded(uint address, uint seed)
     {
         hit.normal = -hit.normal;
     }
-    Material material = LoadRayHitMaterial(triangle.z);
-    vec3     emission;
-    // Probe rays carry ray flag 1, so their hits shade with the interpolated vertex normal.
-    bool flipped;
-    vec3 normal = RayHitVertexNormal(hit, vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics), flipped);
-    vec4 cacheNormal;
-    vec3 reflectance = RayHitBounceReflectance(hit, material, normal, -sampleRay.xyz, emission, cacheNormal);
-    bool found, usable;
-    vec3 diffuse = WorldLookup(hit.position, hit.normal, cacheNormal.xyz, false, vec2(0), found, usable) * cacheNormal.w;
-    if (!usable)
+
+    if (!kTraceMaterialLayers)
     {
-        diffuse = WorldMissDiffuse(hit, normal, seed);
+        vec3 normal;
+        vec3 radiance = ProbeRecordedSurface(hit, LoadRayHitMaterial(triangle.z), sampleRay.xyz, seed, true, normal);
+        ProbeWriteResolved(address, radiance, true, true);
+        return;
     }
-    WorldCountProbe(seed, hit.position, hit.normal, found, usable);
-    ProbeWriteResolved(address, emission + reflectance * diffuse, true, true);
+    vec3           accumulated = vec3(0.0);
+    vec3           throughput  = vec3(1.0);
+    RayMediumState media;
+    BeginRayMedia(media);
+    bool dispersive = false;
+    for (uint layer = 0u; layer <= kRayContinuationLimit; ++layer)
+    {
+        Material material = LoadRayHitMaterial(hit.triangle.z);
+        float    layerCoverage;
+        vec3     layerTransmittance;
+        bool     continues =
+            RayLayerContinuation(hit.triangle, hit.barycentrics, material, sampleRay.xyz, layerCoverage, layerTransmittance);
+        vec3 normal;
+        vec3 layerRadiance =
+            ProbeRecordedSurface(hit, material, sampleRay.xyz, seed ^ (layer * 0x9e3779b9u), !continues, normal);
+        vec3 diffTransFactor = kTraceMaterialLayers ? RayHitDiffuseTransmissionFactor(hit, material) : vec3(0);
+        if (any(greaterThan(diffTransFactor, vec3(0.0))))
+        {
+            HybridRayResult backHit  = hit;
+            backHit.normal           = -hit.normal;
+            layerRadiance           += diffTransFactor * WorldMissDiffuse(backHit, -normal, seed ^ 0x51a7c3u ^ layer);
+        }
+        accumulated += throughput * layerCoverage * layerRadiance;
+        if (!kTraceMaterialLayers || !continues || layer == kRayContinuationLimit)
+        {
+            break;
+        }
+        uint crossing  = RayLayerCrossing(continues, layerCoverage, material, hit.triangle, sampleRay.xyz);
+        bool reflected = AdvanceRayInterface(crossing, hit.triangle.z, hit.normal, layerTransmittance,
+                                             layer == 0u ? length(hit.position - origin) : 0.0, 1, media, sampleRay.xyz,
+                                             throughput, dispersive);
+        if (all(lessThanEqual(throughput, vec3(1e-4))))
+        {
+            break;
+        }
+        HardwareRayHit next = HardwareQuery(HybridTraceOrigin(hit.position, reflected ? hit.normal : -hit.normal, 0.0),
+                                            sampleRay.xyz, 1e20, true);
+        if (!next.ray.hit)
+        {
+            if (next.ray.valid)
+            {
+                probeHits[address]      = kHitResolved | kHitValid | kHitTransmittedSky;
+                probeHits[address + 1u] = ProbePackRGBE(throughput * ProbeMissRadiance(sampleRay.xyz, true));
+                probeHits[address + 2u] = ProbePackRGBE(accumulated);
+                probeHits[address + 3u] = floatBitsToUint(HybridLuminance(throughput));
+                return;
+            }
+            break;
+        }
+        throughput *= RayMediumAttenuation(media.materials[media.depth], length(next.ray.position - hit.position));
+        hit         = next.ray;
+    }
+    ProbeWriteResolved(address, accumulated, true, true);
 }
 void main()
 {
@@ -447,7 +525,7 @@ void main()
     uint index, ray, batch;
     if (ProbeSlotSample(record, index, ray, batch) && (probeHits[address] & 0xffu) == kHitRecorded)
     {
-        ProbeShadeRecorded(address, ProbePathSeed(ProbeAnchorSeed(probes[index]), ray, batch));
+        ProbeShadeRecorded(address, ProbePathSeed(ProbeAnchorSeed(probes[index]), ray, batch), probes[index].position.xyz);
     }
 }
 #else

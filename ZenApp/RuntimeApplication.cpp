@@ -254,9 +254,39 @@ private:
                     {
                         // UpdateMaterial applies scene units and the current normal-map policy.
                         sg::MaterialData data = materials[path.index]->data;
-                        data.baseColorFactor  = Vec4(pose.color, data.baseColorFactor.w);
-                        data.emissiveFactor   = Vec4(pose.emission, data.emissiveFactor.w);
-                        valid                 = scene.UpdateMaterial(path.index, data);
+                        data.baseColorFactor  = Vec4(pose.color, pose.hasAlpha ? pose.alpha : data.baseColorFactor.w);
+                        if (data.surfaceProperties.w > 0.5f && pose.hasAlpha)
+                        {
+                            data.diffuseFactor.a = pose.alpha;
+                        }
+                        data.emissiveFactor = Vec4(pose.emission, data.emissiveFactor.w);
+                        if (pose.hasAlphaMode)
+                        {
+                            data.surfaceProperties.y = static_cast<float>(pose.alphaMode);
+                        }
+                        if (pose.hasAlphaCutoff)
+                        {
+                            data.surfaceProperties.x = pose.alphaCutoff;
+                        }
+                        if (pose.hasTransmission)
+                        {
+                            data.sheenColorTransmission.w = pose.transmission;
+                        }
+                        if (pose.hasDiffuseTransmission)
+                        {
+                            data.diffuseTransmissionColorFactor.w = pose.diffuseTransmission;
+                        }
+                        if (pose.hasTransmission || pose.hasDiffuseTransmission)
+                        {
+                            sg::MaterialFeatures features = materials[path.index]->features;
+                            features.transmission         = data.sheenColorTransmission.w;
+                            features.diffuseTransmission  = data.diffuseTransmissionColorFactor.w;
+                            data.materialProperties.w =
+                                features == sg::MaterialFeatures{} && !materials[path.index]->pbrWorkflows.specularGlossiness
+                                    ? 0.0f
+                                    : 1.0f;
+                        }
+                        valid = scene.UpdateMaterial(path.index, data);
                     }
                     break;
                 }
@@ -279,6 +309,10 @@ private:
                                 next.intensity = pose.intensity;
                                 next.color     = pose.color;
                                 next.enabled   = pose.enabled;
+                                if (pose.hasDirection)
+                                {
+                                    next.direction = pose.direction;
+                                }
                             }
                             const bool changed = !rc::EqualSceneLight(entry.light, next);
                             entry.light        = next;
@@ -313,12 +347,14 @@ private:
 
     bool PrepareLuminanceCapture(uint64_t frame)
     {
-        const bool capture = m_options.captureLinear && IsCaptureFrame(frame);
+        const bool enabled = m_options.captureLinear || m_options.captureLinearRGB;
+        const bool capture = enabled && IsCaptureFrame(frame);
         bool       valid   = true;
         if (capture)
         {
-            const rc::RenderView view  = m_target->GetView();
-            const uint64_t       bytes = uint64_t(view.width) * view.height * 2u * sizeof(float);
+            const rc::RenderView view   = m_target->GetView();
+            const uint64_t       floats = m_options.captureLinearRGB ? 5u : 2u;
+            const uint64_t       bytes  = uint64_t(view.width) * view.height * floats * sizeof(float);
             if (m_luminanceReadback == nullptr || m_luminanceReadback->GetRequiredSize() < bytes)
             {
                 m_device->DestroyBuffer(m_luminanceReadback);
@@ -330,10 +366,10 @@ private:
             }
             valid = m_luminanceReadback != nullptr;
         }
-        if (m_options.captureLinear)
+        if (enabled)
         {
-            m_device->GetRendererServer()->RequestDeferredLightingRenderer()->SetLuminanceCapture(capture ? m_luminanceReadback
-                                                                                                          : nullptr);
+            m_device->GetRendererServer()->RequestDeferredLightingRenderer()->SetLuminanceCapture(
+                capture ? m_luminanceReadback : nullptr, m_options.captureLinearRGB);
         }
         return valid;
     }
@@ -344,7 +380,7 @@ private:
         bool valid = m_device->GetRendererServer()->RequestDeferredLightingRenderer()->WasLuminanceRecorded();
         if (!valid)
         {
-            m_error = "The renderer did not record pre-display luminance for " + path;
+            m_error = "The renderer did not record pre-display linear data for " + path;
         }
         if (valid)
         {
@@ -352,15 +388,28 @@ private:
             valid               = data != nullptr;
             if (valid)
             {
-                const rc::RenderView  view  = m_target->GetView();
-                const std::streamsize bytes = static_cast<std::streamsize>(uint64_t(view.width) * view.height * sizeof(float));
-                for (const char* suffix : {".luma.f32", ".age.f32"})
+                const rc::RenderView  view = m_target->GetView();
+                const std::streamsize planeBytes =
+                    static_cast<std::streamsize>(uint64_t(view.width) * view.height * sizeof(float));
+                if (m_options.captureLinear)
                 {
-                    std::ofstream file(std::filesystem::u8path(path + suffix), std::ios::binary);
-                    file.write(reinterpret_cast<const char*>(data), bytes);
+                    const uint8_t* cursor = data;
+                    for (const char* suffix : {".luma.f32", ".age.f32"})
+                    {
+                        std::ofstream file(std::filesystem::u8path(path + suffix), std::ios::binary);
+                        file.write(reinterpret_cast<const char*>(cursor), planeBytes);
+                        file.close();
+                        valid   = valid && file.good();
+                        cursor += planeBytes;
+                    }
+                }
+                if (m_options.captureLinearRGB)
+                {
+                    const uint8_t* rgbData = data + planeBytes * 2;
+                    std::ofstream  file(std::filesystem::u8path(path + ".rgb.f32"), std::ios::binary);
+                    file.write(reinterpret_cast<const char*>(rgbData), planeBytes * 3);
                     file.close();
-                    valid  = valid && file.good();
-                    data  += bytes;
+                    valid = valid && file.good();
                 }
                 m_luminanceReadback->Unmap();
             }
@@ -999,7 +1048,8 @@ private:
                 const std::string path =
                     !perFrame ? m_options.capture : m_options.capture + ".frame-" + std::to_string(GetSceneFrame()) + ".ppm";
                 valid = rc::CaptureSceneFrame(*m_device, m_target->GetView().color, path);
-                valid = valid && (!m_options.captureLinear || WriteLuminance(path)) && WriteFrameSummary(path + ".json");
+                valid = valid && (!(m_options.captureLinear || m_options.captureLinearRGB) || WriteLuminance(path))
+                     && WriteFrameSummary(path + ".json");
             }
         }
         if (!valid)

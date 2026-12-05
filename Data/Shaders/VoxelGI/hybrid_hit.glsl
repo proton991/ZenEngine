@@ -20,7 +20,8 @@ void main()
     hit.triangle             = triangle;
     hit.barycentrics         = barycentrics;
     RaySurfaceGeometry(triangle, RayVertexIndices(triangle), barycentrics, hit.position, hit.normal);
-    if (dot(hit.normal, gl_WorldRayDirectionEXT) >= 0.0)
+    bool entering = dot(hit.normal, gl_WorldRayDirectionEXT) < 0.0;
+    if (!entering)
     {
         hit.normal = -hit.normal;
     }
@@ -32,7 +33,14 @@ void main()
 #    ifdef HYBRID_COUNT_RAYS
     issuedRayFeature = hitPayload.lightingFeature;
 #    endif
-    hitPayload.radiance = HardwareHitRadiance(hit, hitPayload.seed);
+    Material material = LoadRayHitMaterial(hit.triangle.z);
+    float    layerCoverage;
+    vec3     layerTransmittance;
+    bool     continues = RayLayerContinuation(hit.triangle, hit.barycentrics, material, gl_WorldRayDirectionEXT, layerCoverage,
+                                              layerTransmittance);
+    hitPayload.continuation = RayLayerCrossing(continues, layerCoverage, material, triangle, gl_WorldRayDirectionEXT);
+    hitPayload.continuationTransmittance = layerTransmittance;
+    hitPayload.radiance                  = HardwareHitRadiance(hit, hitPayload.seed) * layerCoverage;
 #    ifdef HYBRID_COUNT_RAYS
     hitPayload.rays        = issuedHardwareRays;
     hitPayload.breakdown   = traceBreakdown;

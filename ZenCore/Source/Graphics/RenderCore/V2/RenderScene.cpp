@@ -187,6 +187,11 @@ bool RenderScene::Init()
         LoadSceneMaterials();
         LoadSceneTextures();
         RefreshTransparency();
+        if (m_geometryReady)
+        {
+            m_hasBlendCandidates = FindRestingDecals(m_subMeshWorldBounds, m_restingDecals);
+            BuildRayMeshVariants();
+        }
         PrepareBuffers();
         valid = HasRequiredResources();
     }
@@ -208,13 +213,30 @@ void RenderScene::LoadSceneMaterials()
     {
         m_materialsData.emplace_back(pMat->data);
         StoreNormalMapBindings(m_materialsData.size() - 1, pMat->data, m_materialsData.back());
-        m_materialsData.back().textureSampling = m_pRenderDevice->GetTextureSamplingParameters();
+        m_materialsData.back().textureSampling = MaterialTextureSampling(pMat->data);
 
         const double attenuationDistance       = static_cast<double>(pMat->data.volumeIridescence.y) * m_sceneUnitScale;
 
         m_materialsData.back().volumeIridescence.y =
             attenuationDistance > std::numeric_limits<float>::max() ? 0.0f : static_cast<float>(attenuationDistance);
     }
+}
+
+// Encode the feature textures referenced by this material. Zero is reserved for
+// externally supplied GPU records that lack this optional acceleration data.
+Vec4 RenderScene::MaterialTextureSampling(const sg::MaterialData& material) const
+{
+    uint32_t mask = 0;
+    for (uint32_t slot = 0; slot < std::size(material.featureTextures); ++slot)
+    {
+        if (material.featureTextures[slot].properties.x >= 0.0f)
+        {
+            mask |= 1u << slot;
+        }
+    }
+    Vec4 sampling = m_pRenderDevice->GetTextureSamplingParameters();
+    sampling.w    = static_cast<float>(mask + 1u);
+    return sampling;
 }
 
 void RenderScene::LoadSceneTextures()
@@ -361,7 +383,7 @@ void RenderScene::PrepareBuffers()
 {
     HeapVector<InstanceTriangleRange> ranges;
     HeapVector<uint32_t>              materialTriangles;
-    const HeapVector<glm::uvec4>      voxelTriangles = BuildTriangleRecords(ranges, materialTriangles);
+    const HeapVector<glm::uvec4>      voxelTriangles = BuildTriangleRecords(ranges, materialTriangles, m_restingDecals);
 
     m_pRenderDevice->DestroyBuffer(m_pVoxelTriangleBuffer);
 
@@ -422,6 +444,12 @@ bool RenderScene::IsGIEnclosureDisabled(uint32_t instance, uint32_t material) co
         != m_disabledGIEnclosures.end();
 }
 
+bool RenderScene::IsRestingDecal(uint32_t instance, uint32_t subMeshIndex) const
+{
+    return std::find(m_restingDecals.begin(), m_restingDecals.end(), glm::uvec2(instance, subMeshIndex))
+        != m_restingDecals.end();
+}
+
 bool RenderScene::IsLightFixture(uint32_t instance, uint32_t subMeshIndex) const
 {
     return std::find(m_lightFixtures.begin(), m_lightFixtures.end(), glm::uvec2(instance, subMeshIndex))
@@ -449,6 +477,10 @@ void RenderScene::BuildRayMeshVariants()
     {
         m_rayMeshVariants[surface.x] = surface.x;
     }
+    for (const glm::uvec2& decal : m_restingDecals)
+    {
+        m_rayMeshVariants[decal.x] = decal.x;
+    }
     for (const glm::uvec2& fixture : m_lightFixtures)
     {
         m_rayMeshVariants[fixture.x] = fixture.x;
@@ -473,10 +505,12 @@ void RenderScene::BuildRayMeshVariants()
                 const sg::SubMesh& primitive = *primitives[i];
                 if (primitive.topology == sg::MeshTopology::Triangles && primitive.GetIndexCount() != 0)
                 {
-                    // The two BLAS contain fixture and shadow-caster primitives. An excluded enclosure belongs to neither.
-                    const uint8_t group = IsGIEnclosureDisabled(instance, primitive.GetMaterial()->index)
-                                            ? 2u
-                                            : uint8_t(SubMeshCastsShadows(instance, i, primitive));
+                    // The two BLAS contain fixture and shadow-caster primitives. Excluded enclosures and
+                    // resting coplanar decals belong to neither.
+                    const uint8_t group =
+                        (IsGIEnclosureDisabled(instance, primitive.GetMaterial()->index) || IsRestingDecal(instance, i))
+                            ? 2u
+                            : uint8_t(SubMeshCastsShadows(instance, i, primitive));
                     selection.push_back(group);
                     differs |= group != uint8_t(primitive.castsShadows);
                 }
@@ -541,11 +575,12 @@ HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords() const
 {
     HeapVector<InstanceTriangleRange> ranges;
     HeapVector<uint32_t>              materialTriangles;
-    return BuildTriangleRecords(ranges, materialTriangles);
+    return BuildTriangleRecords(ranges, materialTriangles, m_restingDecals);
 }
 
 HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(HeapVector<InstanceTriangleRange>& ranges,
-                                                         HeapVector<uint32_t>&              materialTriangles) const
+                                                         HeapVector<uint32_t>&              materialTriangles,
+                                                         const HeapVector<glm::uvec2>&      decals) const
 {
     HeapVector<glm::uvec4> voxelTriangles;
     ranges.clear();
@@ -559,11 +594,17 @@ HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(HeapVector<InstanceTria
         InstanceTriangleRange& range    = ranges[instance];
         range.firstTriangle             = static_cast<uint32_t>(voxelTriangles.size());
         range.committedMask             = GetInstanceMask(instance);
-        glm::dvec4 triangleSums(0.0);
-        for (const sg::SubMesh* pMesh : pNode->GetComponent<sg::Mesh>()->GetSubMeshes())
+        glm::dvec4                      triangleSums(0.0);
+        const HeapVector<sg::SubMesh*>& subMeshes = pNode->GetComponent<sg::Mesh>()->GetSubMeshes();
+        for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
         {
-            const uint32_t material = pMesh->GetMaterial()->index;
-            const uint32_t mask     = IsGIEnclosureDisabled(instance, material) ? 0u : range.committedMask;
+            const sg::SubMesh* pMesh    = subMeshes[subMeshIndex];
+            const uint32_t     material = pMesh->GetMaterial()->index;
+            const uint32_t     mask =
+                (IsGIEnclosureDisabled(instance, material)
+                 || std::find(decals.begin(), decals.end(), glm::uvec2(instance, subMeshIndex)) != decals.end())
+                    ? 0u
+                    : range.committedMask;
             // Preserve triangle offsets shared with the raster draw list.
             for (uint32_t i = 0; pMesh->topology == sg::MeshTopology::Triangles && i + 2 < pMesh->GetIndexCount(); i += 3)
             {
@@ -833,6 +874,7 @@ bool RenderScene::SetMaterialVariant(int32_t variant)
         m_materialBuffers.MarkDirty(0, static_cast<uint32_t>(m_materialsData.size() * sizeof(sg::MaterialData)));
 
         m_triangleRecordsDirty = true;
+        m_restingDecalsDirty   = true;
     }
 
     return valid;

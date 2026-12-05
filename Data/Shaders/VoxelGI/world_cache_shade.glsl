@@ -13,6 +13,7 @@ layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
 #    include "hybrid_provider.glsl"
 #    include "ray_hit_lighting.glsl"
 #    include "ray_hit_bounce.glsl"
+#    include "ray_optical_interface.glsl"
 #endif
 #include "world_cache_sampling.glsl"
 layout(push_constant) uniform WorldBounce
@@ -47,17 +48,17 @@ vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, out vec3 directi
     if (chosen >= 0)
     {
         SceneLight light      = chosen == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[chosen];
-        float      visibility = 1.0;
+        vec3       visibility = vec3(1.0);
         if (gi.limits.z > .5 && (chosen == int(sceneUbo.lightInfo.x) || light.coneShadow.z > 0.0))
         {
 #ifdef HYBRID_FIELD_TRAVERSAL
-            visibility = NativeFieldVisibility(position, geometric, light);
+            visibility = vec3(NativeFieldVisibility(position, geometric, light));
 #else
-            visibility = HardwareLightVisibility(position, geometric, light);
+            visibility = HardwareLightTransmittance(position, geometric, light);
 #endif
         }
-        radiance *= visibility * sum / (HYBRID_PI * selectedWeight);
-        if (visibility > 0.0 && light.directionType.w > .5)
+        radiance *= visibility * (sum / (HYBRID_PI * selectedWeight));
+        if (any(greaterThan(visibility, vec3(0.0))) && light.directionType.w > .5)
         {
             float distance = length(light.positionRange.xyz - position);
             uint  word     = (floatBitsToUint(distance) & 0xffff0000u)
@@ -88,25 +89,56 @@ vec3 WorldMissIndirect(HybridRayResult surface, vec4 cacheNormal, uint seed)
     vec3  radiance  = vec3(0);
     if (cosine > 0.0 && dot(surface.normal, direction) > 0.0)
     {
-        HybridRayResult hit = HardwareTraceRay(HybridTraceOrigin(surface.position, surface.normal, 0.0), direction, 1e20, true);
-        if (!hit.hit)
+        vec3           origin     = HybridTraceOrigin(surface.position, surface.normal, 0.0);
+        vec3           throughput = vec3(1.0);
+        RayMediumState media;
+        BeginRayMedia(media);
+        bool dispersive = false;
+        for (uint layer = 0u; layer <= kRayContinuationLimit; ++layer)
         {
-            radiance = WorldSkyRadiance(direction);
-        }
-        else
-        {
-            vec3 normal, emission;
-            vec4 nextNormal;
-            vec3 reflectance = WorldHitReflectance(hit, -direction, normal, emission, nextNormal);
-            bool exact, usable;
-            vec3 irradiance = WorldLookup(hit.position, hit.normal, nextNormal.xyz, exact, usable) * nextNormal.w;
-            if (!usable)
+            HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
+            if (!hit.hit)
             {
-                vec3 axis;
-                vec3 power = WorldSampleLight(hit.position, hit.normal, HybridHash(seed ^ 0xe1172cd5u), axis);
-                irradiance = power * max(dot(nextNormal.xyz, axis), 0.0) * nextNormal.w;
+                if (hit.valid)
+                {
+                    radiance += throughput * WorldSkyRadiance(direction);
+                }
+                break;
             }
-            radiance = emission + reflectance * irradiance;
+            float distance  = length(hit.position - origin);
+            throughput     *= RayMediumAttenuation(media.materials[media.depth], distance);
+            vec3     normal, emission;
+            vec4     nextNormal;
+            Material material    = LoadRayHitMaterial(hit.triangle.z);
+            vec3     reflectance = WorldHitReflectance(hit, -direction, normal, emission, nextNormal);
+            float    coverage;
+            vec3     transmission;
+            bool continues  = RayLayerContinuation(hit.triangle, hit.barycentrics, material, direction, coverage, transmission);
+            vec3 irradiance = vec3(0);
+            if (any(greaterThan(reflectance, vec3(0))))
+            {
+                bool exact, usable;
+                irradiance = WorldLookup(hit.position, hit.normal, nextNormal.xyz, exact, usable) * nextNormal.w;
+                if (!usable)
+                {
+                    vec3 axis;
+                    vec3 power = WorldSampleLight(hit.position, hit.normal, HybridHash(seed ^ 0xe1172cd5u ^ layer), axis);
+                    irradiance = power * max(dot(nextNormal.xyz, axis), 0.0) * nextNormal.w;
+                }
+            }
+            radiance += throughput * coverage * (emission + reflectance * irradiance);
+            if (!kTraceMaterialLayers || !continues || layer == kRayContinuationLimit)
+            {
+                break;
+            }
+            uint crossing  = RayLayerCrossing(continues, coverage, material, hit.triangle, direction);
+            bool reflected = AdvanceRayInterface(crossing, hit.triangle.z, hit.normal, transmission,
+                                                 layer == 0u ? distance : 0.0, 1, media, direction, throughput, dispersive);
+            if (all(lessThanEqual(throughput, vec3(1e-4))))
+            {
+                break;
+            }
+            origin = HybridTraceOrigin(hit.position, reflected ? hit.normal : -hit.normal, 0.0);
         }
     }
     return radiance * (cosine * cacheNormal.w * weight);
@@ -152,17 +184,91 @@ void main()
         }
 #endif
         vec3 emission = vec3(0), reflectance = vec3(0), normal = hit.normal;
-        vec3 incoming = vec3(0);
-        uint ordinal  = 0u;
-        uint nextSlot = kNoWorldCell;
-        bool extend   = hit.hit && hit.valid && path.state.w != kTerminal;
+        vec3 incoming    = vec3(0);
+        vec3 skyIncoming = !hit.hit && hit.valid ? WorldSkyRadiance(path.ray.xyz) : vec3(0);
+        vec3 throughput  = vec3(1.0);
+        uint ordinal     = 0u;
+        uint nextSlot    = kNoWorldCell;
+        bool extend      = hit.hit && hit.valid && path.state.w != kTerminal;
+#ifndef HYBRID_FIELD_TRAVERSAL
+        vec3           direction = path.ray.xyz;
+        RayMediumState media;
+        BeginRayMedia(media);
+        bool dispersive = false;
+        // Continue past transmissive and partial-alpha-blend layers without polluting opaque world-cache cells.
+        for (uint layer = 0u; kTraceMaterialLayers && layer <= kRayContinuationLimit && hit.hit && hit.valid; ++layer)
+        {
+            Material mat = LoadRayHitMaterial(hit.triangle.z);
+            float    layerCoverage;
+            vec3     layerTrans;
+            bool continues = RayLayerContinuation(hit.triangle, hit.barycentrics, mat, direction, layerCoverage, layerTrans);
+            if (!continues)
+            {
+                break;
+            }
+            vec3 layerNormal, layerEmission;
+            vec4 layerCacheNormal;
+            vec3 layerReflect = WorldHitReflectance(hit, -direction, layerNormal, layerEmission, layerCacheNormal);
+            vec3 layerLight   = vec3(0.0);
+            if (any(greaterThan(layerReflect, vec3(0.0))))
+            {
+                bool exact, usable;
+                layerLight = WorldLookup(hit.position, hit.normal, layerCacheNormal.xyz, true,
+                                         WorldFeedbackSelection(seed ^ layer), exact, usable)
+                           * layerCacheNormal.w;
+                if (!usable)
+                {
+                    vec3 axis;
+                    vec3 power = WorldSampleLight(hit.position, hit.normal, seed ^ (layer * 0x9e3779b9u), axis);
+                    layerLight = power * max(dot(layerCacheNormal.xyz, axis), 0.0) * layerCacheNormal.w;
+                }
+            }
+            incoming += throughput * layerCoverage * (layerEmission + layerReflect * layerLight);
+            if (layer == kRayContinuationLimit)
+            {
+                // Account for the surface reached by the last allowed segment without
+                // inserting a transparent interface into the opaque irradiance cache.
+                hit.valid = false;
+                hit.hit   = false;
+                extend    = false;
+                break;
+            }
+            uint crossing  = RayLayerCrossing(continues, layerCoverage, mat, hit.triangle, direction);
+            bool reflected = AdvanceRayInterface(crossing, hit.triangle.z, hit.normal, layerTrans,
+                                                 layer == 0u ? length(hit.position - path.origin.xyz) : 0.0, 1, media,
+                                                 direction, throughput, dispersive);
+            if (all(lessThanEqual(throughput, vec3(1e-4))))
+            {
+                hit.hit = false;
+                extend  = false;
+                break;
+            }
+            HardwareRayHit next = HardwareQuery(HybridTraceOrigin(hit.position, reflected ? hit.normal : -hit.normal, 0.0),
+                                                direction, 1e20, true);
+            if (next.ray.hit)
+            {
+                throughput *= RayMediumAttenuation(media.materials[media.depth], length(next.ray.position - hit.position));
+            }
+            hit    = next.ray;
+            extend = hit.hit && hit.valid && path.state.w != kTerminal;
+            if (!hit.hit)
+            {
+                if (hit.valid)
+                {
+                    skyIncoming = throughput * WorldSkyRadiance(direction);
+                }
+                break;
+            }
+        }
+#endif
         if (hit.hit && hit.valid)
         {
             vec4 cacheNormal = vec4(normal, 1.0);
 #ifdef HYBRID_FIELD_TRAVERSAL
             extend = NativeFieldMaterial(hit, reflectance, emission) && extend;
 #else
-            reflectance = WorldHitReflectance(hit, -path.ray.xyz, normal, emission, cacheNormal);
+            Material hitMaterial = LoadRayHitMaterial(hit.triangle.z);
+            reflectance          = WorldHitReflectance(hit, -direction, normal, emission, cacheNormal);
 #endif
             bool exact, usable;
             vec3 lighting =
@@ -191,17 +297,23 @@ void main()
 #endif
                 }
             }
-            incoming = emission + reflectance * lighting;
-        }
-        else if (hit.valid)
-        {
-            incoming = WorldSkyRadiance(path.ray.xyz);
+            vec3 diffTrans = vec3(0.0);
+#ifndef HYBRID_FIELD_TRAVERSAL
+            vec3 diffTransFactor = kTraceMaterialLayers ? RayHitDiffuseTransmissionFactor(hit, hitMaterial) : vec3(0);
+            if (any(greaterThan(diffTransFactor, vec3(0.0))))
+            {
+                vec3 backAxis;
+                vec3 backPower = WorldSampleLight(hit.position, -hit.normal, seed ^ 0x51a7c3u, backAxis);
+                diffTrans      = diffTransFactor * backPower * max(dot(-normal, backAxis), 0.0);
+            }
+#endif
+            incoming += throughput * (emission + reflectance * lighting + diffTrans);
         }
         if (path.state.x != kNoWorldCell)
         {
             vec3 weighted = incoming * path.ray.w;
-            WorldProject(path.state.x, path.ray.xyz, weighted * (hit.hit ? giCache.grid.z : 1.0));
-            if (WORLD_HAS_SEED && hit.hit)
+            WorldProject(path.state.x, path.ray.xyz, weighted * giCache.grid.z + skyIncoming * path.ray.w);
+            if (WORLD_HAS_SEED && any(greaterThan(weighted, vec3(0))))
             {
                 vec3 previousNormal = DecodeGBufferNormal(unpackUnorm2x16(path.state.y));
                 WorldAddRecord(path.state.x * GI_CACHE_RECORDS + WORLD_SEED_RECORD,

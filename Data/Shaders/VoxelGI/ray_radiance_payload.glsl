@@ -8,9 +8,11 @@ struct HybridRadiancePayload
     vec3 position;
     vec3 normal;
     vec3 radiance;
+    vec3 continuationTransmittance;
     uint material;
     uint seed;
     uint skipNormalMap;
+    uint continuation;
 #ifdef HYBRID_COUNT_RAYS
     uvec4 breakdown;
     uvec4 rays;

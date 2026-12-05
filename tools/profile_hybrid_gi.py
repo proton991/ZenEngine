@@ -244,7 +244,7 @@ def main():
     actual = actual_state(log)
     gi_settings = setup['rendering']['gi']['cone']
     divisor = (1 if gi_settings.get('referenceSamples', 0) or actual['gather'] == 'screen_probes'
-               else gi_settings.get('pixelResolutionDivisor', 1))
+               else gi_settings.get('pixelResolutionDivisor', 2))
     assert (actual['gi_width'], actual['gi_height']) == ((args.width + divisor - 1) // divisor,
                                                        (args.height + divisor - 1) // divisor), \
         'Active GI extent differs from the requested resolution; inspect field preparation and fallback logs'

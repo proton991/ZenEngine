@@ -86,38 +86,27 @@ vec2 RaySurfaceUV(uvec4 triangle, vec3 weights, int set)
     return RaySurfaceUV(RayVertexIndices(triangle), weights, set);
 }
 
-// Only mask and blend geometry is non-opaque in the BLAS. Both faces of single-sided
-// surfaces block: raster back-face culling is view-dependent, and ignoring back
-// faces would admit sky into closed single-sided shells.
+#include "scene_ray_transmittance.glsl"
+
+// Closest-hit surface candidate acceptance (mask skips alpha < cutoff, blend skips alpha <= 0,
+// transmissive and opaque hits are accepted so hit shading can evaluate reflection + continuation).
 bool RayCandidateAccepted(uvec4 triangle, vec2 barycentric)
 {
     Material material = materialData[triangle.z];
     bool     accepted = true;
     if (material.surfaceProperties.y != 0.0)
     {
-        vec3  weights            = vec3(1.0 - barycentric.x - barycentric.y, barycentric);
-        uvec3 vertexIndices      = RayVertexIndices(triangle);
-        bool  specularGlossiness = material.surfaceProperties.w > 0.5;
-        uint  set = uint(max(specularGlossiness ? int(material.featureTextures[2].properties.y) : material.bcTexSet, 0));
-        vec2  uv  = RaySurfaceUV(vertexIndices, weights, int(set));
-        // Affine interpolation preserves a constant alpha exactly at the cutoff.
-        // A weighted sum can round .5 below the threshold in one shader stage.
-        float alphaA = vertices[vertexIndices.x].color.a;
-        float alpha  = alphaA + (vertices[vertexIndices.y].color.a - alphaA) * barycentric.x
-                     + (vertices[vertexIndices.z].color.a - alphaA) * barycentric.y;
-        // Ray hits have neither the current fragment's interpolated UVs nor its derivatives.
-        // Always apply the hit's transform and level-zero alpha, including in fragment shaders.
-        TextureTransform transform = specularGlossiness ? material.featureTextures[2].transform : material.textureTransforms[0];
-        int  textureIndex          = specularGlossiness ? int(material.featureTextures[2].properties.x) : material.bcTexIndex;
-        vec2 transformed           = vec2(dot(transform.row0.xyz, vec3(uv, 1)), dot(transform.row1.xyz, vec3(uv, 1)));
-        alpha *= specularGlossiness ? material.diffuseFactor.a : material.baseColorFactor.a;
-        if (textureIndex >= 0)
+        uvec3 vertexIndices = RayVertexIndices(triangle);
+        vec4  albedo        = RaySampleBaseAlbedo(material, vertexIndices, barycentric);
+        if (material.surfaceProperties.y == 1.0)
         {
-            alpha *= MaterialBindingTextureLod0(textureIndex, transform, material.textureSampling.xy, transformed).a;
+            accepted = albedo.a >= material.surfaceProperties.x;
         }
-        accepted = MaterialOccludes(material, alpha);
+        else
+        {
+            accepted = albedo.a > 0.0;
+        }
     }
-    // Transmission remains an opaque blocker under the query lighting contract.
     return accepted;
 }
 

@@ -1,0 +1,824 @@
+{
+  "version": 1,
+  "packagePath": "Cache/SceneAssets/NewSponza_Main_glTF_003/glass-lamps.zenasset",
+  "sourcePath": "Cache/SceneAssets/NewSponza_Main_glTF_003/NewSponza_GlassLamps.gltf",
+  "processingProfile": "reference",
+  "engineConfiguration": "async_compute=off\ncamera_position=0.55,-0.15,0\ndefault_model=Sponza\ndefault_model_path=Cache/SceneAssets/NewSponza_Main_glTF_003/NewSponza_GlassLamps.gltf\ndynamic_light.angular_speed_degrees=45\ndynamic_light.enabled=false\ndynamic_light.index=4\ndynamic_light.orbit_center=0,1,0\ndynamic_light.orbit_radius=1\ndynamic_voxel_gi_memory_budget_mb=6144\ndynamic_voxel_gi_query_backend=voxel_dda\nenvironment_intensity=1.0\nenvironment_lighting=true\nenvironment_rotation_degrees=0.0\nenvironment_texture=papermill.ktx\nimported_lights_replace_environment=true\nlight.0.color=1,1,1\nlight.0.intensity=5\nlight.0.position=-0.55,-0.25,-0.13\nlight.0.range=1000\nlight.0.type=point\nlight.1.color=1,1,1\nlight.1.intensity=5\nlight.1.position=0.55,-0.25,-0.13\nlight.1.range=1000\nlight.1.type=point\nlight.2.color=1,1,1\nlight.2.intensity=5\nlight.2.position=-0.55,-0.25,0.13\nlight.2.range=1000\nlight.2.type=point\nlight.3.color=1,1,1\nlight.3.intensity=5\nlight.3.position=0.55,-0.25,0.13\nlight.3.range=1000\nlight.3.type=point\nlight.4.casts_shadows=true\nlight.4.color=0.2,0.4,1.0\nlight.4.enabled=true\nlight.4.intensity=2\nlight.4.position=1,1,0\nlight.4.range=4\nlight.4.type=point\nlight_count=5\nlight_markers.enabled=false\nlight_markers.size=0.03\nscene_lighting_override=false\nskybox_visible=true\nvoxel_gi_backend=compute\nvoxel_gi_cone_angle_degrees=60.0\nvoxel_gi_cone_count=6\nvoxel_gi_field_resolution=64\nvoxel_gi_gather=probes\nvoxel_gi_indirect_intensity=1.0\nvoxel_gi_max_distance_grid_lengths=1.7321\nvoxel_gi_max_steps=128\nvoxel_gi_method=auto\nvoxel_gi_normal_bias_voxels=1.5\nvoxel_gi_probe_spacing=16\nvoxel_gi_rt_shadows=false\nvoxel_gi_shadow_enabled=true\nvoxel_gi_step_scale=1.0\nvoxel_resolution=128\nvoxelizer=comp\n",
+  "configurationDirectory": "Data",
+  "defaultEnvironment": "Data/Textures/Environments/kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+  "rendering": {
+    "scenePath": "Cache/SceneAssets/NewSponza_Main_glTF_003/NewSponza_GlassLamps.gltf",
+    "normalizationCenter": [
+      1.8778648,
+      8.813047,
+      2.4809227
+    ],
+    "normalizationScale": 0.027588582,
+    "algorithm": 1,
+    "lights": [
+      {
+        "id": 1,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.0632031,
+            -0.1854877,
+            -0.4487836
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            0.9999999,
+            0.9999998,
+            1
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 2,
+        "origin": 0,
+        "light": {
+          "type": 0,
+          "position": [
+            -0.6506139,
+            0.9546006,
+            -0.2381117
+          ],
+          "direction": [
+            0.5505701,
+            -0.82812023,
+            0.10530674
+          ],
+          "color": [
+            0.9999999,
+            0.9999998,
+            1
+          ],
+          "intensity": 1,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 3,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.37910265,
+            -0.15276358,
+            -0.09375586
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 1.0,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 4,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.22474949,
+            -0.1280567,
+            -0.2006219
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 5,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.117636725,
+            -0.1280567,
+            -0.20104429
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 6,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.008710094,
+            -0.1280567,
+            -0.20104429
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 7,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.10283122,
+            -0.1280567,
+            -0.20104429
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 8,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.21536915,
+            -0.1280567,
+            -0.20104429
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 9,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.32285774,
+            -0.1280567,
+            -0.20104429
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 10,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.22474949,
+            -0.1280567,
+            0.062807016
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 11,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.117636725,
+            -0.1280567,
+            0.062384628
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 12,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.008710094,
+            -0.1280567,
+            0.062384628
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 13,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.10283122,
+            -0.1280567,
+            0.062384628
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 14,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.21536915,
+            -0.1280567,
+            0.062384628
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 15,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.32285774,
+            -0.1280567,
+            0.062384628
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 16,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.21315601,
+            0.013026923,
+            0.06025655
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 17,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.32123625,
+            0.013026923,
+            0.062384628
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 18,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.007825032,
+            0.013026923,
+            0.06025655
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 19,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.2261547,
+            0.013026923,
+            0.06193336
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 20,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.2261547,
+            0.013026923,
+            -0.19885936
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 21,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            0.005955171,
+            0.013026923,
+            -0.19684422
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 22,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.213136,
+            0.013026923,
+            -0.19709447
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.5400035,
+            0.19148737
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 23,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.32082677,
+            0.013026923,
+            -0.19892722
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      },
+      {
+        "id": 24,
+        "origin": 0,
+        "light": {
+          "type": 1,
+          "position": [
+            -0.4267363,
+            -0.13643253,
+            -0.066626556
+          ],
+          "direction": [
+            0,
+            0,
+            -1
+          ],
+          "color": [
+            1,
+            0.45601436,
+            0.11401355
+          ],
+          "intensity": 0.00076112984,
+          "range": 0,
+          "innerAngleDegrees": 0,
+          "outerAngleDegrees": 45,
+          "enabled": true,
+          "castsShadows": true
+        }
+      }
+    ],
+    "cameraLight": {
+      "enabled": false,
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "intensity": 0.0025,
+      "range": 0.12,
+      "radius": 0.005,
+      "followDistance": 0.08,
+      "followCamera": true,
+      "position": [
+        0,
+        0,
+        0
+      ]
+    },
+    "environment": {
+      "texturePath": "Data/Textures/Environments/kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+      "intensity": 1,
+      "rotationDegrees": 0,
+      "lighting": true,
+      "skybox": true
+    },
+    "gi": {
+      "resolution": 128,
+      "cone": {
+        "rayProvider": 2,
+        "samples": 4,
+        "accelerationStructureBudgetMB": 0,
+        "referenceSamples": 0,
+        "historyFrames": 32,
+        "temporal": true,
+        "filter": true,
+        "indirectDiffuse": true,
+        "specularOcclusion": true,
+        "reflections": 2,
+        "fieldResolution": 64,
+        "indirectIntensity": 1,
+        "normalBiasVoxels": 1.5,
+        "shadows": true,
+        "rtShadows": true,
+        "analyticLighting": true,
+        "environmentLighting": true,
+        "emissiveLighting": true,
+        "restirGI": true,
+        "restirSpatial": true,
+        "restirSpecular": true,
+        "pixelResolutionDivisor": 2,
+        "rayTracingPipeline": true,
+        "referenceTileStride": 1,
+        "worldRadianceCache": true,
+        "nativeProbeBenchmark": false,
+        "radianceCache": false,
+        "localHistoryResponse": true,
+        "samplingPhase": 0,
+        "screenProbeGI": true,
+        "anchoredProbeHistoryFrames": 32,
+        "anchoredJunctionPlaneDiagnostic": false,
+        "anchoredJunctionStart": [
+          0.37029768,
+          -0.26108878,
+          -0.0284117
+        ],
+        "anchoredJunctionEnd": [
+          0.43926913,
+          -0.26108878,
+          -0.0284117
+        ]
+      },
+      "asyncCompute": 0,
+      "averagedReflectance": false,
+      "reflectanceBudgetBytes": 0,
+      "shadowMapResolution": 1024,
+      "optimal": true
+    },
+    "debug": {
+      "output": 0,
+      "linearDepth": true,
+      "minimum": 0,
+      "maximum": 10,
+      "lightId": 1,
+      "face": 0,
+      "axis": 2,
+      "slice": 0,
+      "mip": 0
+    },
+    "lightMarkers": false,
+    "lightMarkerSize": 0.03,
+    "normalMaps": true,
+    "includeLampShadesInGI": true
+  },
+  "camera": {
+    "eye": [
+      0.4037702,
+      -0.21846089,
+      -0.10675156
+    ],
+    "target": [
+      -0.8900527,
+      -0.45141402,
+      -0.1589253
+    ],
+    "sceneScale": 1.3156621,
+    "aspect": 1.7777777777777777,
+    "verticalFovDegrees": 70,
+    "nearPlane": 0.0027588582000000004,
+    "farPlane": 275.88582,
+    "orthographic": false
+  },
+  "run": {
+    "windowWidth": 3840,
+    "windowHeight": 2160,
+    "renderWidth": 3840,
+    "renderHeight": 2160,
+    "fullscreen": true,
+    "followWindow": false,
+    "vsync": false,
+    "presentMode": 0,
+    "rhiMode": 1,
+    "validation": false,
+    "gpuTimings": false,
+    "cameraMoveSpeed": 1,
+    "framesInFlight": 2,
+    "workerThreads": 8,
+    "shadowDepthBias": 1.25,
+    "shadowSlopeBias": 1.75
+  },
+  "animationEnabled": false,
+  "animationClip": 0,
+  "animationLoop": true
+}

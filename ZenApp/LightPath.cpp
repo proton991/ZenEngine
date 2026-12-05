@@ -21,6 +21,74 @@ bool ReadNumber(simdjson::dom::element entry, const char* field, float& value)
     return valid;
 }
 
+bool ReadOptionalNumber(simdjson::dom::element entry,
+                        const char*            field,
+                        float                  minimum,
+                        float                  maximum,
+                        float&                 value,
+                        bool&                  present)
+{
+    double                     number = 0;
+    const simdjson::error_code status = entry[field].get_double().get(number);
+    bool                       valid  = status == simdjson::NO_SUCH_FIELD;
+    if (status == simdjson::SUCCESS && std::isfinite(number) && number >= minimum && number <= maximum)
+    {
+        value   = static_cast<float>(number);
+        present = true;
+        valid   = true;
+    }
+    return valid;
+}
+
+bool ReadOptionalDirection(simdjson::dom::element entry, const char* field, Vec3& direction, bool& present)
+{
+    simdjson::dom::element     element;
+    const simdjson::error_code status = entry[field].get(element);
+    bool                       valid  = status == simdjson::NO_SUCH_FIELD;
+    if (status == simdjson::SUCCESS)
+    {
+        Vec3        candidate(0);
+        const bool  parsed = ReadJsonVector(entry, field, candidate);
+        const float length = parsed ? glm::length(candidate) : 0.0f;
+        if (parsed && std::isfinite(length) && length > 1e-6f)
+        {
+            direction = candidate / length;
+            present   = true;
+            valid     = true;
+        }
+    }
+    return valid;
+}
+
+bool ReadOptionalAlphaMode(simdjson::dom::element entry, const char* field, uint32_t& mode, bool& present)
+{
+    std::string_view           text;
+    const simdjson::error_code status = entry[field].get_string().get(text);
+    bool                       valid  = status == simdjson::NO_SUCH_FIELD;
+    if (status == simdjson::SUCCESS)
+    {
+        if (text == "opaque" || text == "OPAQUE")
+        {
+            mode    = 0u;
+            present = true;
+            valid   = true;
+        }
+        else if (text == "mask" || text == "MASK")
+        {
+            mode    = 1u;
+            present = true;
+            valid   = true;
+        }
+        else if (text == "blend" || text == "BLEND")
+        {
+            mode    = 2u;
+            present = true;
+            valid   = true;
+        }
+    }
+    return valid;
+}
+
 bool ReadTarget(simdjson::dom::element document, LightPath& candidate)
 {
     std::string_view           name;
@@ -74,7 +142,8 @@ bool ReadPose(simdjson::dom::element entry, PathTarget target, LightPathKey& key
         case PathTarget::Light:
             valid = ReadJsonVector(entry, "position", key.position) && ReadJsonVector(entry, "color", key.color)
                  && ReadNumber(entry, "intensity", key.intensity) && key.intensity >= 0
-                 && glm::all(glm::greaterThanEqual(key.color, Vec3(0))) && !entry["enabled"].get_bool().get(key.enabled);
+                 && glm::all(glm::greaterThanEqual(key.color, Vec3(0))) && !entry["enabled"].get_bool().get(key.enabled)
+                 && ReadOptionalDirection(entry, "direction", key.direction, key.hasDirection);
             break;
         case PathTarget::Environment:
             valid = ReadNumber(entry, "intensity", key.intensity) && key.intensity >= 0
@@ -83,7 +152,14 @@ bool ReadPose(simdjson::dom::element entry, PathTarget target, LightPathKey& key
         case PathTarget::Material:
             valid = ReadJsonVector(entry, "color", key.color) && ReadJsonVector(entry, "emission", key.emission)
                  && glm::all(glm::greaterThanEqual(key.color, Vec3(0))) && glm::all(glm::lessThanEqual(key.color, Vec3(1)))
-                 && glm::all(glm::greaterThanEqual(key.emission, Vec3(0)));
+                 && glm::all(glm::greaterThanEqual(key.emission, Vec3(0)))
+                 && ReadOptionalNumber(entry, "alpha", 0.0f, 1.0f, key.alpha, key.hasAlpha)
+                 && ReadOptionalAlphaMode(entry, "alphaMode", key.alphaMode, key.hasAlphaMode)
+                 && ReadOptionalNumber(entry, "alphaCutoff", 0.0f, std::numeric_limits<float>::max(), key.alphaCutoff,
+                                       key.hasAlphaCutoff)
+                 && ReadOptionalNumber(entry, "transmission", 0.0f, 1.0f, key.transmission, key.hasTransmission)
+                 && ReadOptionalNumber(entry, "diffuseTransmission", 0.0f, 1.0f, key.diffuseTransmission,
+                                       key.hasDiffuseTransmission);
             break;
         case PathTarget::Animation: valid = ReadNumber(entry, "seconds", key.seconds) && key.seconds >= 0; break;
     }

@@ -241,7 +241,9 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     });
     const bool   hardware = voxelGI.UsesRayTracingPipeline();
     const bool   wave     = m_device->GetGPUInfo().supportComputeSubgroupReduction;
-    const NameID shadeProgram(fmt::format("WorldCacheShade{}{}{}SP", hardware ? "" : "Field", wave ? "Wave" : "", bits));
+    const NameID shadeProgram(fmt::format("WorldCacheShade{}{}{}SP",
+                                          hardware ? RayTransmissionShaderSuffix(scene.GetRayTransmissionMode()) : "Field",
+                                          wave ? "Wave" : "", bits));
     for (uint32_t bounce = 0; bounce <= 3; ++bounce)
     {
         if (hardware)

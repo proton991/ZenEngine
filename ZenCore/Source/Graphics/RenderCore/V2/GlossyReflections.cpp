@@ -174,7 +174,14 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
     RenderGraph&           graph     = *m_device->GetCurrentFrameRDG();
     RDGResourceManager&    resources = *graph.GetResourceManager();
     const VoxelGISettings& settings  = voxelGI.GetSettings();
-    m_uniforms.extent                = glm::uvec4(m_extent, m_valid && !reset ? 1u : 0u, 0u);
+    m_sceneRevision[m_current] =
+        scene.GetGeometryRevision() + scene.GetSurfaceRevision() + scene.GetLightingRevision() + scene.GetEnvironmentRevision();
+    uint32_t historyState = 0u;
+    if (m_valid && !reset)
+    {
+        historyState = m_sceneRevision[m_current] == m_sceneRevision[1u - m_current] ? 1u : 2u;
+    }
+    m_uniforms.extent  = glm::uvec4(m_extent, historyState, 0u);
     m_uniforms.control = Vec4(settings.temporal ? 1 : 0, settings.filter ? 1 : 0, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), .08f);
     RDGBufferDesc desc;
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
@@ -193,7 +200,7 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
     Bind(temporal, receiver, sampler, scene);
     temporal.BindStorageBuffer("GlossyRaw", raw);
     Dispatch(std::move(temporal), m_extent);
-    // The history keeps a constant window (glossy_reflection_temporal.comp); a neighbourhood clamp bounds its lag.
+    // Bound lag on rough reflections. A sharp reflection retains the edges of its reflected scene.
     if (settings.temporal)
     {
         RDGComputePassDesc clamp;

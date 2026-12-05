@@ -12,13 +12,44 @@
 #include "Graphics/Shared/EnvironmentSampling.h"
 #include "Graphics/Shared/ScreenProbeGI.h"
 #include "screen_probe_source_lights.glsl"
-#ifdef SCREEN_PROBE_SOURCES_COARSE
-layout(set = 1, binding = 130, r32ui) uniform writeonly uimage2D coarseSourceVisibility;
+#ifdef SCREEN_PROBE_BINARY_SOURCES
+#    define SOURCE_FORMAT r32ui
 #else
-layout(set = 1, binding = 129, r32ui) uniform writeonly uimage2D probeSourceVisibility;
+#    define SOURCE_FORMAT rgba32ui
+#endif
+#ifdef SCREEN_PROBE_SOURCES_COARSE
+layout(set = 1, binding = 130, SOURCE_FORMAT) uniform writeonly uimage2D coarseSourceVisibility;
+#else
+layout(set = 1, binding = 129, SOURCE_FORMAT) uniform writeonly uimage2D probeSourceVisibility;
 layout(set = 1, binding = 130) uniform usampler2D coarseSourceVisibility;
 #endif
+#include "screen_probe_source_packing.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
+// Per-source 32-bit packing (one channel per compact sky source 0..3):
+//   0u           : exact binary occluded (0)
+//   0xffffffffu  : exact binary unobstructed (1)
+//   otherwise    : packUnorm4x8(vec4(rgbTransmittance, 0.5)) (fractional/chromatic)
+uint PackSourceTransmittance(vec3 transmittance)
+{
+    uint packed = 0u;
+    if (all(greaterThanEqual(transmittance, vec3(1.0))))
+    {
+        packed = 0xffffffffu;
+    }
+    else if (any(greaterThan(transmittance, vec3(0.0))))
+    {
+        packed = packUnorm4x8(vec4(clamp(transmittance, vec3(0.0), vec3(1.0)), 0.5));
+        if (packed == 0u)
+        {
+            packed = 0x80000000u;
+        }
+    }
+    return packed;
+}
+bool SourcePackingIsBinary(uint packed)
+{
+    return packed == 0u || packed == 0xffffffffu;
+}
 // Bits of the sources above the receiver's geometric horizon.
 uint SourceCandidates(vec3 geometric)
 {
@@ -33,53 +64,117 @@ uint SourceCandidates(vec3 geometric)
     }
     return candidates;
 }
-// Bits of the candidate sources the receiver sees.
-uint TraceSources(vec3 position, vec3 geometric, uint candidates)
+// Packed RGB transmittance of each candidate source the receiver sees.
+uvec4 TraceSources(vec3 position, vec3 geometric, uint candidates)
 {
-    uint visible = 0u;
-    vec3 origin  = HybridTraceOrigin(position, geometric, 0.0);
+    uvec4 visible = uvec4(0u);
+    vec3  origin  = HybridTraceOrigin(position, geometric, 0.0);
     while (candidates != 0u)
     {
-        int source  = findLSB(candidates);
-        candidates &= candidates - 1u;
-        if (!HardwareOccluded(origin, sourceLights[2 * source].xyz, 1e20))
-        {
-            visible |= 1u << uint(source);
-        }
+        int source       = findLSB(candidates);
+        candidates      &= candidates - 1u;
+        vec3 trans       = HardwareRayTransmittance(origin, sourceLights[2 * source].xyz, 1e20);
+        visible[source]  = PackSourceTransmittance(trans);
     }
     return visible;
 }
 #ifndef SCREEN_PROBE_SOURCES_COARSE
-// Reuse the visibility of the surrounding coarse samples where all of them lie on this surface and agree.
-// Only the four samples around the pixel bracket it: a shadow edge crossing it must separate them. With fewer,
-// an edge between the pixel and its samples goes unseen, and the strip under a ledge, whose upper samples land
-// on the ledge, copied the wall samples below it in eight-pixel blocks.
-uint RefinedSourceVisibility(ivec2 pixel, vec3 position, vec3 geometric, uint candidates)
+// Reuse the visibility of the surrounding coarse samples only where all four lie on this surface,
+// agree, and are exact binary (0 or 1). Any fractional/transmissive coarse tap forces per-pixel tracing.
+uvec4 RefinedSourceVisibility(ivec2 pixel, vec3 position, vec3 geometric, uint candidates)
 {
     const int stride     = int(ZEN_SCREEN_PROBE_SOURCE_STRIDE);
-    uint      allVisible = 0xffffffffu, anyVisible = 0u;
-    bool      support  = true;
-    uint      identity = texelFetch(receiverSurface, pixel, 0).g;
-    ivec2     base     = ivec2(floor((vec2(pixel) - float(stride / 2)) / float(stride)));
-    bool      exact    = all(equal(pixel % stride, ivec2(stride / 2)));
+    uvec4     firstBits  = uvec4(0u);
+    uint      agreeMask  = 0xffffffffu;
+    uint      binaryMask = 0xffffffffu;
+    bool      support    = true;
+    uint      identity   = texelFetch(receiverSurface, pixel, 0).g;
+    ivec2     base       = ivec2(floor((vec2(pixel) - float(stride / 2)) / float(stride)));
+    bool      exact      = all(equal(pixel % stride, ivec2(stride / 2)));
     for (uint tap = 0u; tap < (exact ? 1u : 4u); ++tap)
     {
-        ivec2 coarse       = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), textureSize(coarseSourceVisibility, 0) - 1);
-        ivec2 samplePixel  = min(coarse * stride + stride / 2, textureSize(receiverDepth, 0) - 1);
-        vec3  other        = HybridGeometricNormal(samplePixel);
-        vec3  delta        = HybridPosition(samplePixel) - position;
-        float limit        = max(1e-6, length(delta) * .02);
-        bool  coplanar     = texelFetch(receiverSurface, samplePixel, 0).g == identity
-                          && texelFetch(receiverDepth, samplePixel, 0).r < 1.0 && dot(geometric, other) > .995
-                          && max(abs(dot(delta, geometric)), abs(dot(delta, other))) <= limit;
-        uint  bits         = texelFetch(coarseSourceVisibility, coarse, 0).r;
-        allVisible        &= bits;
-        anyVisible        |= bits;
-        support            = support && coplanar;
+        ivec2 coarse      = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), textureSize(coarseSourceVisibility, 0) - 1);
+        ivec2 samplePixel = min(coarse * stride + stride / 2, textureSize(receiverDepth, 0) - 1);
+        vec3  other       = HybridGeometricNormal(samplePixel);
+        vec3  delta       = HybridPosition(samplePixel) - position;
+        float limit       = max(1e-6, length(delta) * .02);
+        bool  coplanar    = texelFetch(receiverSurface, samplePixel, 0).g == identity
+                         && texelFetch(receiverDepth, samplePixel, 0).r < 1.0 && dot(geometric, other) > .995
+                         && max(abs(dot(delta, geometric)), abs(dot(delta, other))) <= limit;
+        uvec4 bits        = SourceVisibilityChannels(texelFetch(coarseSourceVisibility, coarse, 0));
+        if (tap == 0u)
+        {
+            firstBits = bits;
+        }
+        for (uint s = 0u; s < ZEN_ENVIRONMENT_MAX_SOURCES; ++s)
+        {
+            if (bits[s] != firstBits[s])
+            {
+                agreeMask &= ~(1u << s);
+            }
+            if (!SourcePackingIsBinary(bits[s]))
+            {
+                binaryMask &= ~(1u << s);
+            }
+        }
+        support = support && coplanar;
     }
-    // Trace the sources whose samples disagree, or every candidate where a sample lies on another surface.
-    uint pending = support ? candidates & (allVisible ^ anyVisible) : candidates;
-    uint reused  = support ? allVisible & candidates & ~pending : 0u;
-    return reused | TraceSources(position, geometric, pending);
+    uint  reusable = support ? (candidates & agreeMask & binaryMask) : 0u;
+    uint  pending  = candidates & ~reusable;
+    uvec4 traced   = TraceSources(position, geometric, pending);
+    uvec4 result   = uvec4(0u);
+    for (uint s = 0u; s < ZEN_ENVIRONMENT_MAX_SOURCES; ++s)
+    {
+        uint bit  = 1u << s;
+        result[s] = (reusable & bit) != 0u ? firstBits[s] : traced[s];
+    }
+    return result;
+}
+#endif
+
+uvec4 SourceStorageValue(uvec4 channels)
+{
+#ifdef SCREEN_PROBE_BINARY_SOURCES
+    return uvec4((channels.x & 1u) | (channels.y & 2u) | (channels.z & 4u) | (channels.w & 8u), 0, 0, 0);
+#else
+    return channels;
+#endif
+}
+#ifdef SCREEN_PROBE_SOURCES_COARSE
+// Geometric source visibility at the center of every eighth pixel in each direction.
+void main()
+{
+    ivec2 coarse = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(coarse, imageSize(coarseSourceVisibility))))
+    {
+        ivec2 pixel   = min(coarse * int(ZEN_SCREEN_PROBE_SOURCE_STRIDE) + int(ZEN_SCREEN_PROBE_SOURCE_STRIDE / 2),
+                            textureSize(receiverDepth, 0) - 1);
+        uvec4 visible = uvec4(0u);
+        if (texelFetch(receiverDepth, pixel, 0).r < 1.0)
+        {
+            vec3 geometric = HybridGeometricNormal(pixel);
+            visible        = TraceSources(HybridPosition(pixel), geometric, SourceCandidates(geometric));
+        }
+        imageStore(coarseSourceVisibility, coarse, SourceStorageValue(visible));
+    }
+}
+#else
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (HybridInView(pixel))
+    {
+        uvec4 visible = uvec4(0u);
+        if (texelFetch(receiverDepth, pixel, 0).r < 1.0)
+        {
+            vec3 geometric  = HybridGeometricNormal(pixel);
+            uint candidates = SourceCandidates(geometric);
+            if (candidates != 0u)
+            {
+                visible = RefinedSourceVisibility(pixel, HybridPosition(pixel), geometric, candidates);
+            }
+        }
+        imageStore(probeSourceVisibility, pixel, SourceStorageValue(visible));
+    }
 }
 #endif

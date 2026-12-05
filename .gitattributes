@@ -21,6 +21,8 @@
 *.jpg binary
 *.ktx binary
 *.ktx2 binary
+*.mp4 binary
+*.npz binary
 *.otf binary
 *.pdf binary
 *.png binary

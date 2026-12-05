@@ -661,6 +661,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularFilterSP", "VoxelGI/screen_probe_specular_filter.comp.spv"));
     StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "WorldCacheDisplaySP", "SceneRenderer/deferred.vert.spv",
                                             "SceneRenderer/debug_world_cache.frag.spv"));
+    const HashMap<uint32_t, RHIShaderSpecializationValue> binaryBlockers{{8u, false}, {9u, false}};
+    const HashMap<uint32_t, RHIShaderSpecializationValue> thinBlockers{{9u, false}};
     for (uint32_t bits : {32u, 64u})
     {
         if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)
@@ -700,6 +702,13 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                     const std::string file = fmt::format("VoxelGI/world_cache_shade{}{}{}.comp.spv", field ? "_field" : "",
                                                          wave ? "_wave" : "", bits);
                     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, program, file.c_str()));
+                    if (!field)
+                    {
+                        const NameID binaryProgram(fmt::format("WorldCacheShadeBinary{}{}SP", wave ? "Wave" : "", bits));
+                        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, binaryProgram, file.c_str(), binaryBlockers));
+                        const NameID thinProgram(fmt::format("WorldCacheShadeThin{}{}SP", wave ? "Wave" : "", bits));
+                        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, thinProgram, file, thinBlockers));
+                    }
                 }
             }
             StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeTraceField{}SP", bits)),
@@ -721,6 +730,10 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesCoarseSP",
                                              "VoxelGI/screen_probe_sources_coarse.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesSP", "VoxelGI/screen_probe_sources.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesBinarySP",
+                                             "VoxelGI/screen_probe_sources_binary.comp.spv", binaryBlockers));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesCoarseBinarySP",
+                                             "VoxelGI/screen_probe_sources_coarse_binary.comp.spv", binaryBlockers));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherSourcesSP",
                                              "VoxelGI/screen_probe_gather_sources.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherDiffuseSourcesSP",
@@ -754,6 +767,12 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                         pRenderDevice, NameID(fmt::format("ScreenProbe{}{}SP", splitStages[stage], bits)),
                         fmt::format("VoxelGI/screen_probe_{}{}.comp.spv", splitFiles[stage], bits).c_str()));
                 }
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHitsBinary{}SP", bits)),
+                                                     fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits),
+                                                     binaryBlockers));
+                StoreProgram(ZEN_NEW()
+                                 ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHitsThin{}SP", bits)),
+                                               fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits), thinBlockers));
                 screenModules[0].path = "VoxelGI/glossy_reflection_trace.rgen.spv";
                 screenModules[3].path = fmt::format("VoxelGI/glossy_reflection_hit{}.rchit.spv", bits);
                 StoreProgram(ZEN_NEW()

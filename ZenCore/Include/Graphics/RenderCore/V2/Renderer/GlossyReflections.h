@@ -53,6 +53,7 @@ private:
                             RDGTexture                 specular) const;
     RenderDevice* m_device;
     RHIBuffer*    m_history[2]{};
+    uint64_t      m_sceneRevision[2]{};
     RDGBuffer     m_filtered;
     glm::uvec2    m_extent{0};
     uint32_t      m_current{0};

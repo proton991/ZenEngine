@@ -159,7 +159,6 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
     optimal.resolution                      = 128;
     SetGITracing(optimal.cone, GITracing::Automatic);
     SetGIMethod(optimal.cone, kOptimalMethod);
-    optimal.cone.pixelResolutionDivisor = 1;
     SetGIDenoiser(optimal.cone, kOptimalDenoiser);
     SetGIShadows(optimal.cone, kOptimalShadows);
     settings = optimal;

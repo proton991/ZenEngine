@@ -1,0 +1,3 @@
+# Launch descriptors contain absolute package and configuration paths for this checkout.
+/*.zenrender
+/*.log

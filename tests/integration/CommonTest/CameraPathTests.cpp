@@ -107,4 +107,61 @@ TEST(LightPath, HoldsKeysAndRejectsInvalidInputWithoutPublishing)
     std::filesystem::remove(path, error);
     EXPECT_FALSE(error);
 }
+
+TEST(LightPath, ParsesOptionalLightDirectionAndMaterialOpacityFields)
+{
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "zen-scene-path-material-test.json";
+    {
+        std::ofstream file(path);
+        file << R"({"target":"light","lightId":4,"keys":[)"
+                R"({"frame":1,"position":[0,2,0],"color":[1,0.5,0.25],"intensity":3,"enabled":true,"direction":[0,-3,4]},)"
+                R"({"frame":5,"position":[0,2,0],"color":[1,1,1],"intensity":1,"enabled":false}]})";
+    }
+    LightPath   result;
+    std::string error;
+    ASSERT_TRUE(ReadLightPath(path.string(), result, error)) << error;
+    EXPECT_EQ(result.target, PathTarget::Light);
+    EXPECT_TRUE(LightPathPose(result, 1).hasDirection);
+    EXPECT_NEAR(LightPathPose(result, 1).direction.x, 0.0f, 1e-5f);
+    EXPECT_NEAR(LightPathPose(result, 1).direction.y, -0.6f, 1e-5f);
+    EXPECT_NEAR(LightPathPose(result, 1).direction.z, 0.8f, 1e-5f);
+    EXPECT_FALSE(LightPathPose(result, 5).hasDirection);
+
+    {
+        std::ofstream file(path);
+        file << R"({"target":"material","index":2,"keys":[)"
+                R"({"frame":1,"color":[1,1,1],"emission":[0,0,0],"alpha":0.35,"alphaMode":"blend","alphaCutoff":0.4,)"
+                R"("transmission":0.9,"diffuseTransmission":0.2}]})";
+    }
+    ASSERT_TRUE(ReadLightPath(path.string(), result, error)) << error;
+    const LightPathKey& matKey = LightPathPose(result, 1);
+    EXPECT_TRUE(matKey.hasAlpha);
+    EXPECT_FLOAT_EQ(matKey.alpha, 0.35f);
+    EXPECT_TRUE(matKey.hasAlphaMode);
+    EXPECT_EQ(matKey.alphaMode, 2u);
+    EXPECT_TRUE(matKey.hasAlphaCutoff);
+    EXPECT_FLOAT_EQ(matKey.alphaCutoff, 0.4f);
+    EXPECT_TRUE(matKey.hasTransmission);
+    EXPECT_FLOAT_EQ(matKey.transmission, 0.9f);
+    EXPECT_TRUE(matKey.hasDiffuseTransmission);
+    EXPECT_FLOAT_EQ(matKey.diffuseTransmission, 0.2f);
+
+    const char* invalidDocs[] = {
+        R"({"target":"light","lightId":4,"keys":[{"frame":1,"position":[0,0,0],"color":[1,1,1],"intensity":1,"enabled":true,"direction":[0,0,0]}]})",
+        R"({"target":"material","index":0,"keys":[{"frame":1,"color":[1,1,1],"emission":[0,0,0],"alpha":1.5}]})",
+        R"({"target":"material","index":0,"keys":[{"frame":1,"color":[1,1,1],"emission":[0,0,0],"alphaMode":"invalid"}]})",
+        R"({"target":"material","index":0,"keys":[{"frame":1,"color":[1,1,1],"emission":[0,0,0],"transmission":-0.1}]})"};
+    for (size_t index = 0; index < std::size(invalidDocs); ++index)
+    {
+        SCOPED_TRACE(index);
+        std::ofstream file(path);
+        file << invalidDocs[index];
+        file.close();
+        EXPECT_FALSE(ReadLightPath(path.string(), result, error));
+        EXPECT_FALSE(error.empty());
+    }
+    std::error_code removeError;
+    std::filesystem::remove(path, removeError);
+    EXPECT_FALSE(removeError);
+}
 } // namespace

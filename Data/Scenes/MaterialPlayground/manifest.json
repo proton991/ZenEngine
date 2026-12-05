@@ -1,0 +1,512 @@
+{
+  "gltf": "Data/Scenes/MaterialPlayground/material_playground.gltf",
+  "package": "Cache/SceneAssets/MaterialPlayground/material_playground.zenasset",
+  "environment": "Data/Scenes/MaterialPlayground/playground_env.ktx",
+  "normalization": {
+    "center": [
+      0.0,
+      1.5,
+      0.3500000238418579
+    ],
+    "scale": 0.08064516377126521,
+    "extent": 12.399999618530273
+  },
+  "setups": {
+    "overview": "Data/Scenes/MaterialPlayground/playground_overview.zenrender",
+    "bench_left": "Data/Scenes/MaterialPlayground/bench_left.zenrender",
+    "bench_mid": "Data/Scenes/MaterialPlayground/bench_mid.zenrender",
+    "bench_right": "Data/Scenes/MaterialPlayground/bench_right.zenrender",
+    "lantern_receiver": "Data/Scenes/MaterialPlayground/lantern_receiver.zenrender",
+    "inside_shell": "Data/Scenes/MaterialPlayground/inside_shell.zenrender"
+  },
+  "replays": {
+    "light_lantern_toggle_move": "Data/Scenes/MaterialPlayground/replays/light_lantern_toggle_move.json",
+    "light_spot_sweep": "Data/Scenes/MaterialPlayground/replays/light_spot_sweep.json",
+    "light_dir_rotate": "Data/Scenes/MaterialPlayground/replays/light_dir_rotate.json",
+    "pane_move": "Data/Scenes/MaterialPlayground/replays/pane_move.json",
+    "material_opaque_to_glass": "Data/Scenes/MaterialPlayground/replays/material_opaque_to_glass.json",
+    "camera_orbit": "Data/Scenes/MaterialPlayground/replays/camera_orbit.json"
+  },
+  "materials": {
+    "neutral_floor": 0,
+    "white_receiver": 1,
+    "opaque_control": 2,
+    "thin_clear_glass": 3,
+    "thin_tinted_glass": 4,
+    "thin_rough_glass": 5,
+    "stack_thin_cyan": 6,
+    "stack_thin_amber": 7,
+    "closed_clear_slab": 8,
+    "closed_beer_lambert_slab": 9,
+    "alpha_mask_cutout": 10,
+    "blend_50_freestanding": 11,
+    "blend_35_freestanding": 12,
+    "resting_wall_decal": 13,
+    "onesided_card": 14,
+    "twosided_card": 15,
+    "opaque_alpha_plus_transmission": 16,
+    "diffuse_transmission_pane": 17,
+    "volume_scatter_slab": 18,
+    "scaled_volume_slab": 19,
+    "mutable_pane_mat": 20,
+    "diffuse_red_bounce": 21,
+    "metal_polished": 22,
+    "metal_rough": 23,
+    "khr_specular_dielectric": 24,
+    "pbr_specular_glossiness": 25,
+    "uv_transform_normal_ao_vcol": 26,
+    "khr_clearcoat": 27,
+    "khr_sheen": 28,
+    "khr_anisotropy": 29,
+    "khr_iridescence": 30,
+    "khr_dispersion_glass": 31,
+    "khr_retroreflection": 32,
+    "khr_unlit": 33,
+    "khr_emissive_strength": 34,
+    "closed_high_ior_glass": 35,
+    "nested_shell_outer": 36,
+    "nested_shell_inner": 37,
+    "lantern_metal_frame": 38,
+    "lantern_glass_pane": 39,
+    "lantern_emissive_bulb": 40,
+    "nearby_control_emissive": 41
+  },
+  "nodes": {
+    "neutral_floor": 0,
+    "white_receiver_wall": 1,
+    "pane_opaque_control": 2,
+    "pane_thin_clear": 3,
+    "pane_thin_tinted": 4,
+    "pane_thin_rough": 5,
+    "pane_stack_ab_front_cyan": 6,
+    "pane_stack_ab_back_amber": 7,
+    "pane_stack_ba_front_amber": 8,
+    "pane_stack_ba_back_cyan": 9,
+    "slab_closed_clear": 10,
+    "slab_closed_beer": 11,
+    "pane_tilted_grazing_70": 12,
+    "card_alpha_mask": 13,
+    "card_blend_50": 14,
+    "blocker_behind_blend_50": 15,
+    "card_blend_35_freestanding": 16,
+    "resting_coplanar_decal": 17,
+    "card_onesided": 18,
+    "card_twosided": 19,
+    "pane_opaque_alpha_trans": 20,
+    "pane_diffuse_trans": 21,
+    "slab_volume_scatter": 22,
+    "slab_non_unit_scale": 23,
+    "mutable_pane": 24,
+    "moving_glass_pane": 25,
+    "red_bounce_wall": 26,
+    "white_bleed_receiver": 27,
+    "sphere_metal_polished": 28,
+    "sphere_metal_rough": 29,
+    "sphere_khr_specular": 30,
+    "card_spec_gloss": 31,
+    "card_uv_xform_vcol": 32,
+    "sphere_clearcoat": 33,
+    "sphere_sheen": 34,
+    "sphere_anisotropy": 35,
+    "sphere_iridescence": 36,
+    "sphere_dispersion": 37,
+    "sphere_high_ior_2": 38,
+    "sphere_ior_1_5": 39,
+    "card_retroreflection": 40,
+    "card_unlit": 41,
+    "card_emissive_hdr": 42,
+    "card_material_variant": 43,
+    "nested_shell_outer": 44,
+    "nested_shell_inner": 45,
+    "nested_shell_receiver": 46,
+    "lantern_bar_-1_-1": 47,
+    "lantern_bar_-1_1": 48,
+    "lantern_bar_1_-1": 49,
+    "lantern_bar_1_1": 50,
+    "lantern_cap_top": 51,
+    "lantern_cap_bot": 52,
+    "lantern_glass_pos_x": 53,
+    "lantern_glass_neg_x": 54,
+    "lantern_glass_pos_z": 55,
+    "lantern_glass_neg_z": 56,
+    "lantern_emissive_bulb": 57,
+    "lantern_imported_point_light": 58,
+    "nearby_control_emissive": 59,
+    "lantern_receiver_wall": 60
+  },
+  "bays": {
+    "bay_unobstructed": {
+      "receiver_world": [
+        -4.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "notes": "Open unobstructed white receiver control"
+    },
+    "bay_opaque_control": {
+      "receiver_world": [
+        -3.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "Opaque transmission=0 control"
+    },
+    "bay_thin_clear": {
+      "receiver_world": [
+        -2.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.96,
+        0.96,
+        0.96
+      ],
+      "notes": "Thin clear glass (ior=1.5, thickness=0)"
+    },
+    "bay_thin_tinted": {
+      "receiver_world": [
+        -1.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.24,
+        0.816,
+        0.9119999999999999
+      ],
+      "notes": "Thin tinted glass (baseColor=(0.25,0.85,0.95), ior=1.5)"
+    },
+    "bay_thin_rough": {
+      "receiver_world": [
+        -0.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.9119999999999999,
+        0.9408,
+        0.96
+      ],
+      "notes": "Thin rough glass (roughness=0.45); straight shadow transmittance vs Mitsuba rough scatter"
+    },
+    "bay_stacked_ab": {
+      "receiver_world": [
+        0.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.27647999999999995,
+        0.5806079999999999,
+        0.18431999999999998
+      ],
+      "notes": "Stacked thin panes Cyan->Amber"
+    },
+    "bay_stacked_ba": {
+      "receiver_world": [
+        1.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.27647999999999995,
+        0.5806079999999999,
+        0.18431999999999998
+      ],
+      "notes": "Interchanged stacked thin panes Amber->Cyan (must equal AB)"
+    },
+    "bay_slab_clear": {
+      "receiver_world": [
+        2.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.9216,
+        0.9216,
+        0.9216
+      ],
+      "notes": "Closed thick clear glass slab (2 interfaces: (1-F)^2 = 0.9216)"
+    },
+    "bay_slab_beer": {
+      "receiver_world": [
+        3.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.18432,
+        0.78336,
+        0.36864
+      ],
+      "notes": "Closed Beer-Lambert slab (d=0.30m, attenuationDistance=0.30m)"
+    },
+    "bay_tilted_grazing": {
+      "receiver_world": [
+        4.5,
+        0.95,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.8416047647226579,
+        0.8416047647226579,
+        0.8416047647226579
+      ],
+      "notes": "70 deg tilted thin clear glass testing grazing Fresnel loss"
+    },
+    "bay_alpha_mask_hole": {
+      "receiver_world": [
+        -4.5,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "notes": "Alpha-mask center cutout hole (unoccluded)"
+    },
+    "bay_alpha_mask_solid": {
+      "receiver_world": [
+        -4.22,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "Alpha-mask solid border (occluded)"
+    },
+    "bay_blend_50_open": {
+      "receiver_world": [
+        -3.66,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "notes": "Freestanding blend alpha=0.5 left half"
+    },
+    "bay_blend_50_blocked": {
+      "receiver_world": [
+        -3.32,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "Opaque blocker behind blend alpha=0.5 right half"
+    },
+    "bay_blend_35_free": {
+      "receiver_world": [
+        -2.5,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.65,
+        0.65,
+        0.65
+      ],
+      "notes": "Low-alpha freestanding blend alpha=0.35 (must enter BLAS)"
+    },
+    "bay_resting_decal": {
+      "receiver_world": [
+        -1.5,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "notes": "Resting coplanar decal (alpha=0.35, 2mm off wall) must NOT darken receiver beneath it"
+    },
+    "bay_onesided": {
+      "receiver_world": [
+        -0.6799999999999999,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "Single-sided opaque back-facing card still blocks shadows"
+    },
+    "bay_twosided": {
+      "receiver_world": [
+        -0.32,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "Two-sided opaque card blocks shadows"
+    },
+    "bay_opaque_alpha_trans_left": {
+      "receiver_world": [
+        0.32,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "Opaque alpha + transmissionTexture=0 left half"
+    },
+    "bay_opaque_alpha_trans_right": {
+      "receiver_world": [
+        0.6799999999999999,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.96,
+        0.96,
+        0.96
+      ],
+      "notes": "Opaque alpha + transmissionTexture=1 right half"
+    },
+    "bay_diffuse_trans": {
+      "receiver_world": [
+        1.5,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "KHR_materials_diffuse_transmission: blocks delta direct ray, transmits via GI bounce"
+    },
+    "bay_volume_scatter": {
+      "receiver_world": [
+        2.5,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "KHR_materials_volume_scatter slab"
+    },
+    "bay_scaled_slab": {
+      "receiver_world": [
+        3.5,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.27648,
+        0.4608,
+        0.87552
+      ],
+      "notes": "Closed volume slab with node scale (2,1,1.5) -> exact world path 0.30m"
+    },
+    "bay_mutable_pane": {
+      "receiver_world": [
+        4.32,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "notes": "Starts opaque; scene-path flips to transmission=1"
+    },
+    "bay_moving_pane": {
+      "receiver_world": [
+        4.68,
+        2.05,
+        -2.0
+      ],
+      "half_extent": 0.22,
+      "analytic_transmittance": [
+        0.24,
+        0.816,
+        0.9119999999999999
+      ],
+      "notes": "Moving tinted glass pane driven by instance scene-path"
+    }
+  },
+  "lantern": {
+    "center_world": [
+      4.1,
+      0.75,
+      0.8
+    ],
+    "receiver_x": 5.5,
+    "receiver_glass_sample": [
+      5.5,
+      0.75,
+      0.8
+    ],
+    "receiver_bar_shadow_sample": [
+      5.5,
+      0.75,
+      1.69
+    ],
+    "receiver_nearby_emissive_shadow_sample": [
+      5.5,
+      0.75,
+      0.24
+    ]
+  }
+}

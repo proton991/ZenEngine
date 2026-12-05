@@ -2,20 +2,53 @@
 #define ZEN_SCENE_SHADOWS
 #include "../Common/scene_lighting.glsl"
 #if defined(PIPELINE_SHADOWS)
+#    include "../VoxelGI/hybrid_provider.glsl"
+#    include "light_occluders.glsl"
 layout(set = 4, binding = 4) uniform usampler2D receiverLightVisibility;
-float SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
+vec3 SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
 {
-    uvec4 visibility       = texelFetch(receiverLightVisibility, ivec2(gl_FragCoord.xy), 0);
-    uint  cameraVisibility = int(sceneUbo.lightInfo.x) < MAX_SCENE_LIGHTS ? visibility.y >> 31u : visibility.z;
-    return float(lightIndex == MAX_SCENE_LIGHTS ? cameraVisibility : (visibility.y >> uint(lightIndex)) & 1u);
+    uvec4 visibility = texelFetch(receiverLightVisibility, ivec2(gl_FragCoord.xy), 0);
+    bool  exact      = true;
+    bool  lit        = false;
+    if (lightIndex == MAX_SCENE_LIGHTS)
+    {
+        if (int(sceneUbo.lightInfo.x) < MAX_SCENE_LIGHTS)
+        {
+            exact = (visibility.x >> 31u) != 0u;
+            lit   = (visibility.y >> 31u) != 0u;
+        }
+        else
+        {
+            exact = visibility.z <= 1u;
+            lit   = visibility.z != 0u;
+        }
+    }
+    else
+    {
+        exact = ((visibility.x >> uint(lightIndex)) & 1u) != 0u;
+        lit   = ((visibility.y >> uint(lightIndex)) & 1u) != 0u;
+    }
+    vec3 result = vec3(0.0);
+    if (exact)
+    {
+        result = vec3(float(lit));
+    }
+    else if (lit)
+    {
+        // Fractional/chromatic transmittance signaled by (exact=0, lit=1): evaluate exact RGB transmittance.
+        SceneLight light = lightIndex == MAX_SCENE_LIGHTS ? sceneUbo.cameraLight : sceneUbo.lights[lightIndex];
+        result = CachedLightOccluded(lightIndex, position, normal, light) ? vec3(0)
+                                                                          : HardwareLightTransmittance(position, normal, light);
+    }
+    return result;
 }
 #elif defined(HARDWARE_SHADOWS)
 #    include "../VoxelGI/hybrid_provider.glsl"
 #    include "light_occluders.glsl"
-float SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
+vec3 SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
 {
     SceneLight light      = lightIndex == MAX_SCENE_LIGHTS ? sceneUbo.cameraLight : sceneUbo.lights[lightIndex];
-    float      visibility = 1.0;
+    vec3       visibility = vec3(1.0);
     if (gi.limits.z > 0.5 && (lightIndex == MAX_SCENE_LIGHTS || light.coneShadow.z > 0.0))
     {
         vec3  direction;
@@ -24,8 +57,8 @@ float SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
         if (any(greaterThan(incoming, vec3(0))))
         {
             visibility = CachedLightOccluded(lightIndex, position, normal, light)
-                           ? 0.0
-                           : HardwareLightVisibility(position, normal, light);
+                           ? vec3(0.0)
+                           : HardwareLightTransmittance(position, normal, light);
         }
     }
     return visibility;
@@ -49,7 +82,7 @@ int PointShadowFace(vec3 direction)
     return axis * 2 + (direction[axis] < 0 ? 1 : 0);
 }
 
-float SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
+vec3 SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
 {
     vec4  info       = shadows.lights[lightIndex];
     float visibility = 1.0;
@@ -146,7 +179,7 @@ float SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
             }
         }
     }
-    return visibility;
+    return vec3(visibility);
 }
 #endif
 #endif

@@ -36,6 +36,14 @@ public:
     {
         return m_structure;
     }
+    bool IsCached() const
+    {
+        return m_cached;
+    }
+    const std::string& GetCachePath() const
+    {
+        return m_cachePath;
+    }
 
 private:
     bool                              Initialize(RenderScene&                            scene,

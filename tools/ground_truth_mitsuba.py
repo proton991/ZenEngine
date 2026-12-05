@@ -47,6 +47,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_hybrid_gi import load as load_capture  # noqa: E402
 from hybrid_capture_io import read_bytes  # noqa: E402
 from environment_reference import Environment, cosine_directions, load_gltf  # noqa: E402
+from material_playground_reference import (  # noqa: E402, F401
+    analytic_thin_transmittance,
+    analytic_volume_transmittance,
+    load_gltf_material_primitives,
+    mark_light_fixtures_tight,
+    mark_resting_decals,
+    render_mitsuba_path_reference,
+    trace_straight_transmittance,
+)
 
 
 def setup_mitsuba(backend='cuda'):

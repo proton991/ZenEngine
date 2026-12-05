@@ -10,6 +10,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #else
 #    include "hybrid_provider.glsl"
 #endif
+#ifndef HYBRID_FIELD_TRAVERSAL
+layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
+#endif
+#ifndef HYBRID_FIELD_TRAVERSAL
+#    include "ray_layer_transport.glsl"
+#endif
 vec4 GlossyTraceRay(GIDenoiseGuide guide, vec3 direction, uint seed, bool mirror, out float distance)
 {
     vec4 value = vec4(0);
@@ -25,15 +31,47 @@ vec4 GlossyTraceRay(GIDenoiseGuide guide, vec3 direction, uint seed, bool mirror
 #ifdef HYBRID_FIELD_TRAVERSAL
         HybridRayResult hit      = NativeTraceRay(guide.position, guide.geometric, direction, 1e20, closest);
         vec3            radiance = hybrid.reflection.x != 0u ? NativeFieldRadiance(hit, seed) : vec3(0);
-#else
-        rayShading          = uvec3(seed, mirror ? 4u : 0u, 3u);
-        hitPayload.radiance = vec3(0);
-        HybridRayResult hit =
-            HardwareTraceRay(HybridTraceOrigin(guide.position, guide.geometric, 0.0), direction, 1e20, closest);
-        vec3 radiance = hitPayload.radiance;
-#endif
         value    = vec4(hit.hit && hybrid.reflection.x != 0u ? radiance : vec3(0), float(hit.valid && !hit.hit));
         distance = hit.hit ? length(hit.position - guide.position) : -1.0;
+#else
+        if (!closest)
+        {
+            vec3 skyT = HardwareRayTransmittance(HybridTraceOrigin(guide.position, guide.geometric, 0.0), direction, 1e20);
+            bool pureBinary = all(lessThanEqual(skyT, vec3(0.0))) || all(greaterThanEqual(skyT, vec3(1.0)));
+            if (pureBinary)
+            {
+                value = vec4(0.0, 0.0, 0.0, skyT.x);
+            }
+            else
+            {
+                float skyScale = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
+                vec3  envColor = textureLod(coneEnvironmentMap, EnvironmentDirection(direction), 0.0).rgb * skyScale;
+                value          = vec4(envColor * skyT, 0.0);
+            }
+        }
+        else
+        {
+            vec3 origin         = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
+            rayShading          = uvec3(seed, mirror ? 4u : 0u, 3u);
+            HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
+            if (hit.hit)
+            {
+                distance  = length(hit.position - guide.position);
+                value.rgb = hybrid.reflection.x != 0u ? hitPayload.radiance : vec3(0);
+                if (hybrid.reflection.x != 0u && hitPayload.continuation != 0u)
+                {
+                    vec3     primaryRadiance;
+                    RayLayer first    = ReadRayLayer(hit, direction, seed, primaryRadiance);
+                    float    skyScale = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
+                    value.rgb         = primaryRadiance + TransmittedHitRadiance(first, direction, distance, seed, skyScale);
+                }
+            }
+            else
+            {
+                value.a = float(hit.valid);
+            }
+        }
+#endif
     }
     return value;
 }

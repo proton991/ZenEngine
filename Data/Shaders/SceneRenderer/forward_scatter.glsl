@@ -81,7 +81,7 @@ void main()
                                 : singleScatter * (vec3(1.0) - singleScatter) * VolumeAttenuation(s, DiffuseVolumeThickness(s));
             vec3  mirrorL   = nl >= 0.0 ? L : reflect(L, N);
             vec3  H         = SafeNormalize(V + mirrorL, N);
-            float visibility = 1.0;
+            vec3  visibility = vec3(1.0);
 #ifdef VOXEL_GI
             visibility = SceneLightVisibility(i == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : i, inWorldPos, shadowNormal);
 #endif

@@ -50,7 +50,7 @@ uint ClassLightMask(ivec3 p, int surfaceClass, int resolution, int count)
             // of the class's surfaces.
             if (LightCacheNear(sceneUbo.lights[i], center, size)
                 || (any(greaterThan(incoming, vec3(0))) && dot(normal, direction) > -0.8
-                    && SceneLightVisibility(i, origin, normal) > 0.5))
+                    && any(greaterThan(SceneLightVisibility(i, origin, normal), vec3(0.5)))))
             {
                 mask |= 1u << uint(i);
             }
@@ -160,11 +160,11 @@ void main()
             if (cosine > 0 && any(greaterThan(incoming, vec3(0))))
             {
 #ifdef VOXEL_MESH_SHADOWS
-                float visibility = surfaceValid ? SceneLightVisibility(i == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : i,
-                                                                       position, geometricNormal)
-                                                : VoxelLightVisibility(voxelAlbedo, light, origin);
+                vec3 visibility = surfaceValid ? SceneLightVisibility(i == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : i,
+                                                                      position, geometricNormal)
+                                               : vec3(VoxelLightVisibility(voxelAlbedo, light, origin));
 #else
-                float visibility = VoxelLightVisibility(voxelAlbedo, light, origin);
+                vec3 visibility = vec3(VoxelLightVisibility(voxelAlbedo, light, origin));
 #endif
                 irradiance += incoming * cosine * visibility;
             }

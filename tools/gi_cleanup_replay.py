@@ -27,9 +27,9 @@ EXE = ROOT / 'build/x64-windows-msvc-release/bin/ZenApp.exe'
 PKG = ROOT / 'Cache/SceneAssets/NewSponza_Main_glTF_003/reference-230595704a8b173f.zenasset'
 
 SCROLL_BASE_SETUP = ROOT / 'build/checks/scroll-current-20261204-222833/full/scene.zenrender'
-SCROLL_CAM = ROOT / 'build/checks/entrance-shade-20261204-223554/camera.json'
-TURN_STAIR_CAM = ROOT / 'build/checks/anchored-wheel-return/3840-turn-full/camera.json'
-FLICKER_DIR = ROOT / 'build/checks/lamp-shade-flicker-20261205'
+STAIR_REPLAYS = ROOT / 'Doc/HybridGI/MaterialAcceptance'
+SCROLL_CAM = STAIR_REPLAYS / 'scroll-camera.json'
+TURN_STAIR_CAM = STAIR_REPLAYS / 'turn-camera.json'
 
 WS_BASE_SETUP = ROOT / 'build/checks/anchored-patch-turn/scene.zenrender'
 WS_REF_DIR = ROOT / 'build/captures/reported-floor-ws'
@@ -117,16 +117,9 @@ def record_inputs(out_dir, args, setup, **inputs):
 
 
 def load_hot_mask(motion, mode):
-    archived = load_module('archived_measure', ROOT / 'build/checks/anchored-wheel-return/measure.py')
-    src = FLICKER_DIR / ('turn1-on' if motion == 'turn' else f'{mode}-on') / 'tiles.npz'
-    with np.load(src) as tiles:
-        target = np.mean([tiles[str(f)] for f in (248, 255, 262)], axis=0)
-        roi = archived.mask(motion, *target.shape)
-        delta = (tiles['175'] + tiles['178']) / 2.0 - target
-        ref = delta[roi]
-        hot = roi.copy()
-        hot[roi] = ref >= np.percentile(ref, 98)
-    return roi, hot
+    # Freeze the original 4K stair regions and their brightest 2% from the pre-fix replay.
+    with np.load(STAIR_REPLAYS / 'stair-regions.npz') as regions:
+        return regions[motion], regions[f'{motion}_{mode}']
 
 
 def make_stair_setup(mode_name, shades_on, scale, seed, cam_path=None):
@@ -417,11 +410,11 @@ def run_sunlit_turn(out_dir, shades_on, seed, lantern_absent=False):
     return summary
 
 
-def run_dynamic_light(out_dir, mode_name, seed):
-    """Fixed stair camera with shades off, toggling stair point light (id=3) off at f=40 and back on at f=110."""
+def run_dynamic_light(out_dir, mode_name, seed, shades_on=False):
+    """Hold the stair camera and toggle light 3 off at frame 40 and back on at frame 110."""
     out_dir.mkdir(parents=True, exist_ok=True)
     m = MODES[mode_name]
-    cfg = make_stair_setup(mode_name, shades_on=False, scale=1.0, seed=seed, cam_path=SCROLL_CAM)
+    cfg = make_stair_setup(mode_name, shades_on=shades_on, scale=1.0, seed=seed, cam_path=SCROLL_CAM)
     setup = out_dir / 'scene.zenrender'
     write_json(setup, cfg)
     # Find light 3 position & color
@@ -486,9 +479,9 @@ def run_dynamic_light(out_dir, mode_name, seed):
     return result
 
 
-def run_validation(out_dir):
+def run_validation(out_dir, shades_on=False):
     out_dir.mkdir(parents=True, exist_ok=True)
-    cfg = make_stair_setup('anchored32', shades_on=False, scale=1.0, seed=0, cam_path=SCROLL_CAM)
+    cfg = make_stair_setup('anchored32', shades_on=shades_on, scale=1.0, seed=0, cam_path=SCROLL_CAM)
     setup = out_dir / 'scene.zenrender'
     write_json(setup, cfg)
     args = [
@@ -509,6 +502,7 @@ def run_validation(out_dir):
 
 
 def main():
+    global PKG, SCROLL_BASE_SETUP
     p = argparse.ArgumentParser()
     p.add_argument('--tag', required=True)
     p.add_argument('--suite', required=True, choices=('scroll', 'turn', 'ws', 'sunlit', 'dynamic', 'validation'))
@@ -516,9 +510,16 @@ def main():
     p.add_argument('--conds', default='off,matched')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--shades-on', action='store_true')
+    p.add_argument('--glass-lamps', action='store_true',
+                   help='Use the transmitting Sponza package produced by make_sponza_glass_asset.py')
     p.add_argument('--lantern-absent', action='store_true')
     p.add_argument('--no-profile', action='store_true')
     args = p.parse_args()
+    if args.glass_lamps:
+        PKG = PKG.with_name('glass-lamps.zenasset')
+        SCROLL_BASE_SETUP = PKG.parent / 'scroll.zenrender'
+        if not PKG.is_file() or not SCROLL_BASE_SETUP.is_file():
+            p.error('Generate the transmitting Sponza package and setups with tools/make_sponza_glass_asset.py first')
 
     unknown_modes = set(args.modes.split(',')) - MODES.keys()
     if unknown_modes:
@@ -548,12 +549,12 @@ def main():
               'f67=', res['image']['67'][0], 'f175=', res['image']['175'][0], flush=True)
     elif args.suite == 'dynamic':
         for mode in args.modes.split(','):
-            res = run_dynamic_light(base_out / 'dynamic' / f'{mode}-s{args.seed}', mode, args.seed)
+            res = run_dynamic_light(base_out / 'dynamic' / f'{mode}-s{args.seed}', mode, args.seed, args.shades_on)
             print(args.tag, 'dynamic', mode, 'still=', res['still_rms_on_off_end'],
                   'off_lag=', res['off_step_full_rms_by_offset'], 'on_lag=', res['on_step_full_rms_by_offset'], flush=True)
         write_suite_scores(base_out, 'dynamic', args.seed)
     elif args.suite == 'validation':
-        res = run_validation(base_out / 'validation')
+        res = run_validation(base_out / 'validation', args.shades_on)
         print(args.tag, 'validation PASS', res, flush=True)
 
 

@@ -12,7 +12,16 @@ struct RayHitMaterial
     vec4                baseColorFactor;
     vec4                emissiveFactor;
     vec4                surfaceProperties;
+    vec4                materialProperties;
+    vec4                specularColorIor;
     vec4                specularFactor;
+    vec4                clearcoatSheenSpecular;
+    vec4                sheenColorTransmission;
+    vec4                volumeIridescence;
+    vec4                attenuationColorDispersion;
+    vec4                iridescenceAnisotropy;
+    vec4                diffuseTransmissionColorFactor;
+    vec4                volumeScatterColorRetroreflection;
     uvec4               normalEncoding;
     vec4                textureSampling;
     vec4                factors;
@@ -28,7 +37,8 @@ layout(std430, set = 6, binding = 8) readonly buffer RayHitMaterials
 };
 
 // Present the existing shading fields without changing its arithmetic. The non-stream
-// program reads the original records directly; the stream program expands only used fields.
+// program reads the original records directly; the stream program expands all scalar/vector
+// extension fields and falls back to MaterialBuffer only when AO or extra feature textures exist.
 Vertex LoadRayHitVertex(uint index)
 {
     Vertex result;
@@ -48,30 +58,52 @@ Material LoadRayHitMaterial(uint index)
 {
     Material result;
 #ifdef HYBRID_HIT_STREAM
-    RayHitMaterial source       = rayHitMaterials[index];
-    result.baseColorFactor      = source.baseColorFactor;
-    result.diffuseFactor        = source.baseColorFactor;
-    result.emissiveFactor       = source.emissiveFactor;
-    result.surfaceProperties    = source.surfaceProperties;
-    result.specularGlossiness   = source.specularFactor;
-    result.normalEncoding       = source.normalEncoding;
-    result.textureSampling      = source.textureSampling;
-    result.metallicFactor       = source.factors.x;
-    result.roughnessFactor      = source.factors.y;
-    result.bcTexIndex           = int(source.textures[0].properties.x);
-    result.bcTexSet             = int(source.textures[0].properties.y);
-    result.mrTexIndex           = int(source.textures[1].properties.x);
-    result.mrTexSet             = int(source.textures[1].properties.y);
-    result.normalTexIndex       = int(source.textures[2].properties.x);
-    result.normalTexSet         = int(source.textures[2].properties.y);
-    result.emissiveTexIndex     = int(source.textures[3].properties.x);
-    result.emissiveTexSet       = int(source.textures[3].properties.y);
-    result.textureTransforms[0] = source.textures[0].transform;
-    result.textureTransforms[1] = source.textures[1].transform;
-    result.textureTransforms[2] = source.textures[2].transform;
-    result.textureTransforms[4] = source.textures[3].transform;
-    result.featureTextures[2]   = source.textures[0];
-    result.featureTextures[3]   = source.textures[1];
+    RayHitMaterial source = rayHitMaterials[index];
+    if (source.factors.z > 0.5)
+    {
+        result = materialData[index];
+    }
+    else
+    {
+        result.baseColorFactor                   = source.baseColorFactor;
+        result.diffuseFactor                     = source.baseColorFactor;
+        result.emissiveFactor                    = source.emissiveFactor;
+        result.surfaceProperties                 = source.surfaceProperties;
+        result.materialProperties                = source.materialProperties;
+        result.specularColorIor                  = source.specularColorIor;
+        result.specularGlossiness                = source.specularFactor;
+        result.clearcoatSheenSpecular            = source.clearcoatSheenSpecular;
+        result.sheenColorTransmission            = source.sheenColorTransmission;
+        result.volumeIridescence                 = source.volumeIridescence;
+        result.attenuationColorDispersion        = source.attenuationColorDispersion;
+        result.iridescenceAnisotropy             = source.iridescenceAnisotropy;
+        result.diffuseTransmissionColorFactor    = source.diffuseTransmissionColorFactor;
+        result.volumeScatterColorRetroreflection = source.volumeScatterColorRetroreflection;
+        result.normalEncoding                    = source.normalEncoding;
+        result.textureSampling                   = source.textureSampling;
+        result.metallicFactor                    = source.factors.x;
+        result.roughnessFactor                   = source.factors.y;
+        result.bcTexIndex                        = int(source.textures[0].properties.x);
+        result.bcTexSet                          = int(source.textures[0].properties.y);
+        result.mrTexIndex                        = int(source.textures[1].properties.x);
+        result.mrTexSet                          = int(source.textures[1].properties.y);
+        result.normalTexIndex                    = int(source.textures[2].properties.x);
+        result.normalTexSet                      = int(source.textures[2].properties.y);
+        result.occlusionTexIndex                 = -1;
+        result.aoTexSet                          = 0;
+        result.emissiveTexIndex                  = int(source.textures[3].properties.x);
+        result.emissiveTexSet                    = int(source.textures[3].properties.y);
+        result.textureTransforms[0]              = source.textures[0].transform;
+        result.textureTransforms[1]              = source.textures[1].transform;
+        result.textureTransforms[2]              = source.textures[2].transform;
+        result.textureTransforms[4]              = source.textures[3].transform;
+        for (int slot = 0; slot < 17; ++slot)
+        {
+            result.featureTextures[slot].properties = vec4(-1.0, 0.0, 1.0, 0.0);
+        }
+        result.featureTextures[2] = source.textures[0];
+        result.featureTextures[3] = source.textures[1];
+    }
 #else
     result = materialData[index];
 #endif

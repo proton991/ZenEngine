@@ -47,7 +47,7 @@ struct Material
     vec4                volumeScatterColorRetroreflection;
     MaterialTextureData featureTextures[17];
     uvec4               normalEncoding;
-    vec4                textureSampling; // Subtexel sampling xy, renderer opaque-core cutoff z.
+    vec4                textureSampling; // Subtexel sampling xy, opaque-core cutoff z, optional feature texture mask + 1 in w.
 };
 vec3 MaterialNormalVector(vec3 sampled, uint encoding, float scale)
 {

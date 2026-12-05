@@ -92,10 +92,11 @@ public:
         m_captureRecorded = false;
     }
 
-    void SetLuminanceCapture(RHIBuffer* readback)
+    void SetLuminanceCapture(RHIBuffer* readback, bool captureRGB = false)
     {
-        m_luminanceReadback = readback;
-        m_luminanceRecorded = false;
+        m_luminanceReadback   = readback;
+        m_luminanceCaptureRGB = captureRGB;
+        m_luminanceRecorded   = false;
     }
     bool WasLuminanceRecorded() const
     {
@@ -185,6 +186,7 @@ private:
     RHIBuffer*  m_captureReadback{nullptr};
     bool        m_captureRecorded{false};
     RHIBuffer*  m_luminanceReadback{nullptr};
+    bool        m_luminanceCaptureRGB{false};
     bool        m_luminanceRecorded{false};
     glm::uvec2  m_gbufferExtent{0, 0};
     // The blend triangles' indices in back-to-front order, so each run of triangles from one node

@@ -6,9 +6,10 @@
 #    include "hybrid_sampling.glsl"
 #endif
 #include "Graphics/Shared/ScreenProbeGI.h"
+const float kGlossyHistoryFrames = 12.0; // short history for rough or changing paths
 layout(std140, set = 1, binding = 100) uniform uGlossyData
 {
-    uvec4 extent;  // glossy grid extent, history valid, filter pass (1 horizontal/repair, 2 vertical)
+    uvec4 extent;  // grid extent, history (0 invalid, 1 same scene, 2 edited scene), filter pass
     vec4  control; // temporal, spatial, glossy threshold, mirror threshold
 }
 glossy;
