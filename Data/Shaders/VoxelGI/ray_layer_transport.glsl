@@ -43,6 +43,9 @@ vec3 TraceOpticalLayers(RayLayer layer,
     RayMediumState media;
     BeginRayMedia(media);
     dispersive = false;
+#ifdef ZEN_GLOSSY_REFLECTION
+    float travelled = firstDistance;
+#endif
     for (uint i = 0u; i < kRayContinuationLimit; ++i)
     {
         bool reflected = AdvanceRayInterface(layer.crossing, layer.material, layer.normal, layer.transmission,
@@ -54,7 +57,11 @@ vec3 TraceOpticalLayers(RayLayer layer,
         vec3 origin   = HybridTraceOrigin(layer.position, reflected ? layer.normal : -layer.normal, 0.0);
         uint nextSeed = seed ^ ((i + 1u) * 0x9e3779b9u);
 #ifdef HYBRID_RAY_PIPELINE
+#    ifdef ZEN_GLOSSY_REFLECTION
+        rayShading.x = (rayShading.y & kGlossyDirectCone) != 0u ? floatBitsToUint(travelled) : nextSeed;
+#    else
         rayShading.x = nextSeed;
+#    endif
 #endif
         HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
         if (!hit.hit)
@@ -71,10 +78,14 @@ vec3 TraceOpticalLayers(RayLayer layer,
             }
             break;
         }
-        weight *= RayMediumAttenuation(media.materials[media.depth], length(hit.position - layer.position));
+        float segment = length(hit.position - layer.position);
+#ifdef ZEN_GLOSSY_REFLECTION
+        travelled += segment;
+#endif
+        weight *= RayMediumAttenuation(media.materials[media.depth], segment);
         vec3 nextRadiance;
         layer     = ReadRayLayer(hit, direction, nextSeed, nextRadiance);
-        radiance  += weight * nextRadiance * surfaceScale;
+        radiance += weight * nextRadiance * surfaceScale;
         if (layer.crossing == 0u)
         {
             break;

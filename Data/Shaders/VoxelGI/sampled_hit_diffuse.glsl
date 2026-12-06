@@ -18,10 +18,14 @@ vec3 HitDiffuseVisibility(HybridRayResult hit, SceneLight light, int index)
 #endif
     return visibility;
 }
-// Irradiance/pi from analytic lights and, at a path endpoint, visible sky.
-vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool includeSky, bool exactLights)
+#ifdef NATIVE_GLOSSY_CACHE
+#    define M_PI HYBRID_PI
+#    include "../Common/gltf_brdf.glsl"
+#    undef M_PI
+#endif
+vec3 SampledHitLights(HybridRayResult hit, vec3 normal, uint seed, bool exactLights, vec3 diffuseWeight, vec4 specular)
 {
-    vec3 diffuse = vec3(0);
+    vec3 result = vec3(0);
     // Lights without a visibility query are summed exactly. Lights that need one share a single
     // RT shadow query: a weighted reservoir picks one in proportion to its unshadowed luminance,
     // and its visible contribution is divided by that probability. The estimate is unbiased,
@@ -43,12 +47,33 @@ vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool include
         float      cosine   = max(dot(normal, direction), 0.0);
         if (cosine > 0.0 && dot(hit.normal, direction) > 0.0 && any(greaterThan(incoming, vec3(0))))
         {
-            vec3 radiance = incoming * cosine / HYBRID_PI;
+            vec3 response = diffuseWeight / HYBRID_PI;
+#ifdef NATIVE_GLOSSY_CACHE
+            vec3  view = -gl_WorldRayDirectionEXT;
+            float nv   = dot(normal, view);
+            if (nv > 0.0 && any(greaterThan(specular.rgb, vec3(0))))
+            {
+                vec3  halfVector = normalize(view + direction);
+                float alpha      = specular.a * specular.a;
+                if ((hitPayload.skipNormalMap & kGlossyDirectCone) != 0u)
+                {
+                    float roughness = unpackUnorm4x8(hitPayload.skipNormalMap).z;
+                    float travelled = gl_HitTEXT + uintBitsToFloat(hitPayload.seed);
+                    float coneAlpha = roughness * roughness * (1.0 + travelled / max(distanceToLight, 1e-6));
+                    // Combine the angular widths of the receiver and secondary GGX
+                    // distribution. At a local light the footprint grows with path length.
+                    alpha = min(sqrt(alpha * alpha + coneAlpha * coneAlpha), 1.0);
+                }
+                response += F_Schlick(specular.rgb, 1.0, dot(view, halfVector))
+                          * BRDF_specularGGX(alpha, cosine, nv, clamp(dot(normal, halfVector), 0.0, 1.0));
+            }
+#endif
+            vec3 radiance = incoming * cosine * response;
             if (gi.limits.z > 0.5 && (i == int(sceneUbo.lightInfo.x) || light.coneShadow.z > 0.0))
             {
                 if (exactLights)
                 {
-                    diffuse += radiance * HitDiffuseVisibility(hit, light, i);
+                    result += radiance * HitDiffuseVisibility(hit, light, i);
                 }
                 else
                 {
@@ -65,15 +90,21 @@ vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool include
             }
             else
             {
-                diffuse += radiance;
+                result += radiance;
             }
         }
     }
     if (chosen >= 0)
     {
         SceneLight light  = chosen == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[chosen];
-        diffuse          += chosenRadiance * (shadowedWeight / chosenWeight) * HitDiffuseVisibility(hit, light, chosen);
+        result           += chosenRadiance * (shadowedWeight / chosenWeight) * HitDiffuseVisibility(hit, light, chosen);
     }
+    return result;
+}
+// Irradiance/pi from analytic lights and, at a path endpoint, visible sky.
+vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool includeSky)
+{
+    vec3 diffuse = SampledHitLights(hit, normal, seed, false, vec3(1), vec4(0));
 #ifndef HYBRID_NO_GUIDE
 #    ifdef HYBRID_COUNT_RAYS
     issuedRayPurpose = 2u;
@@ -115,6 +146,6 @@ vec3 SampledHitDiffuse(HybridRayResult hit, vec3 normal, uint seed, bool include
 // Lighting at a world-cache miss, which stands in for the cell's records and takes their bound.
 vec3 WorldMissDiffuse(HybridRayResult hit, vec3 normal, uint seed)
 {
-    return WorldBoundRecord(SampledHitDiffuse(hit, normal, seed, false, false));
+    return WorldBoundRecord(SampledHitDiffuse(hit, normal, seed, false));
 }
 #endif

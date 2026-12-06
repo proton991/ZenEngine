@@ -56,6 +56,7 @@ private:
     RHIBuffer*    m_history[2]{};
     uint64_t      m_sceneRevision[2]{};
     bool          m_residualEnvironment[2]{};
+    RDGBuffer     m_raw;
     RDGBuffer     m_filtered;
     glm::uvec2    m_extent{0};
     uint32_t      m_current{0};

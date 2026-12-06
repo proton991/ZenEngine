@@ -6,6 +6,7 @@
 #    include "hybrid_sampling.glsl"
 #endif
 #include "Graphics/Shared/ScreenProbeGI.h"
+const float kGlossyEdgeResolve   = -2.0; // Render-target marker consumed by GlossyUncovered.
 const float kGlossyHistoryFrames = 12.0; // short history for rough or changing paths
 layout(std140, set = 1, binding = 100) uniform uGlossyData
 {
@@ -103,9 +104,17 @@ bool GlossyReceiver(GIDenoiseGuide guide)
 }
 bool GlossyDeterministicMirror(GIDenoiseGuide guide)
 {
-    // HW mirrors sum analytic lights exactly. Only secondary environment sampling adds noise.
-    return guide.roughness < glossy.control.w && hybrid.provider.x != 0u
-        && (sceneUbo.environment.x == 0.0 || sceneUbo.environment.z == 0.0);
+    return guide.roughness < glossy.control.w && hybrid.provider.x != 0u;
+}
+bool GlossyHasReflectedLights()
+{
+    return hybrid.provider.x != 0u && hybrid.reflection.x != 0u
+        && (sceneUbo.lightInfo.x > 0.0 || sceneUbo.cameraLight.colorIntensity.w > 0.0);
+}
+bool GlossyEdgeContrast(vec4 low, vec4 high)
+{
+    vec3 tolerance = 0.1 * max(high.rgb, vec3(0)) + vec3(.003);
+    return high.a - low.a > .25 || any(greaterThan(high.rgb - low.rgb, tolerance));
 }
 float GlossyLuma(vec3 value)
 {

@@ -65,11 +65,14 @@ void main()
         GIDenoiseGuide guide        = DenoiseGuide(pixel);
         vec4           glossyValue  = vec4(0);
         float          glossyWeight = 0.0;
+        bool           refineMirror = false;
         if (GlossyReceiver(guide))
         {
             vec2  coordinate = GlossyCoordinate(vec2(pixel));
             ivec2 base       = ivec2(floor(coordinate));
             vec2  fraction   = fract(coordinate);
+            vec4  low = vec4(1e20), high = vec4(-1e20);
+            bool  mirror = GlossyDeterministicMirror(guide);
             for (uint tap = 0u; tap < 4u; ++tap)
             {
                 ivec2          q         = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), ivec2(glossy.extent.xy) - 1);
@@ -78,10 +81,29 @@ void main()
                 GIDenoiseGuide other     = GlossyHistoryGuide(history);
                 vec2           bilinear  = mix(vec2(1) - fraction, fraction, vec2(tap & 1u, tap >> 1u));
                 float          w         = bilinear.x * bilinear.y;
-                w                        *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other)
-                                          * float((guide.roughness < glossy.control.w) == (other.roughness < glossy.control.w));
-                glossyValue             += glossyFiltered[index] * w;
-                glossyWeight            += w;
+                w                       *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other)
+                                         * float((guide.roughness < glossy.control.w) == (other.roughness < glossy.control.w));
+                vec4 value               = glossyFiltered[index];
+                if (mirror)
+                {
+                    if (other.identity == guide.identity && other.roughness < glossy.control.w)
+                    {
+                        low  = min(low, value);
+                        high = max(high, value);
+                    }
+                    else
+                    {
+                        refineMirror = true;
+                    }
+                }
+                glossyValue  += value * w;
+                glossyWeight += w;
+            }
+            if (mirror)
+            {
+                // A 4x4 receiver grid cannot place an edge between reflected surfaces.
+                // Resolve high-contrast footprints at the pixel in the existing uncovered pass.
+                refineMirror = refineMirror || GlossyEdgeContrast(low, high);
             }
             if (glossyWeight <= .001 && guide.roughness >= glossy.control.w)
             {
@@ -302,6 +324,10 @@ void main()
         if (!hasProbe && !hasGlossy)
         {
             reflected.a = guide.identity != 0u && hybrid.rejection.y != 0.0 ? -1.0 : 1.0;
+        }
+        if (refineMirror && hasGlossy)
+        {
+            reflected.a = kGlossyEdgeResolve;
         }
         imageStore(probeSpecular, pixel, reflected);
 #endif

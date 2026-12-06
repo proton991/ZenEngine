@@ -98,6 +98,10 @@ void GlossyReflections::BindTrace(RDGPassDescBase&           pass,
     if (specular)
     {
         pass.BindStorageImage("probeSpecular", specular);
+        if (voxelGI.UsesRayTracingPipeline())
+        {
+            pass.BindStorageBuffer("GlossyRaw", m_raw);
+        }
     }
     else
     {
@@ -108,6 +112,9 @@ void GlossyReflections::BindTrace(RDGPassDescBase&           pass,
         voxelGI.BindHardwareRayInputs(pass, false);
         voxelGI.BindLightingInputs(pass, true);
         voxelGI.BindEnvironmentSamplingInputs(pass);
+        voxelGI.BindSecondaryBRDF(pass);
+        const EnvTexture& env = scene.GetEnvTexture();
+        pass.BindSampledTexture("envIrradianceMap", env.pIrradianceSampler, env.pIrradiance->GetDefaultView());
     }
     else
     {
@@ -190,18 +197,18 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
     desc.name                 = "glossy_raw";
     desc.size                 = uint64_t(m_extent.x) * m_extent.y * 32u;
-    const RDGBuffer raw       = resources.CreateBuffer(desc);
+    m_raw                     = resources.CreateBuffer(desc);
     desc.name                 = "glossy_repaired";
     desc.size                /= 2u;
     const RDGBuffer repaired  = resources.CreateBuffer(desc);
     desc.name                 = "glossy_filtered";
     m_filtered                = resources.CreateBuffer(desc);
-    RecordTrace(voxelGI, scene, cache, receiver, sampler, raw, {});
+    RecordTrace(voxelGI, scene, cache, receiver, sampler, m_raw, {});
     RDGComputePassDesc temporal;
     temporal.SetShaderProgramName("GlossyTemporalSP");
     temporal.SetPassTag("GlossyTemporal");
     Bind(temporal, receiver, sampler, scene);
-    temporal.BindStorageBuffer("GlossyRaw", raw);
+    temporal.BindStorageBuffer("GlossyRaw", m_raw);
     Dispatch(std::move(temporal), m_extent);
     // Bound lag on rough reflections. A sharp reflection retains the edges of its reflected scene.
     if (settings.temporal)
@@ -218,8 +225,9 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
         filter.SetShaderProgramName("GlossyFilterSP");
         filter.SetPassTag(filterPass == 1u ? "GlossyHistoryFix" : "GlossySpatial");
         Bind(filter, receiver, sampler, scene, filterPass);
-        // The first pass reads history; its unused sampled input is still a defined buffer.
-        filter.BindStorageBuffer("GlossyFiltered", filterPass == 1u ? raw : repaired);
+        filter.BindStorageBuffer("GlossyRaw", m_raw);
+        // The horizontal pass reads history. Bind a defined input for the vertical variant.
+        filter.BindStorageBuffer("GlossyFiltered", filterPass == 1u ? m_raw : repaired);
         filter.BindStorageBuffer("GlossyOutput", filterPass == 1u ? repaired : m_filtered, RDGContentGuarantee::eFullWrite);
         Dispatch(std::move(filter), m_extent);
     }

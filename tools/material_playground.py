@@ -22,12 +22,12 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 
-from gi_stability import DEFAULT_EXE, digest, provenance, read_json, write_json, zenapp  # noqa: E402
+from gi_stability import DEFAULT_EXE, digest, orbit, provenance, read_json, write_json, zenapp  # noqa: E402
 from ground_truth_mitsuba import setup_mitsuba  # noqa: E402
 from material_playground_reference import (  # noqa: E402
     analytic_thin_transmittance,
@@ -1676,9 +1676,119 @@ def evaluate_motion(output_dir: Path, ray_pipeline: bool) -> dict:
         write_json(dst/'inputs.json', identity)
         results[name] = {'linearRGB':samples.tolist(), 'lastInputFrame':last,'settleFrames':settling,
                          'heldSigma':sigma.tolist(), 'finalRGB':settled.tolist(), 'toleranceRGB':tolerance.tolist()}
+    if ray_pipeline:
+        cap = evaluate_lantern_cap_orbit(output_dir/'lantern_cap_orbit', manifest)
+        results['lantern_cap_orbit'] = cap
+        if cap['matchedPoseRms'] > 1.5 or cap['highlightContrast'] < 25:
+            failures.append('lantern_cap_orbit')
     report = {'cases':results,'failures':failures}
     write_json(output_dir/'motion_report.json', report)
     return report
+
+
+def evaluate_lantern_cap_orbit(output_dir: Path, manifest: dict) -> dict:
+    """Reverse the camera orbit over the bottom metal cap while its point light stays on."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    setup = read_json(ROOT / manifest['setups']['overview'])
+    norm = manifest['normalization']
+    cap = (np.asarray(manifest['lantern']['center_world']) - [0, .22, 0] - norm['center']) * norm['scale']
+    eye = [.34527814, -.046397895, -.00017666817]
+    setup['camera'].update(eye=eye, target=cap.tolist(), aspect=16/9, verticalFovDegrees=70)
+    setup['run'].update(windowWidth=960, windowHeight=540, renderWidth=960, renderHeight=540, followWindow=False)
+    scene, path = output_dir/'scene.zenrender', output_dir/'orbit.json'
+    write_json(scene, setup)
+    angles = [0]*48 + list(range(1, 33)) + list(range(31, -1, -1))
+    write_json(path, {'keys': [dict(frame=i, eye=orbit(eye, cap, .75*angle), target=cap.tolist())
+                                for i, angle in enumerate(angles, 1)]})
+    launch = argparse.Namespace(setup=scene, executable=DEFAULT_EXE)
+    prefix = output_dir/'cap'
+    cmd = zenapp(launch, [f'--setup={scene}', f'--camera-path={path}', '--fixed-step', '--windowed', '--backend=hardware',
+                          '--width=960', '--height=540', '--no-ui', '--vsync=0', '--async-compute=0', '--frames=96',
+                          f'--capture={prefix}', '--capture-frames=64,96'], output_dir/'zenapp.log')
+    captures = [Path(f'{prefix}.frame-{f}.ppm') for f in (64, 96)]
+    a, b = [read_json(str(c)+'.json') for c in captures]
+    if ((a['width'], a['height']) != (960, 540) or a['giMethod'] != 'screen-probes' or not a['rayTracingPipeline']
+            or a['projectionViewBits'] != b['projectionViewBits']):
+        raise RuntimeError('Lantern capture requires matching camera poses in the hardware screen-probe renderer')
+    images = []
+    for c in captures:
+        with Image.open(c) as im:
+            images.append(np.asarray(im, dtype=np.float32) @ np.array([.2126, .7152, .0722], dtype=np.float32))
+    # This interior patch covers the reflected glass highlight, away from the bulb and metal posts.
+    delta = (images[0]-images[1])[247:307, 405:521]
+    contrast = min(float(im[255:278, 448:467].mean() - im[255:278, 399:418].mean()) for im in images)
+    report = dict(matchedPoseRms=float(np.sqrt(np.mean(delta**2))), highlightContrast=contrast)
+    write_json(output_dir/'report.json', report)
+    write_json(output_dir/'inputs.json', dict(provenance(launch, scene, [cmd]), replaySHA256=digest(path), capture=a))
+    return report
+
+
+def evaluate_polished_orbit(output_dir: Path, setup: dict, center: np.ndarray):
+    """Compare the same reflected geometry on arrival, after a hold and on a second orbit."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    eye = [-0.30950642, -0.07577759, 0.027998745]
+    target = [0.24999654, -0.6080989, 0.8486244]
+    setup = copy.deepcopy(setup)
+    setup['camera'].update(eye=eye, target=target, aspect=16/9, verticalFovDegrees=50)
+    setup['run'].update(windowWidth=960, windowHeight=540, renderWidth=960, renderHeight=540, followWindow=False)
+    scene, path = output_dir / 'scene.zenrender', output_dir / 'orbit.json'
+    write_json(scene, setup)
+    angles = [0]*48 + list(range(1, 25)) + [24]*32 + list(range(23, -1, -1)) + list(range(1, 25))
+    write_json(path, {'keys': [dict(frame=i, eye=orbit(eye, center, step*1.25), target=orbit(target, center, step*1.25))
+                                for i, step in enumerate(angles, 1)]})
+    frames = [48, 60, 72, 104, 128, 140]
+    launch = argparse.Namespace(executable=DEFAULT_EXE, setup=scene)
+    prefix = output_dir / 'view'
+    command = zenapp(launch, [f'--setup={scene}', f'--camera-path={path}', '--fixed-step', '--windowed',
+                             '--width=960', '--height=540', '--backend=hardware', '--no-ui', '--vsync=0',
+                             '--async-compute=0', f'--frames={frames[-1]}', f'--capture={prefix}',
+                             '--capture-frames=' + ','.join(map(str, frames))], output_dir / 'zenapp.log')
+    images, matrices = {}, {}
+    for frame in frames:
+        capture = Path(f'{prefix}.frame-{frame}.ppm')
+        meta = read_json(str(capture) + '.json')
+        if (meta['backend'] != 'hardware' or meta['tierFallback'] or not meta['rayTracingPipeline']
+                or (meta['width'], meta['height']) != (960, 540)):
+            raise RuntimeError('The orbit requires the 960x540 hardware RT render')
+        with Image.open(capture) as image:
+            images[frame] = np.asarray(image, dtype=np.float32) @ np.array([.2126, .7152, .0722], dtype=np.float32)
+        matrices[frame] = meta['projectionViewBits']
+    y, x = np.ogrid[:540, :960]
+    sphere = (x - 518)**2 + (y - 335)**2 < 200**2
+    errors = []
+    for a, b in [(48, 128), (60, 140), (72, 104)]:
+        if matrices[a] != matrices[b]:
+            raise ValueError(f'Orbit did not return to the same pose on frames {a} and {b}')
+        errors.append(float(np.sqrt(np.mean((images[a][sphere] - images[b][sphere])**2))))
+    # These rays hit the rough metal neighbor in the polished sphere, verified against the glTF triangles.
+    neighbor = float(images[48][193:204, 315:326].mean())
+    # A higher-resolution render at the same camera pose resolves the thin reflected objects on the test wall.
+    fine_scene = output_dir / 'edge-reference.zenrender'
+    setup['run'].update(windowWidth=1920, windowHeight=1080, renderWidth=1920, renderHeight=1080)
+    write_json(fine_scene, setup)
+    fine_prefix = output_dir / 'edge-reference'
+    fine_command = zenapp(launch, [f'--setup={fine_scene}', '--fixed-step', '--windowed', '--width=1920', '--height=1080',
+                                   '--backend=hardware', '--no-ui', '--vsync=0', '--async-compute=0', '--frames=48',
+                                   f'--capture={fine_prefix}', '--capture-frames=48'], output_dir / 'edge-reference.log')
+    fine = Path(f'{fine_prefix}.frame-48.ppm')
+    fine_meta = read_json(str(fine) + '.json')
+    if (fine_meta['width'], fine_meta['height']) != (1920, 1080) or fine_meta['projectionViewBits'] != matrices[48]:
+        raise ValueError('The edge reference requires twice the resolution and the same projection')
+    with Image.open(fine) as image:
+        reference = np.asarray(image.resize((960, 540), Image.Resampling.BOX), dtype=np.float32) @ np.array([.2126, .7152, .0722])
+    ref_image = Image.fromarray(reference.round().astype(np.uint8))
+    local_range = (np.asarray(ref_image.filter(ImageFilter.MaxFilter(5)), dtype=np.float32)
+                   - np.asarray(ref_image.filter(ImageFilter.MinFilter(5)), dtype=np.float32))
+    edges = sphere & (local_range > 22)
+    if not np.any(edges):
+        raise ValueError('The reference contains no high-contrast reflected edges')
+    edge_error = float(np.sqrt(np.mean((images[48][edges] - reference[edges])**2)))
+    report = dict(matchedPoseRms=errors, reflectedRoughMetalLuma=neighbor, reflectedEdgeRms=edge_error)
+    write_json(output_dir / 'report.json', report)
+    write_json(output_dir / 'inputs.json', dict(provenance(launch, scene, [command, fine_command]), capture=meta,
+                                               replaySHA256=digest(path), referenceSetupSHA256=digest(fine_scene)))
+    if max(errors) > 1.0 or neighbor < 15.0 or edge_error > 16.0:
+        raise ValueError(f'Polished sphere motion, reflected metal or edge reconstruction regressed: {report}')
 
 
 def evaluate_polished_sphere(output_dir: Path):
@@ -1743,12 +1853,13 @@ def evaluate_polished_sphere(output_dir: Path):
         raise ValueError(f'Polished reflection still flickers: {report}')
     if on - off < .005 or max(abs(floor_linear_luma[224] - off), abs(floor_linear_luma[288] - on)) > .2 * (on - off):
         raise ValueError(f'Reflected floor did not follow the skylight on the first changed frame: {report}')
+    evaluate_polished_orbit(output_dir / 'orbit', setup, target)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
-    mirror = sub.add_parser('polished-sphere', help='Measure held flicker and relighting of the polished sphere')
+    mirror = sub.add_parser('polished-sphere', help='Measure polished sphere orbit, reflected metal and relighting')
     mirror.add_argument('--output', type=Path, required=True)
     motion = sub.add_parser('motion', help='Measure linear receiver variation and settling after scene edits')
     motion.add_argument('--output', type=Path, required=True)

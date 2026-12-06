@@ -120,15 +120,11 @@ void main()
             moments                             /= max(weight, 1e-20);
             const float kGlossyStationaryFrames  = 64.0;
             bool        stationary               = historyState == 1u && hybrid.resolution.w != 0u;
-            // With the same receiver, view and scene, each mirror ray measures the same endpoint.
-            // Its Monte Carlo skylight can converge instead of continually replacing settled samples.
-            bool  samePath = hybrid.provider.x != 0u && guide.roughness < glossy.control.w && stationary;
-            float ageLimit = samePath ? 4096.0 : (stationary ? kGlossyStationaryFrames : kGlossyHistoryFrames);
-            // Drop a settled mirror estimate on a scene edit. Continuous edits still use the short history.
-            bool  stale     = historyState == 2u && guide.roughness < glossy.control.w && survivingAge > kGlossyHistoryFrames;
-            float age       = weight >= .01 && !stale ? min(survivingAge + 1.0, ageLimit) : 1.0;
-            float luminance = GlossyLuma(current.rgb);
-            vec4  filteredCurrent = current;
+            float       ageLimit                 = stationary ? kGlossyStationaryFrames : kGlossyHistoryFrames;
+            bool        stale = historyState == 2u && guide.roughness < glossy.control.w && survivingAge > kGlossyHistoryFrames;
+            float       age   = weight >= .01 && !stale ? min(survivingAge + 1.0, ageLimit) : 1.0;
+            float       luminance       = GlossyLuma(current.rgb);
+            vec4        filteredCurrent = current;
             if (stationary && guide.roughness >= glossy.control.w && survivingAge >= 8.0)
             {
                 float historySigma = sqrt(max(0.0, moments.x - moments.w * moments.w));
@@ -140,13 +136,12 @@ void main()
                     filteredCurrent.rgb *= maxLevel / currentLevel;
                 }
             }
-            vec4 nextFast           = mix(fast, filteredCurrent, 1.0 / min(age, 4.0));
-            result.position         = uvec4(floatBitsToUint(guide.position), guide.identity);
-            result.normal           = uvec4(floatBitsToUint(EncodeGBufferNormal(guide.normal)),
-                                            packUnorm2x16(vec2(guide.roughness, glossyRaw[index * 2u + 1u].y)),
-                                            packUnorm2x16(EncodeGBufferNormal(guide.geometric)));
-            result.slow             = mix(slow, filteredCurrent, 1.0 / age);
-            result.fast             = nextFast;
+            vec4 nextFast   = mix(fast, filteredCurrent, 1.0 / min(age, 4.0));
+            result.position = uvec4(floatBitsToUint(guide.position), guide.identity);
+            result.normal = uvec4(floatBitsToUint(EncodeGBufferNormal(guide.normal)), packUnorm2x16(vec2(guide.roughness, 0.0)),
+                                  packUnorm2x16(EncodeGBufferNormal(guide.geometric)));
+            result.slow   = mix(slow, filteredCurrent, 1.0 / age);
+            result.fast   = nextFast;
             float filteredLuminance = GlossyLuma(filteredCurrent.rgb);
             float momentWindow      = min(age, stationary ? 32.0 : 8.0);
             result.moments = vec4(mix(moments.x, filteredLuminance * filteredLuminance, 1.0 / momentWindow), distance, age,

@@ -1,0 +1,79 @@
+#include "../Common/gbuffer.glsl"
+#include "hybrid_environment_specular.glsl"
+layout(set = 1, binding = 6) uniform samplerCube envIrradianceMap;
+layout(set = 1, binding = 128) uniform sampler2D secondaryBRDFMap;
+
+// Keep the quadrature attached to the lighting and the hit normal. Changing the mirror pixel
+// or frame must not change the apparent lighting on the reflected surface.
+vec3 GlossyHitDiffuseSky(HybridRayResult hit, vec3 normal, vec3 origin)
+{
+    vec3  total = vec3(0), visible = vec3(0);
+    vec3  visibleWeight = vec3(0);
+    float totalWeight   = 0.0;
+    // Later bounces carry the product of the preceding reflection weights.
+    uint count    = (hitPayload.skipNormalMap & kGlossyReturnLobe) != 0u ? 24u : 8u;
+    uint skyCount = 3u * count / 4u;
+    for (uint i = 0u; i < count; ++i)
+    {
+        // Stratify each proposal separately, keeping HybridSkySample's 3:1 mixture.
+        bool  environment = i < skyCount;
+        uint  j           = environment ? i : i - skyCount;
+        vec2  u = vec2((float(j) + 0.5) / float(environment ? skyCount : count - skyCount), fract(float(j) * 0.618034 + 0.25));
+        float pdf;
+        vec3  direction = HybridSkySample(normal, u, environment, pdf);
+        float cosine    = dot(normal, direction);
+        if (cosine > 0.0 && pdf > 0.0)
+        {
+            vec3 weight  = textureLod(coneEnvironmentMap, EnvironmentDirection(direction), 0.0).rgb * (cosine / pdf);
+            total       += weight;
+            totalWeight += cosine / pdf;
+            if (dot(hit.normal, direction) > 0.0)
+            {
+                vec3 transmittance  = HardwareRayTransmittance(origin, direction, 1e20);
+                visible            += weight * transmittance;
+                visibleWeight      += (cosine / pdf) * transmittance;
+            }
+        }
+    }
+    // The irradiance map contains the full sky integral. The rays estimate only its visible fraction per channel.
+    vec3 visibility =
+        mix(visibleWeight / max(totalWeight, 1e-20), visible / max(total, vec3(1e-20)), greaterThan(total, vec3(0)));
+    return textureLod(envIrradianceMap, EnvironmentDirection(normal), 0.0).rgb * visibility;
+}
+vec3 GlossyHitLighting(HybridRayResult hit, vec3 normal, uint seed, vec3 diffuseWeight, vec4 specular, bool returnLobe)
+{
+    // Rough stochastic rays already get diffuse from the cache. The direct cone supplies
+    // their secondary analytic specular separately so a rare light hit cannot enter history.
+    vec3  result = (hitPayload.skipNormalMap & kGlossySampledRough) == 0u
+                     ? SampledHitLights(hit, normal, seed, true, diffuseWeight, specular)
+                     : vec3(0);
+    float sky    = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
+    if (sky > 0.0 && any(greaterThan(diffuseWeight, vec3(0))))
+    {
+        vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+        result      += diffuseWeight * sky * GlossyHitDiffuseSky(hit, normal, origin);
+    }
+    vec3  view = -gl_WorldRayDirectionEXT;
+    float nv   = dot(normal, view);
+    if (nv > 0.0 && (returnLobe || sky > 0.0) && any(greaterThan(specular.rgb, vec3(0))))
+    {
+        vec2 brdf     = textureLod(secondaryBRDFMap, vec2(min(nv, 1.0), specular.a), 0.0).rg;
+        vec3 response = clamp(specular.rgb * brdf.x + brdf.y, vec3(0), vec3(1));
+        if (returnLobe)
+        {
+            hitPayload.reflectedLobe =
+                uvec2(packUnorm2x16(EncodeGBufferNormal(normal)), packUnorm4x8(vec4(response, specular.a)));
+        }
+        else
+        {
+            vec3 direction = reflect(-view, normal);
+            if (dot(hit.normal, direction) > 0.0)
+            {
+                vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+                result      += response * sky * MaterialEnvironment(direction, specular.a)
+                             * HardwareRayTransmittance(origin, direction, 1e20);
+            }
+        }
+    }
+    return result;
+}

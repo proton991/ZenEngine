@@ -322,6 +322,9 @@ vec3 RayHitDiffuseTransmissionFactor(HybridRayResult hit, Material material)
 #            include "ray_hit_bounce.glsl"
 #        endif
 #        include "sampled_hit_diffuse.glsl"
+#        ifdef NATIVE_GLOSSY_CACHE
+#            include "glossy_hit_lighting.glsl"
+#        endif
 // Evaluate the hit material for cache lookup or endpoint shading.
 vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
 {
@@ -349,15 +352,24 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     vec4 f0Roughness;
     vec3 reflectance = RayHitReflectance(hit, material, emission, f0Roughness);
     vec3 normal      = RayHitNormal(hit, material, weights);
+#            ifdef NATIVE_GLOSSY_CACHE
+    if ((hitPayload.skipNormalMap & kGlossyDirectCone) != 0u)
+    {
+        return any(greaterThan(f0Roughness.rgb, vec3(0))) ? SampledHitLights(hit, normal, seed, true, vec3(0), f0Roughness)
+                                                          : vec3(0);
+    }
+#            endif
 #        endif
 #        ifdef HYBRID_COUNT_RAYS
     uint previousPurpose = issuedRayPurpose;
     issuedRayPurpose     = 1u;
 #        endif
-    vec3 diffuse = vec3(0);
+    vec3 radiance = emission;
+    vec3 diffuse  = vec3(0);
 #        if defined(NATIVE_WORLD_CACHE)
 #            if defined(NATIVE_GLOSSY_CACHE)
-    if ((hitPayload.skipNormalMap & 4u) == 0u)
+    bool mirror = (hitPayload.skipNormalMap & kGlossyMirrorEndpoint) != 0u;
+    if (!mirror)
     {
 #            endif
         bool worldFound, worldUsable;
@@ -368,17 +380,11 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     diffuse = WorldLookup(hit.position, hit.normal, normal, (hitPayload.skipNormalMap & 16u) != 0u,
                           WorldFeedbackSelection(seed), worldFound, worldUsable);
 #            endif
-#            if defined(NATIVE_CACHE_MISS_TRANSPORT) || defined(NATIVE_WORLD_CACHE_PIXEL)
+#            if defined(NATIVE_CACHE_MISS_TRANSPORT) || defined(NATIVE_WORLD_CACHE_PIXEL) || defined(NATIVE_GLOSSY_CACHE)
         if (!worldUsable)
         {
             diffuse = WorldMissDiffuse(hit, normal, seed);
         }
-#            elif defined(NATIVE_GLOSSY_CACHE)
-    // Reflections use the same bounded endpoint as the probe gather.
-    if (!worldUsable)
-    {
-        diffuse = WorldMissDiffuse(hit, normal, seed);
-    }
 #            endif
         if ((hitPayload.skipNormalMap & 7u) == 3u)
         {
@@ -386,19 +392,12 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
         }
 #            if defined(NATIVE_GLOSSY_CACHE)
     }
-    else
-    {
+    bool returnLobe           = (hitPayload.skipNormalMap & kGlossyReturnLobe) != 0u && hitPayload.continuation == 0u;
+    hitPayload.reflectedLobe  = uvec2(0);
+    radiance                 += GlossyHitLighting(hit, normal, seed, mirror ? reflectance : vec3(0), f0Roughness, returnLobe);
 #            endif
-#        endif
-#        if !defined(NATIVE_WORLD_CACHE) || defined(NATIVE_GLOSSY_CACHE)
-#            ifdef NATIVE_GLOSSY_CACHE
-        diffuse = SampledHitDiffuse(hit, normal, seed, true, true);
-#            else
-    diffuse = SampledHitDiffuse(hit, normal, seed, true, false);
-#            endif
-#        endif
-#        if defined(NATIVE_GLOSSY_CACHE)
-    }
+#        else
+    diffuse = SampledHitDiffuse(hit, normal, seed, true);
 #        endif
     vec3 diffuseTransmission = vec3(0.0);
     vec3 diffTransFactor     = RayHitDiffuseTransmissionFactor(hit, material);
@@ -406,16 +405,21 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     {
         HybridRayResult backHit = hit;
         backHit.normal          = -hit.normal;
-        vec3 backDiffuse        = SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true, false);
-        diffuseTransmission     = diffTransFactor * backDiffuse;
+#        ifdef NATIVE_GLOSSY_CACHE
+        vec3 backDiffuse = mirror ? GlossyHitLighting(backHit, -normal, seed, vec3(1), vec4(0), false)
+                                  : SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true);
+#        else
+        vec3 backDiffuse = SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true);
+#        endif
+        diffuseTransmission = diffTransFactor * backDiffuse;
     }
 #        ifdef HYBRID_COUNT_RAYS
     issuedRayPurpose = previousPurpose;
 #        endif
 #        if defined(NATIVE_WORLD_CACHE) && !defined(NATIVE_WORLD_CACHE_PIXEL)
-    return emission + reflectance * diffuse + diffuseTransmission;
+    return radiance + reflectance * diffuse + diffuseTransmission;
 #        else
-    return (emission + reflectance * diffuse + diffuseTransmission) * gi.volume.w;
+    return (radiance + reflectance * diffuse + diffuseTransmission) * gi.volume.w;
 #        endif
 }
 #    endif

@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#define GLOSSY_RAW_READ
 #define GLOSSY_FILTER_READ
 #define GLOSSY_FILTER_WRITE
 #include "glossy_reflection.glsl"
@@ -53,6 +54,38 @@ void main()
                 }
             }
         }
-        glossyOutput[index] = result / total;
+        result /= total;
+        // The direct-light estimate follows the current view. Keep it out of the stochastic history and both filters.
+        if (!repair && !mirror && GlossyReceiver(guide) && GlossyHasReflectedLights())
+        {
+            vec3  direct  = glossyRaw[2u * index + 1u].yzw;
+            float support = 1.0;
+            if (glossy.control.y != 0.0)
+            {
+                // Reconstruct the finite receiver footprint across reflected silhouettes.
+                // Surface and lobe weights depend only on the current camera and geometry.
+                for (int y = -1; y <= 1; ++y)
+                {
+                    for (int x = -1; x <= 1; ++x)
+                    {
+                        ivec2 q = p + ivec2(x, y);
+                        if ((x != 0 || y != 0) && GlossyInView(q))
+                        {
+                            uint           j     = GlossyIndex(q);
+                            GIDenoiseGuide other = GlossyHistoryGuide(glossyCurrent[j]);
+                            if (other.roughness >= glossy.control.w && other.roughness < glossy.control.z)
+                            {
+                                float w  = DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other)
+                                         * (x == 0 || y == 0 ? .5 : .25);
+                                direct  += w * glossyRaw[2u * j + 1u].yzw;
+                                support += w;
+                            }
+                        }
+                    }
+                }
+            }
+            result.rgb += direct / support;
+        }
+        glossyOutput[index] = result;
     }
 }

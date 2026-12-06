@@ -15,6 +15,14 @@ void main()
 #else
 void main()
 {
+#    ifdef NATIVE_GLOSSY_CACHE
+    hitPayload.reflectedGeometry = uvec2(gl_InstanceCustomIndexEXT, gl_GeometryIndexEXT);
+    if ((hitPayload.skipNormalMap & kGlossyCoverageOnly) != 0u)
+    {
+        hitPayload.material = 0u;
+        return;
+    }
+#    endif
     uvec4           triangle = RayTriangle(gl_InstanceCustomIndexEXT, gl_GeometryIndexEXT, gl_PrimitiveID);
     HybridRayResult hit      = MakeHybridRayResult(true, vec3(0), vec3(0), ivec3(-1), true);
     hit.triangle             = triangle;
