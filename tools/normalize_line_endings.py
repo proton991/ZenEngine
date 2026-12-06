@@ -32,7 +32,7 @@ def candidates():
             index, worktree, attributes = info.split(None, 2)
             ending = b"\r\n" if "eol=crlf" in attributes else b"\n" if "eol=lf" in attributes else None
             # Only text committed without CR; binary and CRLF-committed files are left alone.
-            if ending is not None and index == "i/lf" and worktree in ("w/lf", "w/crlf", "w/mixed"):
+            if ending is not None and index == "i/lf" and worktree in ("w/lf", "w/crlf", "w/mixed") and (ROOT / path).is_file():
                 current = (ROOT / path).read_bytes()
                 normalized = current.replace(b"\r\n", b"\n").replace(b"\n", ending)
                 if normalized != current:

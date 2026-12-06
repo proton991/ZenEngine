@@ -12,14 +12,20 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import statistics
 import subprocess
 
-from check_common import rtss_running
-
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def rtss_running():
+    """RTSS hooks presents by executable name and draws its overlay into the swapchain image."""
+    tasks = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq RTSS.exe', '/NH'], capture_output=True, text=True).stdout \
+        if os.name == 'nt' else ''
+    return 'RTSS.exe' in tasks
 
 NSIGHT = Path('C:/Program Files/NVIDIA Corporation/Nsight Graphics 2026.3.1/host/windows-desktop-nomad-x64/ngfx.exe')
 QUERY_EXTENSIONS = ('VK_KHR_acceleration_structure', 'VK_KHR_ray_query')

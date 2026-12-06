@@ -59,10 +59,6 @@ if (ZEN_BUILD_EDITOR)
   add_subdirectory(ZenEditor)
 endif ()
 
-if(BUILD_TESTING)
-  add_subdirectory(tests/integration)
-endif()
-
 if(NOT ZEN_EXTERNAL_SUBPROJECT)
   include(External/LatestSubprojects.cmake)
   if(ZEN_BUILD_SAMPLES)

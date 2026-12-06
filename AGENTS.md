@@ -19,6 +19,13 @@
 - Capture Nsight performance traces at 3840×2160. Verify the actual framebuffer and render extents in the capture metadata.
 - Use `tools/profile_hybrid_gi.py` for Nsight Graphics GPU Trace captures. Historical demo captures are demo measurements and must not be presented as ZenApp results.
 
+# Validation & testing workflow
+
+- Run tests through CTest labels (`unit`, `gpu`, `visual`, `perf`, `policy`) or the unified orchestrator `build/venv/Scripts/python.exe ZenTest/Runner/zen_test.py`.
+- Use `zen_test.py run --tier visual --playground all` (`PG01`–`PG07`) for rendering/GI correctness checks and `zen_test.py run --tier perf` (`PG08`) for micro-bench GPU/VRAM budgets.
+- Run `zen_test.py run --tier pr` before landing rendering or RenderCore changes. Set `ZENTEST_GPU_FULL_MATRIX=1` to expand GPU tests across inline/threaded and async-compute matrix variants.
+- Keep pure RHI/Vulkan tests in `ZenRHI/tests/`, engine/RenderCore/App/Editor tests in `ZenTest/RenderCore/` and `ZenTest/AppEditor/`, and visual/perf playgrounds in `ZenTest/Playgrounds/`.
+
 # Submodule workflow
 
 - Develop each submodule in its checkout under the ZenEngine root. Switch to its development branch before committing and push the branch to the submodule's own remote.

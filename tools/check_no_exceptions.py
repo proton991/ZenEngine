@@ -18,8 +18,11 @@ GENERATED_DIRECTORIES = {"build", "out"}
 def main():
     failures = []
     count = 0
-    for directory in ("ZenFoundation", "ZenRHI", "tests/integration", "ZenCore", "ZenEditor", "ZenTest", "ZenSample", "ZenUI"):
-        for path in sorted((ROOT / directory).rglob("*")):
+    for directory in ("ZenFoundation", "ZenRHI", "ZenCore", "ZenApp", "ZenEditor", "ZenTest", "ZenSample", "ZenUI"):
+        base = ROOT / directory
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
             if path.suffix not in {".h", ".hpp", ".cpp", ".inl", ".cc", ".cxx"}:
                 continue
             if GENERATED_DIRECTORIES.intersection(path.relative_to(ROOT).parts):
