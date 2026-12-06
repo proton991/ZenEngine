@@ -1,11 +1,11 @@
 #ifndef ZEN_SCREEN_PROBE_CONSTANTS
 #define ZEN_SCREEN_PROBE_CONSTANTS
 #define ZEN_GLOSSY_RECEIVER_SPACING     4
-#define ZEN_SCREEN_PROBE_SPACING        8u
+#define ZEN_SCREEN_PROBE_SPACING        16u
 #define ZEN_SCREEN_PROBE_RAYS           16
 #define ZEN_SCREEN_PROBE_SPECULAR_RAYS  (ZEN_SCREEN_PROBE_RAYS * 4)
-#define ZEN_SCREEN_PROBE_ADAPTIVE_TILES 2
-#define ZEN_SCREEN_PROBE_HISTORY_FRAMES 4
+#define ZEN_SCREEN_PROBE_ADAPTIVE_TILES 1
+#define ZEN_SCREEN_PROBE_HISTORY_FRAMES 2
 // 64 cumulative probabilities, eight six-bit light indices and the scheduled diffuse batch count. Six words store three learned direction distributions.
 #define ZEN_SCREEN_PROBE_PROPOSAL_WORDS 40u
 // The filtered reflection levels per probe: the 8x8 octahedral radiance atlas, then three broad GGX levels

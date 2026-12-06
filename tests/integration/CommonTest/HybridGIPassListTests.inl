@@ -315,7 +315,7 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             if (native)
             {
                 EXPECT_EQ(hybrid->GetGIExtent(), glm::uvec2(side));
-                EXPECT_EQ(hybrid->GetScreenProbeCount(), diffuseOnly ? 288u : 216u);
+                EXPECT_EQ(hybrid->GetScreenProbeCount(), 72u);
                 EXPECT_NE(hybrid->GetWorldCacheCapacity(), 0u);
             }
         }

@@ -16,18 +16,6 @@ layout(set = 1, binding = 90, rgba16f) writeonly uniform image2D probeSpecular;
 #ifdef SCREEN_PROBE_GATHER_SOURCES
 #    include "screen_probe_source_gather.glsl"
 #endif
-#ifdef SCREEN_PROBE_GATHER_INDIRECT_GLOSSY
-layout(std430, set = 1, binding = 143) buffer GlossyUncoveredIndirect
-{
-    uvec4 glossyUncoveredIndirect;
-};
-layout(std430, set = 1, binding = 144) writeonly buffer GlossyUncoveredPixels
-{
-    uint glossyUncoveredPixels[];
-};
-shared uint gatherUncoveredCount;
-shared uint gatherUncoveredBase;
-#endif
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
 #include "screen_probe_footprint.glsl"
 shared ScreenProbe gatherProbes[kProbeFootprints];
@@ -41,13 +29,6 @@ void               ProbeLoadGatherFootprints()
     {
         gatherMask[lane] = 0u;
     }
-#ifdef SCREEN_PROBE_GATHER_INDIRECT_GLOSSY
-    if (lane == 0u)
-    {
-        gatherUncoveredCount = 0u;
-        gatherUncoveredBase  = 0u;
-    }
-#endif
     barrier();
     for (uint tap = lane; tap < kProbeFootprints; tap += gl_WorkGroupSize.x * gl_WorkGroupSize.y)
     {
@@ -68,11 +49,6 @@ void main()
 {
     ProbeLoadGatherFootprints();
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-#ifdef SCREEN_PROBE_GATHER_INDIRECT_GLOSSY
-    bool enqueueGlossy      = false;
-    uint glossyEntry        = 0u;
-    uint localUncoveredSlot = 0u;
-#endif
     if (HybridInView(pixel))
     {
         vec3   sky = vec3(0), bounce = vec3(0);
@@ -131,7 +107,14 @@ void main()
             }
             if (glossyWeight <= .001 && guide.roughness >= glossy.control.w)
             {
-                ivec2 nearest = ivec2(round(coordinate));
+                // On normal-mapped or roughness-textured surfaces, a tight shading-normal cutoff rejects
+                // valid taps on the exact same geometric surface. Reconstruct from coplanar rough taps on
+                // the 3x3 glossy lattice (preferring matching shading normal/lobe) so only true thin
+                // geometric slivers without a coplanar glossy sample fall through to GlossyUncovered.
+                ivec2 nearest    = ivec2(round(coordinate));
+                float planeLimit = DenoisePlaneLimit(guide.position);
+                vec3  centerLobe = reflect(-DenoiseView(guide.position), guide.normal);
+                float lobeWidth  = max(4.0 * guide.roughness * guide.roughness, 0.04);
                 for (int dy = -1; dy <= 1; ++dy)
                 {
                     for (int dx = -1; dx <= 1; ++dx)
@@ -139,14 +122,24 @@ void main()
                         ivec2 q = nearest + ivec2(dx, dy);
                         if (GlossyInView(q))
                         {
-                            uint           index  = GlossyIndex(q);
-                            GIDenoiseGuide other  = GlossyHistoryGuide(glossyCurrent[index]);
-                            vec2           delta  = vec2(q) - coordinate;
-                            float          w      = exp(-.5 * dot(delta, delta));
-                            w                    *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other)
-                                                  * float(other.roughness >= glossy.control.w);
-                            glossyValue          += glossyFiltered[index] * w;
-                            glossyWeight         += w;
+                            uint           index    = GlossyIndex(q);
+                            GIDenoiseGuide other    = GlossyHistoryGuide(glossyCurrent[index]);
+                            vec3           deltaPos = other.position - guide.position;
+                            float          plane    = max(abs(dot(deltaPos, guide.geometric)), abs(dot(deltaPos, other.geometric)));
+                            if (other.identity == guide.identity && other.roughness >= glossy.control.w
+                                && dot(guide.geometric, other.geometric) >= 0.9 && plane <= planeLimit)
+                            {
+                                vec2  delta      = vec2(q) - coordinate;
+                                float normalCos  = max(dot(guide.normal, other.normal), 0.0);
+                                float normalSq   = normalCos * normalCos;
+                                vec3  sampleLobe = reflect(-DenoiseView(other.position), other.normal);
+                                float lobe       = exp(-abs(guide.roughness - other.roughness) * 8.0)
+                                                 * exp(-(1.0 - max(dot(centerLobe, sampleLobe), 0.0)) / lobeWidth);
+                                float w          = exp(-.5 * dot(delta, delta)) * exp(-plane / max(planeLimit * 0.5, 1e-8))
+                                                 * max(normalSq * normalSq * lobe, 0.02);
+                                glossyValue     += glossyFiltered[index] * w;
+                                glossyWeight    += w;
+                            }
                         }
                     }
                 }
@@ -365,18 +358,6 @@ void main()
         // A thin receiver can fall between both sampling grids, and high-contrast mirror edges need per-pixel tracing.
         bool uncovered   = !hasProbe && !hasGlossy && guide.identity != 0u && hybrid.rejection.y != 0.0;
         bool edgeResolve = refineMirror && hasGlossy;
-#    ifdef SCREEN_PROBE_GATHER_INDIRECT_GLOSSY
-        if (!hasProbe && !hasGlossy)
-        {
-            reflected = vec4(0, 0, 0, 1);
-        }
-        if (uncovered || edgeResolve)
-        {
-            enqueueGlossy      = true;
-            glossyEntry        = uint(pixel.x) | (uint(pixel.y) << 15u) | (edgeResolve ? (1u << 30u) : 0u);
-            localUncoveredSlot = atomicAdd(gatherUncoveredCount, 1u);
-        }
-#    else
         if (!hasProbe && !hasGlossy)
         {
             reflected.a = uncovered ? -1.0 : 1.0;
@@ -385,39 +366,7 @@ void main()
         {
             reflected.a = kGlossyEdgeResolve;
         }
-#    endif
         imageStore(probeSpecular, pixel, reflected);
 #endif
     }
-#ifdef SCREEN_PROBE_GATHER_INDIRECT_GLOSSY
-    barrier();
-    if (gl_LocalInvocationIndex == 0u && gatherUncoveredCount != 0u)
-    {
-        uint capacity = glossy.extent.w;
-        uint count    = gatherUncoveredCount;
-        uint expected = glossyUncoveredIndirect.x;
-        uint base     = capacity;
-        while (expected < capacity)
-        {
-            uint desired = min(expected + count, capacity);
-            uint prev    = atomicCompSwap(glossyUncoveredIndirect.x, expected, desired);
-            if (prev == expected)
-            {
-                base = expected;
-                break;
-            }
-            expected = prev;
-        }
-        gatherUncoveredBase = base;
-    }
-    barrier();
-    if (enqueueGlossy)
-    {
-        uint slot = gatherUncoveredBase + localUncoveredSlot;
-        if (slot < glossy.extent.w)
-        {
-            glossyUncoveredPixels[slot] = glossyEntry;
-        }
-    }
-#endif
 }

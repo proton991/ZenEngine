@@ -61,8 +61,7 @@ public:
     uint64_t GetHistoryBytes() const
     {
         return uint64_t(GetProbeCount())
-                 * (48u + m_uniforms.layoutInfo.x * sizeof(Vec4)
-                    + (m_useSpecular ? (ZEN_SCREEN_PROBE_SPECULAR_TEXELS + 1u) * 8u : 0u)
+                 * (48u + m_uniforms.layoutInfo.x * sizeof(Vec4) + (m_useSpecular ? ZEN_SCREEN_PROBE_ATLAS_CELLS * 8u : 0u)
                     + m_uniforms.layoutInfo.z * sizeof(uint32_t))
                  * ZEN_SCREEN_PROBE_HISTORY_FRAMES
              + GetPixelHistoryBytes() + m_glossy.GetHistoryBytes();
@@ -163,6 +162,6 @@ private:
         Vec4       environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
         Vec4       orientation[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     } m_uniforms;
-    static_assert(sizeof(Uniforms) == 320 + 32 * ZEN_SCREEN_PROBE_HISTORY_FRAMES);
+    static_assert(sizeof(Uniforms) == 64 + 96 * ZEN_SCREEN_PROBE_HISTORY_FRAMES);
 };
 } // namespace zen::rc

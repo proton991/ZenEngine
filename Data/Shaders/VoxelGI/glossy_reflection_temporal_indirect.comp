@@ -1,4 +1,0 @@
-#version 460
-#extension GL_GOOGLE_include_directive : require
-#define GLOSSY_UNCOVERED_INDIRECT_INIT
-#include "glossy_reflection_temporal.glsl"

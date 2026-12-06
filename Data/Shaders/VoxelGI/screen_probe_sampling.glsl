@@ -19,6 +19,17 @@ float ProbeCDFBoundary(uint index, uint boundary)
     vec2 pair  = unpackUnorm2x16(SCREEN_PROBE_CDF_WORD(index, entry / 2u));
     return boundary == 0u ? 0.0 : pair[entry & 1u];
 }
+#ifdef SCREEN_PROBE_SHARED_GUIDES
+#    define PROBE_GUIDE_AXIS(i)    guideAxes[(i)]
+#    define PROBE_GUIDE_WEIGHT(i)  guideWeights[(i)]
+#    define PROBE_GUIDE_LOBE(i)    guideLobes[(i)]
+#    define PROBE_GUIDE_LEARNED(i) guideLearned[(i)]
+vec4 ProbeSampleDirection(uint index, uint ray, ScreenProbe probe, vec2 u, float weightSum, bool hasLearned)
+#else
+#    define PROBE_GUIDE_AXIS(i)    axes[(i)]
+#    define PROBE_GUIDE_WEIGHT(i)  weights[(i)]
+#    define PROBE_GUIDE_LOBE(i)    lobes[(i)]
+#    define PROBE_GUIDE_LEARNED(i) learned[(i)]
 vec4 ProbeSampleDirection(uint        index,
                           uint        ray,
                           ScreenProbe probe,
@@ -29,6 +40,7 @@ vec4 ProbeSampleDirection(uint        index,
                           float       lobes[8],
                           ProbeLobe   learned[3],
                           bool        hasLearned)
+#endif
 {
     vec3  normal = probe.normal.xyz;
     vec3  direction;
@@ -76,25 +88,26 @@ vec4 ProbeSampleDirection(uint        index,
         // Stratify the light mixture across lanes, then remap into the selected lobe.
         float ring     = (float(ray - hemisphereCount) + u.x) / float(localCount);
         uint  selected = 0u;
-        while (selected < 7u && ring >= weights[selected])
+        while (selected < 7u && ring >= PROBE_GUIDE_WEIGHT(selected))
         {
-            ring -= weights[selected];
+            ring -= PROBE_GUIDE_WEIGHT(selected);
             ++selected;
         }
-        ring      = clamp(ring / max(weights[selected], 1e-20), 0.0, 1.0);
-        direction = ProbeLightSample(axes[selected], vec2(ring, u.y), lobes[selected]);
+        ring      = clamp(ring / max(PROBE_GUIDE_WEIGHT(selected), 1e-20), 0.0, 1.0);
+        direction = ProbeLightSample(PROBE_GUIDE_AXIS(selected), vec2(ring, u.y), PROBE_GUIDE_LOBE(selected));
     }
     else if (ray < hemisphereCount + localCount + learnedCount)
     {
         float select = (float(ray - hemisphereCount - localCount) + u.x) / float(learnedCount);
         uint  group  = 0u;
-        while (group < 2u && select >= learned[group].weight)
+        while (group < 2u && select >= PROBE_GUIDE_LEARNED(group).weight)
         {
-            select -= learned[group].weight;
+            select -= PROBE_GUIDE_LEARNED(group).weight;
             ++group;
         }
-        u.x       = clamp(select / max(learned[group].weight, 1e-20), 0.0, 1.0);
-        direction = HybridHenyeyGreensteinSample(learned[group].axis, u, learned[group].concentration);
+        ProbeLobe chosen = PROBE_GUIDE_LEARNED(group);
+        u.x              = clamp(select / max(chosen.weight, 1e-20), 0.0, 1.0);
+        direction        = HybridHenyeyGreensteinSample(chosen.axis, u, chosen.concentration);
     }
     else if (ray < hemisphereCount + localCount + learnedCount + environmentCount)
     {
@@ -138,17 +151,28 @@ vec4 ProbeSampleDirection(uint        index,
         probability = ProbeCDFBoundary(index, bin + 1u) - ProbeCDFBoundary(index, bin);
     }
     float localPdf = 0.0;
-    for (uint i = 0u; i < 8u; ++i)
+    if (localCount != 0u)
     {
-        localPdf += weights[i] * ProbeLightPDF(axes[i], direction, lobes[i]);
+        for (uint i = 0u; i < 8u; ++i)
+        {
+            float w = PROBE_GUIDE_WEIGHT(i);
+            if (w > 0.0)
+            {
+                localPdf += w * ProbeLightPDF(PROBE_GUIDE_AXIS(i), direction, PROBE_GUIDE_LOBE(i));
+            }
+        }
     }
     float learnedPdf = 0.0;
     if (learnedCount != 0u)
     {
         for (uint i = 0u; i < 3u; ++i)
         {
-            vec3 chord  = direction - learned[i].axis;
-            learnedPdf += learned[i].weight * HybridHenyeyGreensteinPDF(.5 * dot(chord, chord), learned[i].concentration);
+            ProbeLobe lobe = PROBE_GUIDE_LEARNED(i);
+            if (lobe.weight > 0.0)
+            {
+                vec3 chord  = direction - lobe.axis;
+                learnedPdf += lobe.weight * HybridHenyeyGreensteinPDF(.5 * dot(chord, chord), lobe.concentration);
+            }
         }
     }
     bool  source;

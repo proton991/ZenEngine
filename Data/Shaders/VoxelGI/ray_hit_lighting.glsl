@@ -353,7 +353,7 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     vec3 reflectance = RayHitReflectance(hit, material, emission, f0Roughness);
     vec3 normal      = RayHitNormal(hit, material, weights);
 #            ifdef NATIVE_GLOSSY_CACHE
-    if ((hitPayload.skipNormalMap & kGlossyDirectCone) != 0u)
+    if ((hitPayload.skipNormalMap & (kGlossyDirectCone | kGlossySampledRough)) == kGlossyDirectCone)
     {
         return any(greaterThan(f0Roughness.rgb, vec3(0))) ? SampledHitLights(hit, normal, seed, true, vec3(0), f0Roughness)
                                                           : vec3(0);
@@ -394,7 +394,7 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     }
     bool returnLobe           = (hitPayload.skipNormalMap & kGlossyReturnLobe) != 0u && hitPayload.continuation == 0u;
     hitPayload.reflectedLobe  = uvec2(0);
-    radiance                 += GlossyHitLighting(hit, normal, seed, mirror ? reflectance : vec3(0), f0Roughness, returnLobe);
+    radiance += GlossyHitLighting(hit, normal, seed, mirror ? reflectance : vec3(0), f0Roughness, returnLobe, diffuse);
 #            endif
 #        else
     diffuse = SampledHitDiffuse(hit, normal, seed, true);
@@ -406,7 +406,7 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
         HybridRayResult backHit = hit;
         backHit.normal          = -hit.normal;
 #        ifdef NATIVE_GLOSSY_CACHE
-        vec3 backDiffuse = mirror ? GlossyHitLighting(backHit, -normal, seed, vec3(1), vec4(0), false)
+        vec3 backDiffuse = mirror ? GlossyHitLighting(backHit, -normal, seed, vec3(1), vec4(0), false, vec3(0))
                                   : SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true);
 #        else
         vec3 backDiffuse = SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true);

@@ -58,7 +58,8 @@ vec3 SampledHitLights(HybridRayResult hit, vec3 normal, uint seed, bool exactLig
                 if ((hitPayload.skipNormalMap & kGlossyDirectCone) != 0u)
                 {
                     float roughness = unpackUnorm4x8(hitPayload.skipNormalMap).z;
-                    float travelled = gl_HitTEXT + uintBitsToFloat(hitPayload.seed);
+                    float prior     = (hitPayload.skipNormalMap & kGlossySampledRough) == 0u ? uintBitsToFloat(hitPayload.seed) : 0.0;
+                    float travelled = gl_HitTEXT + prior;
                     float coneAlpha = roughness * roughness * (1.0 + travelled / max(distanceToLight, 1e-6));
                     // Combine the angular widths of the receiver and secondary GGX
                     // distribution. At a local light the footprint grows with path length.
@@ -71,13 +72,17 @@ vec3 SampledHitLights(HybridRayResult hit, vec3 normal, uint seed, bool exactLig
             vec3 radiance = incoming * cosine * response;
             if (gi.limits.z > 0.5 && (i == int(sceneUbo.lightInfo.x) || light.coneShadow.z > 0.0))
             {
+                float weight = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
                 if (exactLights)
                 {
-                    result += radiance * HitDiffuseVisibility(hit, light, i);
+                    // Skip shadow queries for distant negligible lights below display precision.
+                    if (weight > 1e-4)
+                    {
+                        result += radiance * HitDiffuseVisibility(hit, light, i);
+                    }
                 }
                 else
                 {
-                    float weight    = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
                     float u         = float(HybridHash(stream + uint(i)) >> 8) / 16777216.0;
                     shadowedWeight += weight;
                     if (weight > 0.0 && u * shadowedWeight < weight)

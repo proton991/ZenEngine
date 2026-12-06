@@ -146,15 +146,27 @@ uint ProbeInvocationIndex(uint groupSize)
 ScreenProbe PreviousProbe(uint source)
 {
     uint index = source & 0x3fffffffu;
+#if ZEN_SCREEN_PROBE_HISTORY_FRAMES == 2
+    return previousProbes[0].values[index];
+#elif ZEN_SCREEN_PROBE_HISTORY_FRAMES == 3
+    return source >> 30u == 0u ? previousProbes[0].values[index] : previousProbes[1].values[index];
+#else
     return source >> 30u == 0u ? previousProbes[0].values[index]
          : source >> 30u == 1u ? previousProbes[1].values[index]
                                : previousProbes[2].values[index];
+#endif
 }
 vec4 PreviousLightingAt(uint source, uint index)
 {
+#if ZEN_SCREEN_PROBE_HISTORY_FRAMES == 2
+    return previousProbeLighting[0].values[index];
+#elif ZEN_SCREEN_PROBE_HISTORY_FRAMES == 3
+    return source >> 30u == 0u ? previousProbeLighting[0].values[index] : previousProbeLighting[1].values[index];
+#else
     return source >> 30u == 0u ? previousProbeLighting[0].values[index]
          : source >> 30u == 1u ? previousProbeLighting[1].values[index]
                                : previousProbeLighting[2].values[index];
+#endif
 }
 vec4 PreviousProbeLighting(uint source, uint item)
 {
@@ -164,18 +176,30 @@ vec4 PreviousProbeLighting(uint source, uint item)
 uvec2 PreviousProbeSpecular(uint source, uint texel)
 {
     uint index = (source & 0x3fffffffu) * ZEN_SCREEN_PROBE_ATLAS_CELLS + texel;
+#        if ZEN_SCREEN_PROBE_HISTORY_FRAMES == 2
+    return previousProbeSpecularData[0].values[index];
+#        elif ZEN_SCREEN_PROBE_HISTORY_FRAMES == 3
+    return source >> 30u == 0u ? previousProbeSpecularData[0].values[index] : previousProbeSpecularData[1].values[index];
+#        else
     return source >> 30u == 0u ? previousProbeSpecularData[0].values[index]
          : source >> 30u == 1u ? previousProbeSpecularData[1].values[index]
                                : previousProbeSpecularData[2].values[index];
+#        endif
 }
 #    endif
 #    ifdef SCREEN_CDF_WRITE
 uint PreviousProbeCDF(uint source, uint entry)
 {
     uint index = (source & 0x3fffffffu) * screenProbe.layoutInfo.z + entry;
+#        if ZEN_SCREEN_PROBE_HISTORY_FRAMES == 2
+    return previousProbeCDF[0].values[index];
+#        elif ZEN_SCREEN_PROBE_HISTORY_FRAMES == 3
+    return source >> 30u == 0u ? previousProbeCDF[0].values[index] : previousProbeCDF[1].values[index];
+#        else
     return source >> 30u == 0u ? previousProbeCDF[0].values[index]
          : source >> 30u == 1u ? previousProbeCDF[1].values[index]
                                : previousProbeCDF[2].values[index];
+#        endif
 }
 #    endif
 uint ProbeMatureBatches()
@@ -437,86 +461,96 @@ float ProbeColdAge(uint index)
 }
 #    endif
 #    ifdef SCREEN_REPROJECT_LANES
+#        ifndef SCREEN_REPROJECT_SLOTS
+#            define SCREEN_REPROJECT_SLOTS 1u
+#        endif
+#        ifndef SCREEN_REPROJECT_SLOT
+#            define SCREEN_REPROJECT_SLOT 0u
+#        endif
 // A relocated probe samples the previous field at its new world position.
 // Keep raw histories at their original anchors. Repeated feedback of spatially
 // filtered lighting would move energy along the camera path on each relocation.
-shared uint  pastIndices[18];
-shared float pastWeights[18];
-shared vec2  pastOffsets[18];
-shared float pastSupport;
-shared float pastWeightSum;
-void         ProbeHistoryFootprint(ScreenProbe probe, vec4 nearest, uint lane)
+shared uint  pastIndices[SCREEN_REPROJECT_SLOTS][18];
+shared float pastWeights[SCREEN_REPROJECT_SLOTS][18];
+shared vec2  pastOffsets[SCREEN_REPROJECT_SLOTS][18];
+shared float pastSupport[SCREEN_REPROJECT_SLOTS];
+shared float pastWeightSum[SCREEN_REPROJECT_SLOTS];
+void         ProbeHistoryFootprint(ScreenProbe probe, vec4 nearest, uint lane, bool enabled)
 {
-    uint  frame = probe.source.x >> 30u;
-    vec2  pixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[frame]);
-    ivec2 tile  = ivec2(floor(pixel / float(screenProbe.spacing)));
-    vec4  clip  = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
-    // How far this probe's chain trusts the taps' junction distances (ProbeContactConfidence).
-    float contactConfidence = ProbeContactConfidence(probe.normal.w);
-    for (uint tap = lane; tap < 18u; tap += SCREEN_REPROJECT_LANES)
+    uint slot = SCREEN_REPROJECT_SLOT;
+    if (enabled)
     {
-        uint  neighbor = tap / 2u;
-        ivec2 cell     = tile + ivec2(int(neighbor % 3u) - 1, int(neighbor / 3u) - 1);
-        float weight   = 0.0;
-        vec2  offset   = vec2(0);
-        uint  index    = 0u;
-        if (all(greaterThanEqual(cell, ivec2(0))) && all(lessThan(cell, ivec2(screenProbe.grid.xy))))
+        uint  frame = probe.source.x >> 30u;
+        vec2  pixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[frame]);
+        ivec2 tile  = ivec2(floor(pixel / float(screenProbe.spacing)));
+        vec4  clip  = screenProbe.projectionView * vec4(probe.position.xyz, 1.0);
+        // How far this probe's chain trusts the taps' junction distances (ProbeContactConfidence).
+        float contactConfidence = ProbeContactConfidence(probe.normal.w);
+        for (uint tap = lane; tap < 18u; tap += SCREEN_REPROJECT_LANES)
         {
-            uint base = uint(cell.x) + screenProbe.grid.x * uint(cell.y);
-            index     = ((tap & 1u) == 0u ? base : screenProbe.grid.z + base / screenProbe.adaptiveTiles) | (frame << 30u);
-            ScreenProbe old = PreviousProbe(index);
-            if (old.source.w == probe.source.w && old.position.w != 0.0
-                && ((tap & 1u) == 0u || all(equal(ivec2(old.source.yz / screenProbe.spacing), cell))))
+            uint  neighbor = tap / 2u;
+            ivec2 cell     = tile + ivec2(int(neighbor % 3u) - 1, int(neighbor / 3u) - 1);
+            float weight   = 0.0;
+            vec2  offset   = vec2(0);
+            uint  index    = 0u;
+            if (all(greaterThanEqual(cell, ivec2(0))) && all(lessThan(cell, ivec2(screenProbe.grid.xy))))
             {
-                offset    = (ProbeProject(old.position.xyz, screenProbe.previousProjectionViews[frame]) - pixel)
-                          / (1.25 * float(screenProbe.spacing));
-                vec2 tent = max(vec2(1) - abs(offset), vec2(0));
-                weight    = tent.x * tent.y * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old);
-                if (weight > 0.0 && contactConfidence > 0.0)
+                uint base = uint(cell.x) + screenProbe.grid.x * uint(cell.y);
+                index     = ((tap & 1u) == 0u ? base : screenProbe.grid.z + base / screenProbe.adaptiveTiles) | (frame << 30u);
+                ScreenProbe old = PreviousProbe(index);
+                if (old.source.w == probe.source.w && old.position.w != 0.0
+                    && ((tap & 1u) == 0u || all(equal(ivec2(old.source.yz / screenProbe.spacing), cell))))
                 {
-                    float oldReach = PreviousProbeLighting(index, kProbeSource).x;
-                    vec4  surface  = nearest;
-                    if (oldReach > 0.0 && (surface.w <= 0.0 || oldReach < surface.w))
+                    offset    = (ProbeProject(old.position.xyz, screenProbe.previousProjectionViews[frame]) - pixel)
+                              / (1.25 * float(screenProbe.spacing));
+                    vec2 tent = max(vec2(1) - abs(offset), vec2(0));
+                    weight    = tent.x * tent.y * ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old);
+                    if (weight > 0.0 && contactConfidence > 0.0)
                     {
-                        uint packed = floatBitsToUint(PreviousProbeLighting(index, kProbeSource + 1u).x);
-                        surface     = vec4(DecodeGBufferNormal(unpackUnorm2x16(packed)), oldReach);
-                    }
-                    if (surface.w > 0.0)
-                    {
-                        float across       = abs(dot(probe.position.xyz - old.position.xyz, surface.xyz));
-                        float minimumReach = .5 * ProbeDirectionSpacing(clip, probe.normal.xyz, surface.xyz);
-                        // Reject cross-seam relocations symmetrically using the closer contact distance,
-                        // floored at half a probe spacing so sub-tile shifts along a sloping crease keep history.
-                        weight *= exp2(-8.0 * contactConfidence * across / max(surface.w, minimumReach));
+                        float oldReach = PreviousProbeLighting(index, kProbeSource).x;
+                        vec4  surface  = nearest;
+                        if (oldReach > 0.0 && (surface.w <= 0.0 || oldReach < surface.w))
+                        {
+                            uint packed = floatBitsToUint(PreviousProbeLighting(index, kProbeSource + 1u).x);
+                            surface     = vec4(DecodeGBufferNormal(unpackUnorm2x16(packed)), oldReach);
+                        }
+                        if (surface.w > 0.0)
+                        {
+                            float across       = abs(dot(probe.position.xyz - old.position.xyz, surface.xyz));
+                            float minimumReach = .5 * ProbeDirectionSpacing(clip, probe.normal.xyz, surface.xyz);
+                            // Reject cross-seam relocations symmetrically using the closer contact distance,
+                            // floored at half a probe spacing so sub-tile shifts along a sloping crease keep history.
+                            weight *= exp2(-8.0 * contactConfidence * across / max(surface.w, minimumReach));
+                        }
                     }
                 }
             }
+            pastIndices[slot][tap] = index;
+            pastWeights[slot][tap] = weight;
+            pastOffsets[slot][tap] = weight * offset;
         }
-        pastIndices[tap] = index;
-        pastWeights[tap] = weight;
-        pastOffsets[tap] = weight * offset;
     }
     barrier();
-    if (lane == 0u)
+    if (enabled && lane == 0u)
     {
         float total = 0.0;
         vec2  first = vec2(0);
         for (uint tap = 0u; tap < 18u; ++tap)
         {
-            total += pastWeights[tap];
-            first += pastOffsets[tap];
+            total += pastWeights[slot][tap];
+            first += pastOffsets[slot][tap];
         }
-        vec2 offset   = abs(first) / max(total, 1e-20);
-        pastWeightSum = total;
+        vec2 offset         = abs(first) / max(total, 1e-20);
+        pastWeightSum[slot] = total;
         // Near a disocclusion the available anchors may all lie to one side.
         // Only the overlapping part of their footprint supplies prior samples.
-        pastSupport = min(total, 1.0) * max(1.0 - max(offset.x, offset.y), 0.0);
+        pastSupport[slot] = min(total, 1.0) * max(1.0 - max(offset.x, offset.y), 0.0);
     }
     barrier();
 }
 void ProbeHistoryFootprint(ScreenProbe probe, uint lane)
 {
-    ProbeHistoryFootprint(probe, vec4(0), lane);
+    ProbeHistoryFootprint(probe, vec4(0), lane, true);
 }
 // radianceVariance is the error variance of the footprint's value as this probe's prior. The spread of the
 // taps around their mean also counts a smooth gradient, which the tent-weighted value follows, and each tap's
@@ -528,6 +562,7 @@ void ProbeHistoryFootprint(ScreenProbe probe, uint lane)
 // or where the fit would exceed the plain spread, keep the plain spread less the noise.
 vec4 ProbePastValue(ScreenProbe probe, uint item, out float radianceVariance)
 {
+    uint  slot       = SCREEN_REPROJECT_SLOT;
     vec4  value      = vec4(0);
     float second     = 0.0;
     vec2  offsetMean = vec2(0), lumaOffset = vec2(0);
@@ -536,10 +571,10 @@ vec4 ProbePastValue(ScreenProbe probe, uint item, out float radianceVariance)
     float squares      = 0.0;
     for (uint tap = 0u; tap < 18u; ++tap)
     {
-        float weight = pastWeights[tap];
+        float weight = pastWeights[slot][tap];
         if (weight > 0.0)
         {
-            uint index       = pastIndices[tap];
+            uint index       = pastIndices[slot][tap];
             vec4 sampleValue = PreviousProbeLighting(index, item);
             if ((item & 3u) == 3u)
             {
@@ -553,7 +588,7 @@ vec4 ProbePastValue(ScreenProbe probe, uint item, out float radianceVariance)
             if ((item & 3u) == 3u)
             {
                 float luma    = HybridLuminance(sampleValue.rgb);
-                vec2  offset  = pastOffsets[tap] / weight;
+                vec2  offset  = pastOffsets[slot][tap] / weight;
                 second       += weight * luma * luma;
                 offsetMean   += weight * offset;
                 lumaOffset   += weight * luma * offset;
@@ -566,7 +601,7 @@ vec4 ProbePastValue(ScreenProbe probe, uint item, out float radianceVariance)
             value += sampleValue * weight;
         }
     }
-    float total       = max(pastWeightSum, 1e-20);
+    float total       = max(pastWeightSum[slot], 1e-20);
     value            /= total;
     float mean        = HybridLuminance(value.rgb);
     float noise       = tapNoise / total;
@@ -600,7 +635,7 @@ float ProbeRelocatedBatches(vec4 statistics, float measuredBatches, float spatia
     float frameVariance = max(statistics.w, statistics.y - statistics.x * statistics.x);
     float priorVariance = frameVariance + ProbeHistoryWindow(statistics.z) * spatialVariance;
     float fraction      = priorVariance > 0.0 ? frameVariance / priorVariance : 1.0;
-    return measuredBatches * pastSupport * fraction;
+    return measuredBatches * pastSupport[SCREEN_REPROJECT_SLOT] * fraction;
 }
 #    endif
 // Each direction distribution stores its normalized first angular moment and radiant weight.

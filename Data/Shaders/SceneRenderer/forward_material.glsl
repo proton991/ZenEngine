@@ -120,6 +120,20 @@ vec3 Prefiltered(vec3 direction, float roughness)
                vec3(0));
 }
 
+// Non-base lobes (anisotropy, clearcoat, retroreflection, sheen) sample envPrefilteredMap at a
+// different direction or roughness than the isotropic base lobe subtracted into hybridReflectedRadiance.
+// Adding a negative isotropic sun difference there carves black/blue holes; keep only the occluded
+// directional environment plus non-negative bounced scene radiance weighted by the hit fraction.
+vec3 PrefilteredLobe(vec3 direction, float roughness)
+{
+    vec3 env = textureLod(envPrefilteredMap, EnvironmentDirection(direction),
+                          roughness * float(textureQueryLevels(envPrefilteredMap) - 1))
+                   .rgb
+             * sceneUbo.environment.x * sceneUbo.environment.z;
+    return max(env * hybridSpecularVisibility + max(hybridReflectedRadiance, vec3(0)) * (1.0 - hybridSpecularVisibility),
+               vec3(0));
+}
+
 vec3 SheenEnvironment(MaterialSurface s, vec3 N, vec3 V)
 {
     vec3 result = vec3(0.0);
@@ -143,7 +157,7 @@ vec3 SheenEnvironment(MaterialSurface s, vec3 N, vec3 V)
             {
                 result += max(textureLod(envSourceMap, EnvironmentSourceDirection(L), 0.0).rgb * sceneUbo.environment.x
                                       * sceneUbo.environment.z * hybridSpecularVisibility
-                                  + hybridReflectedRadiance,
+                                  + max(hybridReflectedRadiance, vec3(0)) * (1.0 - hybridSpecularVisibility),
                               vec3(0))
                         * V_Sheen(nl, nv, s.sheenRoughness) * nl * 4.0 * vh / max(cosTheta, 1e-5);
             }
@@ -350,7 +364,9 @@ void main()
             float bend         = 1.0 - s.anisotropy * (1.0 - s.roughness);
             reflectionN        = SafeNormalize(mix(anisotropicN, N, bend * bend * bend * bend), N);
         }
-        color += Prefiltered(reflect(-V, reflectionN), s.roughness) * iblF;
+        vec3 baseSpecular = s.anisotropy > 0.0 ? PrefilteredLobe(reflect(-V, reflectionN), s.roughness)
+                                               : Prefiltered(reflect(-V, reflectionN), s.roughness);
+        color            += baseSpecular * iblF;
         if (s.retroreflection > 0.0)
         {
             vec3 retroV = reflect(-V, N);
@@ -361,9 +377,7 @@ void main()
                 float bend = 1.0 - s.anisotropy * (1.0 - s.roughness);
                 retroN     = SafeNormalize(mix(bent, N, bend * bend * bend * bend), N);
             }
-            color += s.retroreflection
-                   * (Prefiltered(reflect(-retroV, retroN), s.roughness) - Prefiltered(reflect(-V, reflectionN), s.roughness))
-                   * iblF;
+            color += s.retroreflection * (PrefilteredLobe(reflect(-retroV, retroN), s.roughness) - baseSpecular) * iblF;
         }
         if (s.diffuseTransmission > 0.0)
         {
@@ -385,7 +399,7 @@ void main()
             vec3  coatF    = F_Schlick(vec3(0.04), coatNV);
             vec2  coatBRDF = texture(lutBRDFMap, vec2(coatNV, s.clearcoatRoughness)).rg;
             color = color * (vec3(1.0) - s.clearcoat * coatF)
-                  + s.clearcoat * Prefiltered(reflect(-V, coatN), s.clearcoatRoughness) * (coatF * coatBRDF.x + coatBRDF.y)
+                  + s.clearcoat * PrefilteredLobe(reflect(-V, coatN), s.clearcoatRoughness) * (coatF * coatBRDF.x + coatBRDF.y)
                         * s.ao;
         }
 #ifdef LIGHTING_CAPTURE

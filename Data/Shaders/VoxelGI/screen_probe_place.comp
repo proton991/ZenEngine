@@ -122,10 +122,10 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile, out bool creaseReceiver)
     uint lane = gl_LocalInvocationID.x;
     ProbeLoadBaseSupport(tile, lane);
     barrier();
-    // Cover every pixel when a slot owns one tile. When it owns four,
-    // stratify the same workgroup across their four pixel footprints.
-    uint        stride            = screenProbe.adaptiveTiles == 1u ? 1u : 2u;
-    uint        side              = screenProbe.spacing / stride;
+    // Cover up to 64 stratified receiver candidates per adaptive slot (matching the 64-lane workgroup).
+    uint        targetSide        = screenProbe.adaptiveTiles == 1u ? 8u : 4u;
+    uint        pixelStride       = max(1u, screenProbe.spacing / targetSide);
+    uint        side              = screenProbe.spacing / pixelStride;
     uint        candidatesPerTile = side * side;
     uint        count             = min(screenProbe.adaptiveTiles, screenProbe.grid.z - tile) * candidatesPerTile;
     ScreenProbe candidate         = ScreenProbe(vec4(0), vec4(0, 0, 1, 1), uvec4(0xffffffffu, 0, 0, 0));
@@ -134,7 +134,7 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile, out bool creaseReceiver)
         uint  candidateTile = tile + lane / candidatesPerTile;
         uvec2 origin = uvec2(candidateTile % screenProbe.grid.x, candidateTile / screenProbe.grid.x) * screenProbe.spacing;
         uint  corner = lane % candidatesPerTile;
-        uvec2 pixel  = origin + stride / 2u + stride * uvec2(corner % side, corner / side);
+        uvec2 pixel  = origin + pixelStride / 2u + pixelStride * uvec2(corner % side, corner / side);
         if (all(lessThan(pixel, uvec2(hybrid.resolution.xy))))
         {
             candidate = ProbeReceiver(ivec2(pixel));
@@ -183,6 +183,56 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile, out bool creaseReceiver)
     candidate.position.w *= float(gains[0] > 0.0);
     return candidate;
 }
+bool EvaluatePredecessorCandidate(ScreenProbe probe,
+                                  uint        history,
+                                  ivec2       oldTile,
+                                  int         x,
+                                  int         y,
+                                  uint        kind,
+                                  float       minWeight,
+                                  out uint    previousIndex,
+                                  out float   weight)
+{
+    previousIndex    = 0xffffffffu;
+    weight           = 0.0;
+    ivec2 coordinate = oldTile + ivec2(x, y);
+    if (all(greaterThanEqual(coordinate, ivec2(0))) && all(lessThan(coordinate, ivec2(screenProbe.grid.xy))))
+    {
+        uint oldBase = uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x;
+        // Adjacent base tiles can refer to the same adaptive history.
+        if (kind == 1u && x > -1 && coordinate.x > 0 && oldBase % screenProbe.adaptiveTiles != 0u)
+        {
+            return false;
+        }
+        uint candidateIndex =
+            (kind == 0u ? oldBase : screenProbe.grid.z + oldBase / screenProbe.adaptiveTiles) | (history << 30u);
+        ScreenProbe old             = PreviousProbe(candidateIndex);
+        vec2        pixel           = ProbeProject(old.position.xyz, screenProbe.projectionView);
+        vec2        displacement    = pixel - (vec2(probe.source.yz) + .5);
+        float       distanceSquared = dot(displacement, displacement);
+        float       alignment       = dot(old.normal.xyz, probe.normal.xyz);
+        bool        stable          = old.position.w != 0.0 && old.source.w == probe.source.w && alignment > .98
+                                   && distanceSquared < 2.25 * float(screenProbe.spacing * screenProbe.spacing);
+        ivec2 oldReceiver = ivec2(floor(pixel));
+        if (stable && HybridInView(oldReceiver))
+        {
+            float candidateWeight  = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) / (1.0 + distanceSquared);
+            candidateWeight       *= 1.0 + min(old.normal.w, 64.0) / 64.0;
+            if (candidateWeight > minWeight)
+            {
+                // Only a better candidate needs a G-buffer read to validate its projected surface.
+                ScreenProbe surface = ProbeReceiver(oldReceiver);
+                if (surface.source.w == old.source.w && ProbePlaneWeight(surface.position.xyz, surface.normal.xyz, old) > .5)
+                {
+                    previousIndex = candidateIndex;
+                    weight        = candidateWeight;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 void main()
 {
     uint index = kAdaptive ? ProbeGroupIndex() + screenProbe.grid.z : ProbeInvocationIndex(64u);
@@ -193,66 +243,77 @@ void main()
                                            + (screenProbe.spacing / 2u));
         bool        creaseReceiver = false;
         ScreenProbe probe          = kAdaptive ? ProbeAdaptiveReceiver(tile, creaseReceiver) : ProbeReceiver(center);
-        if (kAdaptive && gl_LocalInvocationID.x != 0u)
-        {
-            return;
-        }
         if (probe.position.w != 0.0 && screenProbe.control.y != 0.0)
         {
-            float best = 0.0;
-            for (uint history = 0u; history < uint(screenProbe.control.y); ++history)
+            if (kAdaptive)
             {
-                vec2  oldPixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[history]);
-                ivec2 oldTile  = ivec2(floor(oldPixel / float(screenProbe.spacing)));
-                for (int y = -1; y <= 1; ++y)
+                // Evaluate all history x 3x3 x 2 predecessor candidates (at most 54) in parallel across the 64-lane group.
+                uint  lane            = gl_LocalInvocationID.x;
+                uint  totalCandidates = uint(screenProbe.control.y) * 18u;
+                uint  candidateSource = 0xffffffffu;
+                float candidateWeight = 0.0;
+                if (lane < totalCandidates)
                 {
-                    for (int x = -1; x <= 1; ++x)
+                    uint  history  = lane / 18u;
+                    uint  rem      = lane % 18u;
+                    uint  neighbor = rem / 2u;
+                    uint  kind     = rem & 1u;
+                    int   x        = int(neighbor % 3u) - 1;
+                    int   y        = int(neighbor / 3u) - 1;
+                    vec2  oldPixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[history]);
+                    ivec2 oldTile  = ivec2(floor(oldPixel / float(screenProbe.spacing)));
+                    EvaluatePredecessorCandidate(probe, history, oldTile, x, y, kind, .001, candidateSource, candidateWeight);
+                }
+                gains[lane]   = candidateWeight;
+                winners[lane] = candidateSource;
+                barrier();
+                for (uint stride = 32u; stride != 0u; stride /= 2u)
+                {
+                    if (lane < stride && gains[lane + stride] > gains[lane])
                     {
-                        ivec2 coordinate = oldTile + ivec2(x, y);
-                        if (all(greaterThanEqual(coordinate, ivec2(0)))
-                            && all(lessThan(coordinate, ivec2(screenProbe.grid.xy))))
+                        gains[lane]   = gains[lane + stride];
+                        winners[lane] = winners[lane + stride];
+                    }
+                    barrier();
+                }
+                if (gains[0] > 0.0)
+                {
+                    probe.source.x = winners[0];
+                }
+            }
+            else
+            {
+                float best = 0.0;
+                for (uint history = 0u; history < uint(screenProbe.control.y); ++history)
+                {
+                    vec2  oldPixel = ProbeProject(probe.position.xyz, screenProbe.previousProjectionViews[history]);
+                    ivec2 oldTile  = ivec2(floor(oldPixel / float(screenProbe.spacing)));
+                    for (int y = -1; y <= 1; ++y)
+                    {
+                        for (int x = -1; x <= 1; ++x)
                         {
-                            uint oldBase = uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x;
                             for (uint kind = 0u; kind < 2u; ++kind)
                             {
-                                // Adjacent base tiles can refer to the same adaptive history.
-                                if (kind == 1u && x > -1 && coordinate.x > 0 && oldBase % screenProbe.adaptiveTiles != 0u)
+                                uint  candidateSource;
+                                float candidateWeight;
+                                if (EvaluatePredecessorCandidate(probe, history, oldTile, x, y, kind, max(best, .001),
+                                                                 candidateSource, candidateWeight))
                                 {
-                                    continue;
-                                }
-                                uint previousIndex =
-                                    kind == 0u ? oldBase : screenProbe.grid.z + oldBase / screenProbe.adaptiveTiles;
-                                previousIndex               |= history << 30u;
-                                ScreenProbe old              = PreviousProbe(previousIndex);
-                                vec2        pixel            = ProbeProject(old.position.xyz, screenProbe.projectionView);
-                                vec2        displacement     = pixel - (vec2(probe.source.yz) + .5);
-                                float       distanceSquared  = dot(displacement, displacement);
-                                float       alignment        = dot(old.normal.xyz, probe.normal.xyz);
-                                bool        stable = old.position.w != 0.0 && old.source.w == probe.source.w && alignment > .98
-                                                  && distanceSquared < 2.25 * float(screenProbe.spacing * screenProbe.spacing);
-                                ivec2       oldReceiver = ivec2(floor(pixel));
-                                if (stable && HybridInView(oldReceiver))
-                                {
-                                    float weight =
-                                        ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) / (1.0 + distanceSquared);
-                                    weight *= 1.0 + min(old.normal.w, 64.0) / 64.0;
-                                    if (weight > best && weight > .001)
-                                    {
-                                        // Only a better candidate needs a G-buffer read to validate its projected surface.
-                                        ScreenProbe surface = ProbeReceiver(oldReceiver);
-                                        if (surface.source.w == old.source.w
-                                            && ProbePlaneWeight(surface.position.xyz, surface.normal.xyz, old) > .5)
-                                        {
-                                            best           = weight;
-                                            probe.source.x = previousIndex;
-                                        }
-                                    }
+                                    best           = candidateWeight;
+                                    probe.source.x = candidateSource;
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+        if (kAdaptive && gl_LocalInvocationID.x != 0u)
+        {
+            return;
+        }
+        if (probe.position.w != 0.0 && screenProbe.control.y != 0.0)
+        {
             // Without a coplanar predecessor (often detailed geometry during motion) the probe
             // starts fresh. Borrowing a differently oriented neighbor's history was biased
             // more than one frame of the young-probe ray allocation is noisy.

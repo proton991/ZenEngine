@@ -740,15 +740,6 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                                              "VoxelGI/screen_probe_gather_sources.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherDiffuseSourcesSP",
                                              "VoxelGI/screen_probe_gather_diffuse_sources.comp.spv"));
-        if (pRenderDevice->GetGPUInfo().rayTracing.indirect)
-        {
-            StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyTemporalIndirectSP",
-                                                 "VoxelGI/glossy_reflection_temporal_indirect.comp.spv"));
-            StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherIndirectSP",
-                                                 "VoxelGI/screen_probe_gather_indirect.comp.spv"));
-            StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherSourcesIndirectSP",
-                                                 "VoxelGI/screen_probe_gather_sources_indirect.comp.spv"));
-        }
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeHistorySourcesSP",
                                              "VoxelGI/screen_probe_history_sources.comp.spv"));
         StoreProgram(ZEN_NEW()
@@ -785,12 +776,6 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path = "VoxelGI/glossy_reflection_uncovered.rgen.spv";
                 StoreProgram(
                     ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncovered{}SP", bits)), screenModules));
-                if (pRenderDevice->GetGPUInfo().rayTracing.indirect)
-                {
-                    screenModules[0].path = "VoxelGI/glossy_reflection_uncovered_indirect.rgen.spv";
-                    StoreProgram(ZEN_NEW() RayTracingFileSP(
-                        pRenderDevice, NameID(fmt::format("GlossyUncoveredIndirect{}SP", bits)), screenModules));
-                }
                 for (bool noGuide : {false, true})
                 {
                     for (bool restir : {false, true})

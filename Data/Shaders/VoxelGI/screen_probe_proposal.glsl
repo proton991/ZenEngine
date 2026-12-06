@@ -13,6 +13,9 @@
 layout(local_size_x = 64) in;
 shared float weights[64];
 shared float retainedFrames[2];
+shared vec4  sharedLightDirPower[MAX_SCENE_LIGHTS + 1];
+shared float sharedLightScore[MAX_SCENE_LIGHTS + 1];
+shared uvec2 sharedLocalLightMask;
 #ifdef SCREEN_PROBE_SAMPLE_HITS
 shared uint      sharedCDF[ZEN_SCREEN_PROBE_PROPOSAL_WORDS];
 shared vec3      guideAxes[8];
@@ -22,6 +25,7 @@ shared ProbeLobe guideLearned[3];
 shared float     guideWeightSum;
 shared float     guideLearnedWeight;
 #    define SCREEN_PROBE_CDF_WORD(index, word) sharedCDF[(word)]
+#    define SCREEN_PROBE_SHARED_GUIDES
 float ProbeColdAge(uint index)
 {
     return float(sharedCDF[32u] >> 24u);
@@ -99,7 +103,33 @@ void ProbeWriteLights(uint index, uint batches, float coldAge, uint selected[8])
     }
 }
 
-void ProbeRefreshLights(uint index, uint batches, float coldAge, ScreenProbe probe)
+void ProbePrepareLocalLights(ScreenProbe probe, uint lane)
+{
+    if (lane == 0u)
+    {
+        sharedLocalLightMask = uvec2(0u);
+    }
+    barrier();
+    uint lightCount = uint(int(sceneUbo.lightInfo.x) + 1);
+    if (lane < lightCount)
+    {
+        SceneLight light = lane == uint(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[lane];
+        if (light.directionType.w > .5 && light.colorIntensity.w > 0.0)
+        {
+            vec3  delta      = light.positionRange.xyz - probe.position.xyz;
+            float dist2      = max(dot(delta, delta), 1e-12);
+            vec3  dir        = delta * inversesqrt(dist2);
+            float power      = HybridLuminance(light.colorIntensity.rgb) * light.colorIntensity.w / dist2;
+            float importance = power * ProbeLightProjection(dot(probe.normal.xyz, dir));
+            sharedLightDirPower[lane] = vec4(dir, power);
+            sharedLightScore[lane]    = importance;
+            atomicOr(sharedLocalLightMask[lane >> 5u], 1u << (lane & 31u));
+        }
+    }
+    barrier();
+}
+
+void ProbeRefreshLights(uint index, uint batches, float coldAge)
 {
     float strongest[8];
     uint  selected[8];
@@ -108,17 +138,15 @@ void ProbeRefreshLights(uint index, uint batches, float coldAge, ScreenProbe pro
         strongest[slot] = 0.0;
         selected[slot]  = 0u;
     }
-
-    for (int i = 0; i <= int(sceneUbo.lightInfo.x); ++i)
+    for (uint word = 0u; word < 2u; ++word)
     {
-        SceneLight light = i == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[i];
-        if (light.directionType.w > .5 && light.colorIntensity.w > 0.0)
+        uint mask = sharedLocalLightMask[word];
+        while (mask != 0u)
         {
-            vec3  delta = light.positionRange.xyz - probe.position.xyz;
-            float dist2 = max(dot(delta, delta), 1e-12);
-            float power = HybridLuminance(light.colorIntensity.rgb) * light.colorIntensity.w / dist2;
-            ProbeRankLight(selected, strongest, power * ProbeLightProjection(dot(probe.normal.xyz, delta * inversesqrt(dist2))),
-                           uint(i + 1));
+            uint bit  = uint(findLSB(mask));
+            mask     &= mask - 1u;
+            uint i    = (word << 5u) + bit;
+            ProbeRankLight(selected, strongest, sharedLightScore[i], i + 1u);
         }
     }
     ProbeWriteLights(index, batches, coldAge, selected);
@@ -138,6 +166,7 @@ void main()
             }
             return;
         }
+        ProbePrepareLocalLights(probe, lane);
         uint  batches;
         float coldAge;
         if (screenProbe.layoutInfo.w == 1u)
@@ -147,7 +176,7 @@ void main()
             coldAge = 1.0;
             if (lane == 0u)
             {
-                ProbeRefreshLights(index, batches, coldAge, probe);
+                ProbeRefreshLights(index, batches, coldAge);
             }
         }
         else
@@ -167,7 +196,7 @@ void main()
                 // Rank the guiding lights from this frame's lights, so a light edit reaches the guides at once.
                 if (lane == 0u)
                 {
-                    ProbeRefreshLights(index, batches, coldAge, probe);
+                    ProbeRefreshLights(index, batches, coldAge);
                 }
                 if (lane < screenProbe.layoutInfo.z && (lane < 32u || lane > 33u))
                 {
@@ -199,29 +228,17 @@ void main()
                 // Use their inverse-square envelope to guide new probes before directional
                 // history has resolved bright reflectors. Tracing still uses the mixture PDF.
                 float prior = 0.0;
-                float strongest[8];
-                uint  selected[8];
-                for (uint slot = 0u; slot < 8u; ++slot)
+                for (uint word = 0u; word < 2u; ++word)
                 {
-                    strongest[slot] = 0.0;
-                    selected[slot]  = 0u;
-                }
-                for (int i = 0; i <= int(sceneUbo.lightInfo.x); ++i)
-                {
-                    SceneLight light = i == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[i];
-                    if (light.directionType.w > .5 && light.colorIntensity.w > 0.0)
+                    uint mask = sharedLocalLightMask[word];
+                    while (mask != 0u)
                     {
-                        vec3  delta      = light.positionRange.xyz - probe.position.xyz;
-                        float dist2      = max(dot(delta, delta), 1e-12);
-                        float cosine     = max(dot(delta * inversesqrt(dist2), direction), 0.0);
-                        float shape      = .04 / max(1.04 - cosine * cosine, .04);
-                        float power      = HybridLuminance(light.colorIntensity.rgb) * light.colorIntensity.w / dist2;
-                        float importance = power * ProbeLightProjection(dot(probe.normal.xyz, delta * inversesqrt(dist2)));
-                        if (lane == 0u)
-                        {
-                            ProbeRankLight(selected, strongest, importance, uint(i + 1));
-                        }
-                        prior += power * shape;
+                        uint  bit      = uint(findLSB(mask));
+                        mask          &= mask - 1u;
+                        vec4  dirPower = sharedLightDirPower[(word << 5u) + bit];
+                        float cosine   = max(dot(dirPower.xyz, direction), 0.0);
+                        float shape    = .04 / max(1.04 - cosine * cosine, .04);
+                        prior         += dirPower.w * shape;
                     }
                 }
                 value         += .25 * prior + 1e-6;
@@ -270,7 +287,7 @@ void main()
                 }
                 if (lane == 0u)
                 {
-                    ProbeWriteLights(index, batches, coldAge, selected);
+                    ProbeRefreshLights(index, batches, coldAge);
                 }
             }
         }
@@ -324,30 +341,16 @@ void main()
         uint totalSamples = batches * uint(ZEN_SCREEN_PROBE_RAYS);
         if (lane < totalSamples)
         {
-            vec3      axes[8];
-            float     lightWeights[8], lobes[8];
-            ProbeLobe learned[3];
-            for (uint i = 0u; i < 8u; ++i)
-            {
-                axes[i]         = guideAxes[i];
-                lightWeights[i] = guideWeights[i];
-                lobes[i]        = guideLobes[i];
-            }
-            for (uint i = 0u; i < 3u; ++i)
-            {
-                learned[i] = guideLearned[i];
-            }
             uint  seed       = ProbeAnchorSeed(probe);
             float weightSum  = guideWeightSum;
             bool  hasLearned = guideLearnedWeight > 0.0;
             for (uint sampleIndex = lane; sampleIndex < totalSamples; sampleIndex += 64u)
             {
-                uint ray   = sampleIndex % uint(ZEN_SCREEN_PROBE_RAYS);
-                uint batch = sampleIndex / uint(ZEN_SCREEN_PROBE_RAYS);
-                vec2 u     = ProbeBatchSample(index, seed, ray, batch, batches);
-                vec4 sampleRay =
-                    ProbeSampleDirection(index, ray, probe, u, weightSum, axes, lightWeights, lobes, learned, hasLearned);
-                uint address            = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
+                uint ray       = sampleIndex % uint(ZEN_SCREEN_PROBE_RAYS);
+                uint batch     = sampleIndex / uint(ZEN_SCREEN_PROBE_RAYS);
+                vec2 u         = ProbeBatchSample(index, seed, ray, batch, batches);
+                vec4 sampleRay = ProbeSampleDirection(index, ray, probe, u, weightSum, hasLearned);
+                uint address   = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
                 probeHits[address + 4u] = packUnorm2x16(EncodeGBufferNormal(sampleRay.xyz));
                 probeHits[address + 5u] = floatBitsToUint(sampleRay.w);
                 if (dot(probe.normal.xyz, sampleRay.xyz) > 0.0)

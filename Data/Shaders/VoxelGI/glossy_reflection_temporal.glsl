@@ -1,22 +1,10 @@
 #define GLOSSY_HISTORY_WRITE
 #define GLOSSY_RAW_READ
 #include "glossy_reflection.glsl"
-#ifdef GLOSSY_UNCOVERED_INDIRECT_INIT
-layout(std430, set = 1, binding = 143) writeonly buffer GlossyUncoveredIndirect
-{
-    uvec4 glossyUncoveredIndirect;
-};
-#endif
 layout(local_size_x = 8, local_size_y = 8) in;
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-#ifdef GLOSSY_UNCOVERED_INDIRECT_INIT
-    if (p == ivec2(0))
-    {
-        glossyUncoveredIndirect = uvec4(0u, 1u, 1u, 0u);
-    }
-#endif
     if (GlossyInView(p))
     {
         uint           index  = GlossyIndex(p);

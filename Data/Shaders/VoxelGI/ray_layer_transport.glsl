@@ -58,7 +58,8 @@ vec3 TraceOpticalLayers(RayLayer layer,
         uint nextSeed = seed ^ ((i + 1u) * 0x9e3779b9u);
 #ifdef HYBRID_RAY_PIPELINE
 #    ifdef ZEN_GLOSSY_REFLECTION
-        rayShading.x = (rayShading.y & kGlossyDirectCone) != 0u ? floatBitsToUint(travelled) : nextSeed;
+        bool directConeOnly = (rayShading.y & (kGlossyDirectCone | kGlossySampledRough)) == kGlossyDirectCone;
+        rayShading.x        = directConeOnly ? floatBitsToUint(travelled) : nextSeed;
 #    else
         rayShading.x = nextSeed;
 #    endif

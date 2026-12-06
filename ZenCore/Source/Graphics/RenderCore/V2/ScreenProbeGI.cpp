@@ -427,12 +427,11 @@ RDGComputePassDesc ScreenProbeGI::BeginGather(VoxelGIRenderer&           voxelGI
                                               const HybridGIUniformData& receiver,
                                               RHISampler*                sampler)
 {
-    const bool         sources        = m_uniforms.residualEnvironment != 0u;
-    const bool         bindGather     = sources && (m_useSpecular || m_pixelHistory[0].guide == nullptr);
-    const bool         indirectGlossy = m_useSpecular && m_glossy.GetUncoveredCapacity(voxelGI, receiver) != 0u;
+    const bool         sources    = m_uniforms.residualEnvironment != 0u;
+    const bool         bindGather = sources && (m_useSpecular || m_pixelHistory[0].guide == nullptr);
     RDGComputePassDesc gather;
-    gather.SetShaderProgramName(NameID(fmt::format("ScreenProbeGather{}{}{}SP", m_useSpecular ? "" : "Diffuse",
-                                                   bindGather ? "Sources" : "", indirectGlossy ? "Indirect" : "")));
+    gather.SetShaderProgramName(
+        NameID(fmt::format("ScreenProbeGather{}{}SP", m_useSpecular ? "" : "Diffuse", bindGather ? "Sources" : "")));
     if (sources)
     {
         RecordSources(gather, voxelGI, scene, receiver, sampler, bindGather);
@@ -650,7 +649,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     Bind(integrate, receiver, sampler);
     integrate.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
     integrate.BindStorageBuffer(recordedHits ? "ScreenProbeHits" : "ScreenProbeRays", recordedHits ? hits : rays);
-    Dispatch(graph, std::move(integrate), count);
+    Dispatch(graph, std::move(integrate), (count + 3u) / 4u);
     // The light the vertical filter's young-probe limit removes from base probes, which the spread pass hands to neighbours.
     buffer.name             = "screen_probe_clipped";
     buffer.size             = uint64_t(m_uniforms.grid.z) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);

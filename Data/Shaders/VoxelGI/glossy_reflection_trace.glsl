@@ -136,10 +136,16 @@ vec4 GlossyTraceRay(GIDenoiseGuide guide,
         }
         else
         {
-            vec3 origin    = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
-            uint footprint = mirror ? 0u : packUnorm4x8(vec4(0, 0, guide.roughness, 0));
-            rayShading =
-                uvec3(seed, mirror ? (kGlossyMirrorEndpoint | kGlossyReturnLobe) : (kGlossySampledRough | footprint), 3u);
+            vec3 origin     = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
+            uint footprint  = mirror ? 0u : packUnorm4x8(vec4(0, 0, guide.roughness, 0));
+            uint roughFlags = kGlossySampledRough | footprint;
+#ifdef GLOSSY_TRACE_UNCOVERED
+            if (!mirror && guide.roughness < glossy.control.z && GlossyHasReflectedLights() && gi.lighting.x > 0.0)
+            {
+                roughFlags |= kGlossyDirectCone;
+            }
+#endif
+            rayShading = uvec3(seed, mirror ? (kGlossyMirrorEndpoint | kGlossyReturnLobe) : roughFlags, 3u);
             HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
             if (hit.hit)
             {
@@ -170,76 +176,52 @@ vec4 GlossyTraceRay(GIDenoiseGuide guide,
     }
     return value;
 }
-#ifndef HYBRID_FIELD_TRAVERSAL
+#if !defined(HYBRID_FIELD_TRAVERSAL) && !defined(GLOSSY_TRACE_UNCOVERED)
 // A point light can occupy a tiny fraction of a rough reflection after another glossy hit.
-// Integrate the analytic specular term over the receiver lobe independently of the temporal estimate.
+// Trace one deterministic center cone convolved with the receiver's full GGX width so the
+// secondary highlight stays free of temporal lag while GlossySpatial filters across neighbours.
 vec3 GlossyDirectLighting(GIDenoiseGuide guide, vec3 view)
 {
     vec3 direct = vec3(0);
     if (GlossyHasReflectedLights() && gi.lighting.x > 0.0 && gi.volume.w > 0.0)
     {
-        vec3 origin = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
-        // Four overlapping cones cover nearby changes of reflector and shadow visibility.
-        // GGX slope width is roughness squared. Divide its squared width equally
-        // between the four angular offsets and their filtered secondary highlights.
-        float roughness = guide.roughness * sqrt(sqrt(0.5));
-        uint  footprint = packUnorm4x8(vec4(0, 0, roughness, 0));
-        float total     = 0.0;
-        for (uint i = 0u; i < 4u; ++i)
+        vec3 direction = reflect(-view, guide.normal);
+        if (dot(direction, guide.geometric) > 0.0)
         {
-            vec2  u          = vec2(.5, (float(i) + .5) * .25);
-            vec3  direction  = HybridGGXSample(guide.normal, view, roughness, u);
-            float weight     = HybridSmithG1(dot(guide.normal, direction), guide.roughness * guide.roughness);
-            total           += weight;
-            if (weight > 0.0 && dot(direction, guide.geometric) > 0.0)
+            vec3            origin    = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
+            uint            footprint = packUnorm4x8(vec4(0, 0, guide.roughness, 0));
+            rayShading                = uvec3(0u, kGlossyDirectCone | footprint, 3u);
+            HybridRayResult hit       = HardwareTraceRay(origin, direction, 1e20, true);
+            if (hit.hit)
             {
-                rayShading          = uvec3(0u, kGlossyDirectCone | footprint, 3u);
-                HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
-                if (hit.hit)
+                vec3     surface;
+                RayLayer layer = ReadRayLayer(hit, direction, 0u, surface);
+                if (layer.crossing != 0u)
                 {
-                    vec3     surface;
-                    RayLayer layer = ReadRayLayer(hit, direction, 0u, surface);
-                    if (layer.crossing != 0u)
-                    {
-                        surface +=
-                            TransmittedHitRadiance(layer, direction, length(hit.position - origin), 0u, 1.0, 0.0, 0.0, false);
-                    }
-                    direct += weight * surface;
+                    surface +=
+                        TransmittedHitRadiance(layer, direction, length(hit.position - origin), 0u, 1.0, 0.0, 0.0, false);
                 }
+                direct = surface * gi.volume.w;
             }
         }
-        direct *= gi.volume.w / max(total, 1e-20);
     }
     return direct;
 }
 #endif
 #ifdef GLOSSY_TRACE_UNCOVERED
-#    ifdef GLOSSY_UNCOVERED_INDIRECT
-layout(set = 1, binding = 90, rgba16f) writeonly uniform image2D probeSpecular;
-layout(std430, set = 1, binding = 144) readonly buffer GlossyUncoveredPixels
-{
-    uint glossyUncoveredPixels[];
-};
-#    else
 layout(set = 1, binding = 90, rgba16f) uniform image2D probeSpecular;
-#    endif
 #    ifndef HYBRID_FIELD_TRAVERSAL
 #        include "glossy_reflection_edges.glsl"
 #    endif
 #endif
 void main()
 {
-#ifdef GLOSSY_UNCOVERED_INDIRECT
-    uint  entry       = glossyUncoveredPixels[gl_LaunchIDEXT.x];
-    ivec2 p           = ivec2(entry & 0x7fffu, (entry >> 15u) & 0x7fffu);
-    bool  edgeResolve = (entry & (1u << 30u)) != 0u;
-#elif defined(HYBRID_FIELD_TRAVERSAL)
+#ifdef HYBRID_FIELD_TRAVERSAL
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 #else
     ivec2 p = ivec2(gl_LaunchIDEXT.xy);
 #endif
 #ifdef GLOSSY_TRACE_UNCOVERED
-#    ifndef GLOSSY_UNCOVERED_INDIRECT
     if (all(lessThan(p, imageSize(probeSpecular))))
     {
         float marker = imageLoad(probeSpecular, p).a;
@@ -247,11 +229,8 @@ void main()
         {
             return;
         }
-        bool edgeResolve = marker == kGlossyEdgeResolve;
-#    else
-    {
-#    endif
-        GIDenoiseGuide guide = DenoiseGuide(p);
+        bool           edgeResolve = marker == kGlossyEdgeResolve;
+        GIDenoiseGuide guide       = DenoiseGuide(p);
         // Uncovered receivers use their own direction and a stable endpoint sample.
         vec3  view      = DenoiseView(guide.position);
         vec3  direction = reflect(-view, guide.normal);
@@ -264,10 +243,6 @@ void main()
 #    else
         vec4 value = edgeResolve ? GlossyPixelMirror(p, guide, seed)
                                  : GlossyTraceRay(guide, direction, seed, mirror, false, distance, geometry);
-        if (!mirror)
-        {
-            value.rgb += GlossyDirectLighting(guide, view);
-        }
 #    endif
         if (!mirror && gi.lighting.y != 0.0)
         {
@@ -289,35 +264,25 @@ void main()
             vec3  view        = DenoiseView(guide.position);
             bool  mirror      = guide.roughness < glossy.control.w;
             bool  residualSky = (glossy.extent.z & 4u) != 0u;
-            uint  samples     = mirror ? 1u : 3u;
-            float hits        = 0.0;
-            value             = vec4(0);
-            for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
+            uint  sequence    = hybrid.sampling.x;
+            vec3  direction   = mirror
+                                  ? reflect(-view, guide.normal)
+                                  : HybridSpecularDirection(guide.normal, view, guide.roughness, uvec2(p), sequence, 0x91ac7u);
+            uint  seed        = HybridHash(HybridMorton(uvec2(p)) ^ HybridHash(sequence));
+            float hitDistance;
+            uvec2 hitGeometry;
+            value = GlossyTraceRay(guide, direction, seed, mirror, residualSky, hitDistance, hitGeometry);
+            if (mirror)
             {
-                uint sequence  = mirror ? hybrid.sampling.x : hybrid.sampling.x * samples + sampleIndex;
-                vec3 direction = mirror
-                                   ? reflect(-view, guide.normal)
-                                   : HybridSpecularDirection(guide.normal, view, guide.roughness, uvec2(p), sequence, 0x91ac7u);
-                uint seed      = HybridHash(HybridMorton(uvec2(p)) ^ HybridHash(sequence));
-                float hitDistance;
-                uvec2 hitGeometry;
-                value += GlossyTraceRay(guide, direction, seed, mirror, residualSky, hitDistance, hitGeometry);
-                if (mirror)
-                {
-                    geometry = hitGeometry;
-                }
-                distance += max(hitDistance, 0.0);
-                hits     += float(hitDistance >= 0.0);
+                geometry = hitGeometry;
             }
+            distance = max(hitDistance, 0.0);
 #    ifndef HYBRID_FIELD_TRAVERSAL
             if (!mirror)
             {
                 glint = GlossyDirectLighting(guide, view);
             }
 #    endif
-            // Each GGX sample carries an equal share of the estimate.
-            value    /= float(samples);
-            distance /= max(hits, 1.0);
         }
         uint index            = GlossyIndex(p);
         glossyRaw[index * 2u] = value;
