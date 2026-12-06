@@ -539,6 +539,21 @@ public:
         return m_options.frames == 0 || frame < m_options.frames || m_graphWindow->IsFrameCapturePending();
     }
 
+    bool ShouldPauseEditorRendering(const runtime::RuntimeWindow& play) const
+    {
+        const platform::NativeWindow* playWindow  = play.GetWindow();
+        const bool                    playVisible = playWindow != nullptr && !play.IsClosing() && !playWindow->IsMinimized();
+        bool                          pause       = false;
+        if (playVisible && play.GetState() != runtime::RuntimeState::Paused)
+        {
+            const platform::WindowExtent playExtent = playWindow->GetFramebufferExtent();
+            const bool                   hasSurface = playExtent.width > 0 && playExtent.height > 0;
+            const bool                   synced     = playWindow->IsFullscreen() || m_editorSyncedForPlay;
+            pause                                   = hasSurface && !m_window->IsFocused() && synced;
+        }
+        return pause;
+    }
+
     bool RenderIteration(uint32_t& frame, std::chrono::steady_clock::time_point& previous)
     {
         const bool returningToEditor = m_controller->GetPlaySession().IsClosing();
@@ -576,17 +591,24 @@ public:
 
         if (!m_exitRequested && valid)
         {
-            int width                                = 0;
-
-            int height                               = 0;
+            runtime::RuntimeWindow& play = m_controller->GetPlaySession();
+            if (!play.IsActive() || play.IsClosing() || play.GetState() == runtime::RuntimeState::Paused
+                || m_window->IsFocused())
+            {
+                m_editorSyncedForPlay = false;
+            }
 
             const platform::WindowExtent framebuffer = m_window->GetFramebufferExtent();
+            const int                    width       = int(framebuffer.width);
+            const int                    height      = int(framebuffer.height);
+            const bool                   pauseEditor = ShouldPauseEditorRendering(play);
+            if (pauseEditor != m_editorRenderPaused)
+            {
+                m_editorRenderPaused = pauseEditor;
+                LOGI("ZenEditor main-window rendering {}", pauseEditor ? "paused while Play is active" : "resumed");
+            }
 
-            width                                    = int(framebuffer.width);
-
-            height                                   = int(framebuffer.height);
-
-            if (width == 0 || height == 0)
+            if (width == 0 || height == 0 || pauseEditor)
             {
                 previous = std::chrono::steady_clock::now();
             }
@@ -695,8 +717,13 @@ public:
                 {
                     ++frame;
                 }
+
+                if (play.GetWindow() != nullptr && !play.IsClosing() && play.GetState() == runtime::RuntimeState::Running
+                    && !m_window->IsFocused())
+                {
+                    m_editorSyncedForPlay = true;
+                }
             }
-            runtime::RuntimeWindow& play = m_controller->GetPlaySession();
             if (valid && play.GetWindow() && !play.IsClosing())
             {
                 if (!m_playOverlay.IsInitialized() && !m_playOverlay.Initialize(*m_device, *play.GetWindow()))
@@ -842,6 +869,8 @@ private:
     UniquePtr<EditorContext>             m_context;
     UniquePtr<EditorWorkspace>           m_workspace;
     std::filesystem::path                m_settings;
+    bool                                 m_editorSyncedForPlay{false};
+    bool                                 m_editorRenderPaused{false};
     bool                                 m_exitRequested{false};
 };
 

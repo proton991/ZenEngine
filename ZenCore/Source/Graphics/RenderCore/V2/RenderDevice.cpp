@@ -604,6 +604,23 @@ bool RenderDevice::PrepareForResourceReconfiguration()
     return valid;
 }
 
+bool RenderDevice::ReleaseFrameGraphPool()
+{
+    bool valid = PrepareForResourceReconfiguration();
+
+    if (valid && m_frameRDG.Get() != nullptr)
+    {
+        valid = m_frameRDG->GetResourceManager()->TrimPool(true);
+
+        if (valid)
+        {
+            CollectCompletedResources();
+        }
+    }
+
+    return valid;
+}
+
 bool RenderDevice::PrepareForSceneReplacement()
 {
     const bool prepared = PrepareForResourceReconfiguration() && GDynamicRHI->ResetBindlessResources();

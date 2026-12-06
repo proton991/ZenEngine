@@ -162,6 +162,11 @@ TEST_P(EditorRendering, PlayWindowReusesSceneAndRestoresAfterPauseResizeAndQuit)
     editor.UpdatePlaySession();
     runtime::RuntimeWindow& play = editor.GetPlaySession();
     ASSERT_NE(play.GetWindow(), nullptr);
+    const rc::RDGPoolStats afterPlayStart = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+    EXPECT_EQ(afterPlayStart.assignedCount, 0u);
+    EXPECT_EQ(afterPlayStart.availableCount, 0u);
+    EXPECT_EQ(afterPlayStart.availableBytes, 0u);
+    EXPECT_EQ(afterPlayStart.retiringBytes, 0u);
     // Warm-up frames are rendered but neither shown nor counted.
     for (uint32_t index = 0; index < run.warmupFrames; ++index)
     {
@@ -242,6 +247,9 @@ TEST_P(EditorRendering, PlayWindowReusesSceneAndRestoresAfterPauseResizeAndQuit)
         EXPECT_EQ(editor.GetViewport().GetRenderView().height, resized.height);
         EXPECT_EQ(scene->GetVertexBuffer(), vertices);
     }
+    const rc::RDGPoolStats afterPlayResizes = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+    EXPECT_EQ(afterPlayResizes.availableCount, 0u);
+    EXPECT_EQ(afterPlayResizes.availableBytes, 0u);
     ASSERT_TRUE(play.Pause());
     const uint64_t            pausedFrame    = play.GetSceneFrame();
     const double              pausedTime     = play.GetSceneSeconds();
@@ -267,6 +275,11 @@ TEST_P(EditorRendering, PlayWindowReusesSceneAndRestoresAfterPauseResizeAndQuit)
     play.GetWindow()->RequestClose();
     editor.UpdatePlaySession();
     EXPECT_FALSE(editor.IsPreviewFrozen());
+    const rc::RDGPoolStats afterPlayClose = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+    EXPECT_EQ(afterPlayClose.assignedCount, 0u);
+    EXPECT_EQ(afterPlayClose.availableCount, 0u);
+    EXPECT_EQ(afterPlayClose.availableBytes, 0u);
+    EXPECT_EQ(afterPlayClose.retiringBytes, 0u);
     for (uint32_t index = 0; index < 24; ++index)
     {
         ASSERT_TRUE(editor.ResizeViewport(95 + (index % 8) * 17, 65 + (index % 6) * 13));
@@ -279,6 +292,11 @@ TEST_P(EditorRendering, PlayWindowReusesSceneAndRestoresAfterPauseResizeAndQuit)
     ASSERT_TRUE(play.Pause());
     play.Shutdown();
     EXPECT_EQ(play.GetWindow(), nullptr);
+    const rc::RDGPoolStats afterPlayShutdown = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+    EXPECT_EQ(afterPlayShutdown.assignedCount, 0u);
+    EXPECT_EQ(afterPlayShutdown.availableCount, 0u);
+    EXPECT_EQ(afterPlayShutdown.availableBytes, 0u);
+    EXPECT_EQ(afterPlayShutdown.retiringBytes, 0u);
     EXPECT_EQ(editor.GetViewport().GetRenderScene(), scene);
     EXPECT_TRUE(Frame(device, editor));
 }
@@ -472,9 +490,27 @@ TEST_P(EditorRendering, PlayFirstFrameMatchesEditorForPBRDepthAndGI)
         run.followWindow                         = false;
         run.vsync                                = false;
         ASSERT_TRUE(editor.StartOrResumeRuntime());
+        if (variant == 2)
+        {
+            const rc::RDGPoolStats beforePlayStart = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+            EXPECT_GT(beforePlayStart.allocatedBytes, 0u);
+        }
         editor.UpdatePlaySession();
+        if (variant == 2)
+        {
+            const rc::RDGPoolStats afterPlayStart = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+            EXPECT_EQ(afterPlayStart.assignedCount, 0u);
+            EXPECT_EQ(afterPlayStart.availableCount, 0u);
+            EXPECT_EQ(afterPlayStart.availableBytes, 0u);
+            EXPECT_EQ(afterPlayStart.retiringBytes, 0u);
+        }
         ASSERT_TRUE(editor.GetPlaySession().Render());
         ASSERT_EQ(editor.GetPlaySession().GetSceneFrame(), 1u);
+        if (variant == 2)
+        {
+            const rc::RDGPoolStats duringPlay = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+            EXPECT_GT(duringPlay.allocatedBytes, 0u);
+        }
         const HeapVector<uint8_t> actual = ReadScenePixels(device, editor.GetViewport().GetRenderView().color);
         ASSERT_EQ(actual.size(), expected.size());
         double totalDifference = 0;
@@ -487,6 +523,39 @@ TEST_P(EditorRendering, PlayFirstFrameMatchesEditorForPBRDepthAndGI)
         EXPECT_EQ(device.GetRendererServer()->RequestVoxelGI(), gi);
         ASSERT_TRUE(editor.GetPlaySession().Quit());
         editor.UpdatePlaySession();
+        if (variant == 2)
+        {
+            const rc::RDGPoolStats afterPlayClose = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+            EXPECT_EQ(afterPlayClose.assignedCount, 0u);
+            EXPECT_EQ(afterPlayClose.availableCount, 0u);
+            EXPECT_EQ(afterPlayClose.availableBytes, 0u);
+            EXPECT_EQ(afterPlayClose.retiringBytes, 0u);
+
+            // Resizing Play's scene target must flush prior-extent GI transients rather than retaining both sizes.
+            run.followWindow = true;
+            run.windowWidth  = 160;
+            run.windowHeight = 120;
+            ASSERT_TRUE(editor.StartOrResumeRuntime());
+            editor.UpdatePlaySession();
+            ASSERT_TRUE(editor.GetPlaySession().Render());
+            ASSERT_TRUE(editor.GetPlaySession().Render());
+            const rc::RDGPoolStats beforePlayResize = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+            EXPECT_GT(beforePlayResize.availableBytes, 0u);
+            editor.GetPlaySession().GetWindow()->SetSize(200, 140);
+            platform::NativeWindow::PollEvents();
+            ASSERT_TRUE(editor.GetPlaySession().Render());
+            const rc::RDGPoolStats afterPlayResize = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+            EXPECT_GT(afterPlayResize.assignedBytes, 0u);
+            EXPECT_EQ(afterPlayResize.availableCount, 0u);
+            EXPECT_EQ(afterPlayResize.availableBytes, 0u);
+            ASSERT_TRUE(editor.GetPlaySession().Quit());
+            editor.UpdatePlaySession();
+            const rc::RDGPoolStats afterResizedClose = device.GetCurrentFrameRDG()->GetResourceManager()->GetPoolStats();
+            EXPECT_EQ(afterResizedClose.assignedCount, 0u);
+            EXPECT_EQ(afterResizedClose.availableCount, 0u);
+            EXPECT_EQ(afterResizedClose.availableBytes, 0u);
+            EXPECT_EQ(afterResizedClose.retiringBytes, 0u);
+        }
     }
 }
 

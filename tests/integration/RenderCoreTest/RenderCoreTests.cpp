@@ -14002,6 +14002,106 @@ TEST_F(RenderCoreTest, ImportedShaderWritesStayLiveAndResizeDropsTheFrameGraphsI
     device->DestroyBuffer(output);
 }
 
+TEST_F(RenderCoreTest, ReleaseFrameGraphPoolEvictsSteadyPoolAllocationsWithoutInvalidatingPipelines)
+{
+    CreateTestShaderProgram(device, "intent");
+
+    TestBuffer* input             = Buffer();
+
+    TestBuffer* output            = Buffer();
+
+    RenderGraph* graph            = device->GetCurrentFrameRDG();
+
+    RDGResourceManager* resources = graph->GetResourceManager();
+
+    ASSERT_TRUE(graph->Begin());
+
+    const RDGTexture texture = resources->CreateTexture(LogicalTexture());
+
+    const RDGBuffer buffer   = resources->CreateBuffer(LogicalBuffer());
+
+    const RDGBuffer source   = resources->ImportHostWrittenBuffer(input);
+
+    graph->AddTransferPass("fill_transients")
+        .NeverCull()
+        .ClearTexture(texture, Color(0.f))
+        .CopyBuffer(source, buffer, {0, 0, 64});
+
+    RDGComputePassDesc write = IntentPass("steady_pool_compute");
+
+    write.BindStorageBuffer("write_buffer", resources->ImportBuffer(output), RDGContentGuarantee::eFullWrite);
+
+    graph->AddComputePass(write).RecordPassCommands([](RDGPassCmdEncoder&) {});
+
+    ASSERT_TRUE(graph->End());
+
+    ASSERT_TRUE(device->ExecuteRenderGraph(*graph));
+
+    const uint64_t textureId = DescribeResource(resources, texture).physicalStableId;
+
+    const uint64_t bufferId  = DescribeResource(resources, buffer).physicalStableId;
+
+    rhi->completed           = rhi->submitted;
+
+    // Regular reconfiguration drains and resets the graph but keeps steady-build pool entries warm.
+    ASSERT_TRUE(device->PrepareForResourceReconfiguration());
+
+    const RDGPoolStats beforeRelease = resources->GetPoolStats();
+
+    EXPECT_EQ(beforeRelease.availableCount, 2u);
+
+    EXPECT_GT(beforeRelease.availableBytes, 0u);
+
+    EXPECT_FALSE(destroyed.contains(textureId));
+
+    EXPECT_FALSE(destroyed.contains(bufferId));
+
+    const uint64_t invalidationsBefore = device->GetPipelineCacheMetrics().invalidations;
+
+    ASSERT_TRUE(device->ReleaseFrameGraphPool());
+
+    const RDGPoolStats afterRelease = resources->GetPoolStats();
+
+    EXPECT_EQ(afterRelease.assignedCount, 0u);
+
+    EXPECT_EQ(afterRelease.availableCount, 0u);
+
+    EXPECT_EQ(afterRelease.availableBytes, 0u);
+
+    EXPECT_EQ(afterRelease.retiringBytes, 0u);
+
+    EXPECT_EQ(afterRelease.cachedViewCount, 0u);
+
+    EXPECT_TRUE(resources->GetPoolBuckets().empty());
+
+    EXPECT_TRUE(destroyed.contains(textureId));
+
+    EXPECT_TRUE(destroyed.contains(bufferId));
+
+    EXPECT_EQ(device->GetPipelineCacheMetrics().invalidations, invalidationsBefore);
+
+    // Subsequent builds continue allocating and executing cleanly after the pool is flushed.
+    ASSERT_TRUE(graph->Begin());
+
+    const RDGTexture nextTexture = resources->CreateTexture(LogicalTexture());
+
+    graph->AddTransferPass("post_release_clear").NeverCull().ClearTexture(nextTexture, Color(0.f));
+
+    ASSERT_TRUE(graph->End());
+
+    ASSERT_TRUE(device->ExecuteRenderGraph(*graph));
+
+    EXPECT_EQ(resources->GetPoolStats().assignedCount, 1u);
+
+    rhi->completed = rhi->submitted;
+
+    ASSERT_TRUE(device->ReleaseFrameGraphPool());
+
+    device->DestroyBuffer(input);
+
+    device->DestroyBuffer(output);
+}
+
 // Fixed end-to-end CPU/mock baseline; GPU work and presentation are not measured here.
 TEST_F(RenderCoreTest, DISABLED_ExecutionPreparationBenchmark)
 {

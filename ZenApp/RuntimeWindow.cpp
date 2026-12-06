@@ -120,7 +120,7 @@ void RuntimeWindow::Update()
             m_window = CreateNativeWindow(m_settings);
         }
         m_window->Show();
-        bool ready = m_window->SetFullscreen(m_settings.fullscreen);
+        bool ready = m_window->SetFullscreen(m_settings.fullscreen) && m_device.ReleaseFrameGraphPool();
         if (ready)
         {
             m_window->SetOnInput([this](const platform::InputEvent& event) { OnInput(event); });
@@ -146,9 +146,18 @@ void RuntimeWindow::Update()
 
 bool RuntimeWindow::ResizeSceneTarget(const platform::WindowExtent& extent)
 {
-    const uint32_t width  = m_settings.followWindow ? extent.width : m_settings.renderWidth;
-    const uint32_t height = m_settings.followWindow ? extent.height : m_settings.renderHeight;
-    const bool     ready  = m_target.Resize(width, height);
+    const uint32_t       width     = m_settings.followWindow ? extent.width : m_settings.renderWidth;
+    const uint32_t       height    = m_settings.followWindow ? extent.height : m_settings.renderHeight;
+    const rc::RenderView previous  = m_target.GetView();
+    const bool           validSize = width > 0 && height > 0 && width <= 8192 && height <= 8192;
+    const bool           changing  = validSize && (previous.width != width || previous.height != height);
+    const bool           hadTarget = previous.color != nullptr || previous.depth != nullptr;
+    bool                 ready     = !changing || !hadTarget || m_device.ReleaseFrameGraphPool();
+    ready                          = ready && m_target.Resize(width, height);
+    if (ready && changing && hadTarget)
+    {
+        m_device.CollectCompletedResources();
+    }
     if (ready)
     {
         m_camera.SetExtent(width, height);
@@ -177,6 +186,7 @@ void RuntimeWindow::Shutdown()
     {
         m_device.DestroyViewport(m_present);
         m_present = nullptr;
+        m_device.ReleaseFrameGraphPool();
         m_window.Reset();
         platform::KeyboardMouseInput::GetInstance().Reset();
         LOGI("ZenApp window closed; the borrowed scene remains with its host");

@@ -157,6 +157,9 @@ public:
     // Drain submissions and release the previous frame graph's borrowed resources.
     bool PrepareForResourceReconfiguration();
 
+    // Drain submissions and immediately free all pooled transient frame-graph allocations.
+    bool ReleaseFrameGraphPool();
+
     // Drain scene users and make the fixed texture/sampler heap slots reusable.
     bool PrepareForSceneReplacement();
 
