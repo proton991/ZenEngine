@@ -368,14 +368,19 @@ bool EnvironmentSourceTile(uint tile)
     return source;
 }
 
-// Density of the residual proposal, and whether the direction lies in a source tile.
-float EnvironmentResidualPDF(vec3 direction, out bool source)
+bool EnvironmentCubeDirectionIsSource(vec3 cubeDirection)
 {
     uint  face;
     vec2  uv, st;
     uvec2 cell;
-    EnvironmentLocate(direction, face, uv, cell, st);
-    source = EnvironmentSourceTile(EnvironmentTileOf(face, cell));
+    EnvironmentLocateCube(cubeDirection, face, uv, cell, st);
+    return EnvironmentSourceTile(EnvironmentTileOf(face, cell));
+}
+
+// Density of the residual proposal, and whether the direction lies in a source tile.
+float EnvironmentResidualPDF(vec3 direction, out bool source)
+{
+    source = EnvironmentCubeDirectionIsSource(EnvironmentDirection(direction));
     return source ? 0.0 : EnvironmentDistributionPDF(direction, true);
 }
 

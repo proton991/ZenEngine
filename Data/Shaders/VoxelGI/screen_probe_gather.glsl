@@ -17,48 +17,30 @@ layout(set = 1, binding = 90, rgba16f) writeonly uniform image2D probeSpecular;
 #    include "screen_probe_source_gather.glsl"
 #endif
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
-// The cubic B-spline has support over two grid spacings and a continuous
-// derivative at every cell boundary. All eligible probes use the same kernel.
-vec2 ProbeCubicWeight(vec2 distance)
-{
-    vec2 outer = max(2.0 - distance, vec2(0));
-    vec2 inner = max(1.0 - distance, vec2(0));
-    return (outer * outer * outer - 4.0 * inner * inner * inner) / 6.0;
-}
-shared ScreenProbe gatherProbes[98];
-shared vec2        gatherPositions[98];
-shared uint        gatherIndices[98];
-shared uint        gatherMask[4];
+#include "screen_probe_footprint.glsl"
+shared ScreenProbe gatherProbes[kProbeFootprints];
+shared vec2        gatherPositions[kProbeFootprints];
+shared uint        gatherIndices[kProbeFootprints];
+shared uint        gatherMask[kProbeMaskWords];
 void               ProbeLoadGatherFootprints()
 {
     uint lane = gl_LocalInvocationIndex;
-    if (lane < 4u)
+    if (lane < kProbeMaskWords)
     {
         gatherMask[lane] = 0u;
     }
     barrier();
-    ivec2 owner      = ivec2(gl_WorkGroupID.xy);
-    vec2  tileCenter = (vec2(owner) + .5) * float(screenProbe.spacing);
-    for (uint tap = lane; tap < 98u; tap += gl_WorkGroupSize.x * gl_WorkGroupSize.y)
+    for (uint tap = lane; tap < kProbeFootprints; tap += gl_WorkGroupSize.x * gl_WorkGroupSize.y)
     {
-        uint  cell       = tap / 2u;
-        ivec2 coordinate = owner + ivec2(int(cell % 7u) - 3, int(cell / 7u) - 3);
-        if (all(greaterThanEqual(coordinate, ivec2(0))) && all(lessThan(coordinate, ivec2(screenProbe.grid.xy))))
+        uint        index;
+        ScreenProbe probe;
+        vec2        pixel;
+        if (ProbeTileFootprint(tap, index, probe, pixel))
         {
-            uint        base  = uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x;
-            uint        index = (tap & 1u) == 0u ? base : screenProbe.grid.z + base / screenProbe.adaptiveTiles;
-            ScreenProbe p     = probes[index];
-            if (p.position.w != 0.0 && ((tap & 1u) == 0u || all(equal(ivec2(p.source.yz / screenProbe.spacing), coordinate))))
-            {
-                vec2 pixel = ProbeProject(p.position.xyz, screenProbe.projectionView);
-                if (all(lessThan(abs(pixel - tileCenter), vec2(2.5 * float(screenProbe.spacing)))))
-                {
-                    gatherProbes[tap]    = p;
-                    gatherPositions[tap] = pixel;
-                    gatherIndices[tap]   = index;
-                    atomicOr(gatherMask[tap / 32u], 1u << (tap % 32u));
-                }
-            }
+            gatherProbes[tap]    = probe;
+            gatherPositions[tap] = pixel;
+            gatherIndices[tap]   = index;
+            atomicOr(gatherMask[tap / 32u], 1u << (tap % 32u));
         }
     }
     barrier();
@@ -96,15 +78,40 @@ void main()
                 GIDenoiseGuide other     = GlossyHistoryGuide(history);
                 vec2           bilinear  = mix(vec2(1) - fraction, fraction, vec2(tap & 1u, tap >> 1u));
                 float          w         = bilinear.x * bilinear.y;
-                w                       *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other);
+                w                        *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other)
+                                          * float((guide.roughness < glossy.control.w) == (other.roughness < glossy.control.w));
                 glossyValue             += glossyFiltered[index] * w;
                 glossyWeight            += w;
+            }
+            if (glossyWeight <= .001 && guide.roughness >= glossy.control.w)
+            {
+                ivec2 nearest = ivec2(round(coordinate));
+                for (int dy = -1; dy <= 1; ++dy)
+                {
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        ivec2 q = nearest + ivec2(dx, dy);
+                        if (GlossyInView(q))
+                        {
+                            uint           index  = GlossyIndex(q);
+                            GIDenoiseGuide other  = GlossyHistoryGuide(glossyCurrent[index]);
+                            vec2           delta  = vec2(q) - coordinate;
+                            float          w      = exp(-.5 * dot(delta, delta));
+                            w                    *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other)
+                                                  * float(other.roughness >= glossy.control.w);
+                            glossyValue          += glossyFiltered[index] * w;
+                            glossyWeight         += w;
+                        }
+                    }
+                }
             }
         }
         float probeBlend       = smoothstep(glossy.control.z - .05, glossy.control.z, guide.roughness);
         bool  useProbeSpecular = probeBlend > 0.0;
         float specularWeight = 0.0, strongestWeight = 0.0;
-        uint  strongest = 0u;
+        uint  strongest           = 0u;
+        vec3  reflectionDirection = vec3(0);
+        float roughness           = 1.0;
 #endif
         if (texelFetch(receiverDepth, pixel, 0).r < 1.0)
         {
@@ -114,12 +121,12 @@ void main()
 #ifndef SCREEN_PROBE_DIFFUSE_ONLY
             vec3 viewDirection =
                 normalize(sceneUbo.viewPosition.w < .5 ? sceneUbo.lightInfo.yzw : sceneUbo.viewPosition.xyz - position);
-            vec3  reflectionDirection = reflect(-viewDirection, normal);
-            float roughness           = texelFetch(receiverRoughness, pixel, 0).g;
+            reflectionDirection = reflect(-viewDirection, normal);
+            roughness           = clamp(texelFetch(receiverRoughness, pixel, 0).g, 0.04, 1.0);
 #endif
             // A reprojected adaptive anchor may lie outside its owning tile.
             // Three surrounding rings contain all anchors whose cubic reaches this pixel.
-            for (uint word = 0u; word < 4u; ++word)
+            for (uint word = 0u; word < kProbeMaskWords; ++word)
             {
                 uint mask = gatherMask[word];
                 while (mask != 0u)
@@ -264,7 +271,7 @@ void main()
         bool hasGlossy = glossyWeight > .001;
         if (hasProbe)
         {
-            // The probe lobe misses the source tiles; the glossy path traces them itself.
+            // Probe specular excludes source tiles when analytic sources are active.
             reflected /= specularWeight;
 #    ifdef SCREEN_PROBE_GATHER_SOURCES
             reflected.rgb += sourceSpecular;
@@ -272,9 +279,23 @@ void main()
         }
         if (hasGlossy)
         {
-            vec4 glossySample  = glossyValue / glossyWeight;
-            glossySample.rgb  *= hybrid.reflection.x != 0u ? gi.volume.w : 0.0;
-            reflected          = hasProbe ? mix(glossySample, reflected, probeBlend) : glossySample;
+            vec4 glossySample = glossyValue / glossyWeight;
+            if (guide.roughness >= glossy.control.w)
+            {
+                if (gi.lighting.y != 0.0)
+                {
+                    float lod          = roughness * float(textureQueryLevels(coneEnvironmentMap) - 1);
+                    vec3  environment  = textureLod(coneEnvironmentMap, EnvironmentDirection(reflectionDirection), lod).rgb;
+                    glossySample.rgb  -= glossySample.a * environment * (sceneUbo.environment.x * sceneUbo.environment.z);
+                }
+#    ifdef SCREEN_PROBE_GATHER_SOURCES
+                if ((glossy.extent.z & 4u) != 0u)
+                {
+                    glossySample.rgb += sourceSpecular;
+                }
+#    endif
+            }
+            reflected = hasProbe ? mix(glossySample, reflected, probeBlend) : glossySample;
         }
         // A thin receiver can fall between both sampling grids. Mark it for a
         // reflection ray at this pixel. Only a traced miss can establish open sky.

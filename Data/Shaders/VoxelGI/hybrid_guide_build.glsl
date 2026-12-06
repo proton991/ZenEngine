@@ -25,6 +25,14 @@ void BuildGuide(uint lane)
                 }
             }
         }
+        if (HYBRID_EXACT_GUIDE && weight > 0.0)
+        {
+            // The proposal is shared between independently compiled query and ray-generation stages.
+            // Round its mantissa before constructing either CDF so tiny radiance differences do not move later rays.
+            int   exponent;
+            float mantissa = frexp(weight, exponent);
+            weight         = ldexp(roundEven(mantissa * 1024.0) / 1024.0, exponent);
+        }
         // A cosine ray can learn radiance in a dim cell whose CDF mass rounded to zero.
         // Such a cell cannot be sampled by the guide; the cosine proposal retains its support.
         uint cdfEnd      = ZEN_HYBRID_GUIDE_CDF_OFFSET + t * (ZEN_HYBRID_GUIDE_CELL_SIZE + 1u) + ZEN_HYBRID_GUIDE_CELL_SIZE;

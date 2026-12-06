@@ -9,7 +9,7 @@
 const float kGlossyHistoryFrames = 12.0; // short history for rough or changing paths
 layout(std140, set = 1, binding = 100) uniform uGlossyData
 {
-    uvec4 extent;  // grid extent, history (0 invalid, 1 same scene, 2 edited scene), filter pass
+    uvec4 extent;  // grid extent, history (bits 0..1: 0 invalid, 1 same scene, 2 edited scene) | residual (bit 2), filter pass
     vec4  control; // temporal, spatial, glossy threshold, mirror threshold
 }
 glossy;

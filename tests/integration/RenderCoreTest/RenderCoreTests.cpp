@@ -24,6 +24,7 @@
 #include "SceneGraph/Scene.h"
 #include "AssetLib/TextureLoader.h"
 #include <gli/gli.hpp>
+#include <glm/packing.hpp>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <spdlog/sinks/ostream_sink.h>
@@ -2860,6 +2861,64 @@ TEST_F(RenderCoreEnvironmentTest, EnvironmentReplacementRetainsAndRetiresAllOutp
         EXPECT_TRUE(destroyed.contains(id));
     }
 
+    std::filesystem::remove(file);
+}
+
+TEST_F(RenderCoreEnvironmentTest, SingleMipEnvironmentBuildsFullSkyboxMipChain)
+{
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "zen_env_mipchain.dds";
+    gli::texture_cube           cube(gli::FORMAT_RGBA16_SFLOAT_PACK16, {5, 5}, 1);
+    std::memset(cube.data(), 0, cube.size());
+    // The corner belongs to one footprint. The center texel overlaps all four equally at mip 1.
+    uint16_t* face0   = static_cast<uint16_t*>(cube.data(0, 0, 0));
+    face0[4 * 24]     = 0x4e40u; // 25 in FP16
+    face0[4 * 12 + 1] = 0x4e40u;
+    ASSERT_TRUE(gli::save(cube, file.string()));
+
+    StagingBufferManager staging(2048, 4096);
+    StagingUploadQueue   uploads(device, &staging);
+    StagingAllocation    probe;
+    ASSERT_EQ(staging.Allocate(16, 16, &probe), StagingFlushAction::eNone);
+    const TestBuffer* payload = static_cast<TestBuffer*>(probe.pBuffer);
+    TextureManager    textures(device, &uploads);
+    EnvTexture        environment{};
+    textures.LoadTextureEnv(file.string(), &environment);
+
+    ASSERT_NE(environment.pSkybox, nullptr);
+    EXPECT_EQ(environment.pSkybox->GetNumMipmaps(), 3u);
+    ASSERT_TRUE(uploads.Flush());
+    uint32_t checked = 0;
+    for (const TestContext* context : {&rhi->graphics, &rhi->transfer})
+    {
+        for (const RHIBufferTextureCopyRegion& region : context->textureCopies)
+        {
+            const uint32_t mip = region.textureSubresources.mipmap;
+            if (region.textureSubresources.baseArrayLayer == 0 && (mip == 1 || mip == 2))
+            {
+                const uint32_t count = mip == 1 ? 4u : 1u;
+                ASSERT_LE(region.bufferOffset + count * 8, payload->bytes.size());
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint32_t rg;
+                    std::memcpy(&rg, payload->bytes.data() + region.bufferOffset + i * 8, sizeof(rg));
+                    const Vec2 value = glm::unpackHalf2x16(rg);
+                    EXPECT_FLOAT_EQ(value.x, mip == 2 ? 1.0f : (i == 3 ? 4.0f : 0.0f));
+                    EXPECT_FLOAT_EQ(value.y, 1.0f);
+                }
+                ++checked;
+            }
+        }
+    }
+    EXPECT_EQ(checked, 2u);
+
+    const uint64_t skyboxId = environment.pSkybox->GetStableId();
+    staging.Release(probe, {});
+    textures.Destroy();
+    uploads.Destroy();
+    staging.Destroy();
+    rhi->completed = rhi->submitted;
+    device->CollectCompletedResources();
+    EXPECT_TRUE(destroyed.contains(skyboxId));
     std::filesystem::remove(file);
 }
 

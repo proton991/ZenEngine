@@ -130,8 +130,11 @@ void main()
             groupLuma[0][signal]   = centerLuma[signal] * total[signal];
         }
 #ifdef PROBE_FILTER_VERTICAL
-        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] = vec4(centerNoise.xy, age, 0.0);
+        SignalValues inputNoise = SignalValues(ProbeFilterInput(index, 3u).w, ProbeFilterInput(index, 7u).w);
+#else
+        SignalValues inputNoise = centerNoise;
 #endif
+        SignalValues noiseSum = total * total * inputNoise;
         for (uint item = 0u; item < 4u * PROBE_SIGNALS; ++item)
         {
             vec4 contribution = ProbeFilterInput(index, item) * total[item / 4u];
@@ -280,6 +283,8 @@ void main()
                                 float luma   = HybridLuminance(value[3].rgb);
                                 float kernel = exp(-dist2 / spread[signal]) * clamp(radii[signal] + 1.0 - dist, 0.0, 1.0);
                                 float weight = spatial * kernel * centerBatches[signal];
+#ifdef PROBE_FILTER_VERTICAL
+                                float otherNoise = value[3].w;
                                 if (signal == 0u)
                                 {
                                     vec4  b          = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
@@ -293,6 +298,23 @@ void main()
                                     weight = spatial * kernel * min(batches, 4.0 * centerBatches[signal]) * edge
                                            * exp(-skyFalloff * dist2);
                                 }
+#else
+                                vec4  b          = probeLighting[ProbeLightingAddress(other, SignalStatistics(signal))];
+                                float otherNoise = ProbeMeanNoise(b);
+                                if (signal == 0u)
+                                {
+                                    float batches    = max(probeLighting[ProbeLightingAddress(other, signal * 4u + 3u)].w, 1.0);
+                                    float age        = min(sampleAge[signal], ProbeSampleAge(b.z, batches));
+                                    float confidence = max(max(clamp((age - 4.0) / 28.0, 0.0, 1.0), skyResolved), coldSky);
+                                    float variance   = centerNoise[signal] + otherNoise;
+                                    float difference = luma - centerLuma[signal];
+                                    float edge =
+                                        mix(1.0, exp(-difference * difference / max(8.0 * variance, 1e-12)), confidence);
+                                    weight = spatial * kernel * min(batches, 4.0 * centerBatches[signal]) * edge
+                                           * exp(-skyFalloff * dist2);
+                                }
+#endif
+                                noiseSum[signal]         += weight * weight * otherNoise;
                                 firstOffset[signal]      += axisOffset * weight;
                                 secondOffset[signal]     += axisOffset * axisOffset * weight;
                                 offsetIrradiance[signal] += axisOffset * weight * value[3].rgb;
@@ -371,7 +393,10 @@ void main()
 #endif
         vec4 kept[4u * PROBE_SIGNALS];
         ProbeFilterFinish(result, scale, total, probe.normal.xyz, kept);
+        SignalValues filteredNoise = noiseSum / max(total * total, SignalValues(1e-20));
 #ifdef PROBE_FILTER_VERTICAL
+        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] =
+            vec4(max(centerNoise.xy, filteredNoise * scale * scale), age, 0.0);
         const uint stride = ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
         // Record the light the limit removed, so that the coplanar base probes around this one receive it
         // instead of it being lost. A probe without such neighbours keeps the old, lossy limit.
@@ -409,6 +434,8 @@ void main()
         }
         clippedProbeLighting[clippedBase + stride] = vec4(outgoing, 0.0, 0.0, 0.0);
 #else
+        kept[3].w         = filteredNoise.x;
+        kept[7].w         = filteredNoise.y;
         const uint stride = 4u * PROBE_SIGNALS;
 #endif
         for (uint item = 0u; item < stride; ++item)

@@ -18,7 +18,8 @@ void GlossyReflections::Destroy()
     for (uint32_t side = 0; side < 2; ++side)
     {
         m_device->DestroyBuffer(m_history[side]);
-        m_history[side] = nullptr;
+        m_history[side]             = nullptr;
+        m_residualEnvironment[side] = false;
     }
     m_extent   = glm::uvec2(0);
     m_valid    = false;
@@ -110,7 +111,7 @@ void GlossyReflections::BindTrace(RDGPassDescBase&           pass,
     }
     else
     {
-        voxelGI.BindNativeFieldInputs(pass, false);
+        voxelGI.BindNativeFieldInputs(pass, true);
     }
 }
 
@@ -169,19 +170,21 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
                                const WorldRadianceCache&  cache,
                                const HybridGIUniformData& receiver,
                                RHISampler*                sampler,
-                               bool                       reset)
+                               bool                       reset,
+                               bool                       residualEnvironment)
 {
     RenderGraph&           graph     = *m_device->GetCurrentFrameRDG();
     RDGResourceManager&    resources = *graph.GetResourceManager();
     const VoxelGISettings& settings  = voxelGI.GetSettings();
     m_sceneRevision[m_current] =
         scene.GetGeometryRevision() + scene.GetSurfaceRevision() + scene.GetLightingRevision() + scene.GetEnvironmentRevision();
-    uint32_t historyState = 0u;
-    if (m_valid && !reset)
+    m_residualEnvironment[m_current] = residualEnvironment;
+    uint32_t historyState            = 0u;
+    if (m_valid && !reset && m_residualEnvironment[m_current] == m_residualEnvironment[1u - m_current])
     {
         historyState = m_sceneRevision[m_current] == m_sceneRevision[1u - m_current] ? 1u : 2u;
     }
-    m_uniforms.extent  = glm::uvec4(m_extent, historyState, 0u);
+    m_uniforms.extent  = glm::uvec4(m_extent, historyState | (residualEnvironment ? 4u : 0u), 0u);
     m_uniforms.control = Vec4(settings.temporal ? 1 : 0, settings.filter ? 1 : 0, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), .08f);
     RDGBufferDesc desc;
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);

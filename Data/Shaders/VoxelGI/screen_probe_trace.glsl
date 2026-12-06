@@ -328,11 +328,7 @@ vec3 ProbeMissRadiance(vec3 direction, bool valid)
     vec3 cubeDirection = EnvironmentDirection(direction, env.y, screenProbe.orientation[0]);
     if (env.z != 0.0)
     {
-        uint  face;
-        vec2  uv, st;
-        uvec2 cell;
-        EnvironmentLocateCube(cubeDirection, face, uv, cell, st);
-        source = EnvironmentSourceTile(EnvironmentTileOf(face, cell));
+        source = EnvironmentCubeDirectionIsSource(cubeDirection);
     }
     return !valid || source ? vec3(0) : textureLod(coneEnvironmentMap, cubeDirection, 0).rgb * (env.x * gi.lighting.y);
 }
@@ -464,8 +460,9 @@ void ProbeShadeRecorded(uint address, uint seed, vec3 origin)
         ProbeWriteResolved(address, radiance, true, true);
         return;
     }
-    vec3           accumulated = vec3(0.0);
-    vec3           throughput  = vec3(1.0);
+    vec3           initialDirection = sampleRay.xyz;
+    vec3           accumulated      = vec3(0.0);
+    vec3           throughput       = vec3(1.0);
     RayMediumState media;
     BeginRayMedia(media);
     bool dispersive = false;
@@ -505,8 +502,27 @@ void ProbeShadeRecorded(uint address, uint seed, vec3 origin)
         {
             if (next.ray.valid)
             {
+                vec3 missSky = throughput * ProbeMissRadiance(sampleRay.xyz, true);
+                if (dot(sampleRay.xyz, initialDirection) < 0.999)
+                {
+                    // A refractive or total-internal-reflection deflection leaves the ray pointing in a sky
+                    // direction uncorrelated with the initial proposal density sampleRay.w. Bound the deflected
+                    // sample at the residual sky's importance-sampled weight ceiling so unguided caustics do
+                    // not firefly on remaining compact HDR peaks.
+                    vec4  env           = screenProbe.environment[0];
+                    float residualTotal = EnvironmentRow(env.z != 0.0, ZEN_ENVIRONMENT_IMPORTANCE_ROWS);
+                    float residualFlux  = residualTotal
+                                        * (4.0 / float(ZEN_ENVIRONMENT_IMPORTANCE_SIZE * ZEN_ENVIRONMENT_IMPORTANCE_SIZE))
+                                        * (env.x * gi.lighting.y);
+                    float skyLuma       = HybridLuminance(missSky);
+                    float maxSkyLuma    = 8.0 * residualFlux * sampleRay.w;
+                    if (residualFlux > 0.0 && skyLuma > maxSkyLuma)
+                    {
+                        missSky *= maxSkyLuma / skyLuma;
+                    }
+                }
                 probeHits[address]      = kHitResolved | kHitValid | kHitTransmittedSky;
-                probeHits[address + 1u] = ProbePackRGBE(throughput * ProbeMissRadiance(sampleRay.xyz, true));
+                probeHits[address + 1u] = ProbePackRGBE(missSky);
                 probeHits[address + 2u] = ProbePackRGBE(accumulated);
                 probeHits[address + 3u] = floatBitsToUint(HybridLuminance(throughput));
                 return;

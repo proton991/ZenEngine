@@ -511,6 +511,7 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     m_uniforms.layoutInfo.w = settings.anchoredProbeHistoryFrames;
     // Hardware probes leave the environment's compact sources to per-pixel rays (RecordSources).
     const bool recordedHits          = voxelGI.UsesRayTracingPipeline();
+    const RayTransmissionMode transmission = recordedHits ? scene.GetRayTransmissionMode() : RayTransmissionMode::Binary;
     m_uniforms.residualEnvironment   = recordedHits && skyLight ? 1u : 0u;
     const SceneUniformData& lighting = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
     m_environmentHistory[m_current] =
@@ -587,8 +588,8 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         findHits.BindStorageBuffer("ScreenProbeHits", hits);
         AddTracePass(std::move(findHits), ZEN_SCREEN_PROBE_RAYS, count * slotBatches);
         RDGComputePassDesc shadeHits;
-        shadeHits.SetShaderProgramName(NameID(
-            fmt::format("ScreenProbeShadeHits{}{}SP", RayTransmissionShaderSuffix(scene.GetRayTransmissionMode()), bits)));
+        shadeHits.SetShaderProgramName(
+            NameID(fmt::format("ScreenProbeShadeHits{}{}SP", RayTransmissionShaderSuffix(transmission), bits)));
         shadeHits.SetPassTag("ScreenProbeShadeHits");
         BindTrace(shadeHits, voxelGI, scene, cache, receiver, sampler);
         voxelGI.BindSecondaryBRDF(shadeHits);
@@ -662,7 +663,9 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         specularFilter.BindStorageBuffer("FilteredScreenProbeSpecular", filteredSpecular, RDGContentGuarantee::eFullWrite);
         Dispatch(graph, std::move(specularFilter), count);
 
-        m_glossy.Record(voxelGI, scene, cache, receiver, sampler, reset);
+        // Straight source visibility cannot represent rays refracted by a solid volume.
+        const bool glossyResidual = m_uniforms.residualEnvironment != 0u && transmission != RayTransmissionMode::Volume;
+        m_glossy.Record(voxelGI, scene, cache, receiver, sampler, reset, glossyResidual);
         m_glossy.BindGather(gather);
         gather.BindStorageBuffer("FilteredScreenProbeSpecular", filteredSpecular);
     }

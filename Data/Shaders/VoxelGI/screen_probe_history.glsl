@@ -53,14 +53,17 @@ shared vec2 gatherLuminance[kNeighborhoodWidth * kNeighborhoodWidth];
 shared vec4 gatherRows[kTileWidth * kNeighborhoodWidth];
 shared uint needsVariance;
 
+#include "screen_probe_footprint.glsl"
 struct HistoryProbe
 {
     vec3 position;
     uint identity;
     vec3 normal;
+    vec2 pixel;
     vec2 noise;
 };
-shared HistoryProbe historyProbes[18];
+shared HistoryProbe historyProbes[kProbeFootprints];
+shared uint         historyMask[kProbeMaskWords];
 
 // The gathered sky at p without the diffuse light of the per-pixel sources, when the gather lights them.
 vec3 PixelResidualSky(ivec2 p)
@@ -84,62 +87,46 @@ bool PixelHistoryInView(ivec2 p, ivec2 extent)
     return all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, extent));
 }
 
-void LoadHistoryProbe(uint lane)
+void LoadHistoryProbe(uint tap)
 {
-    ivec2        coordinate = ivec2(gl_WorkGroupID.xy) + ivec2(int(lane % 9u % 3u), int(lane % 9u / 3u)) - 1;
-    HistoryProbe value      = HistoryProbe(vec3(0), 0u, vec3(0), vec2(0));
-    if (PixelHistoryInView(coordinate, ivec2(screenProbe.grid.xy)))
+    uint        index;
+    ScreenProbe probe;
+    vec2        pixel;
+    if (ProbeTileFootprint(tap, index, probe, pixel))
     {
-        uint        base     = uint(coordinate.y) * screenProbe.grid.x + uint(coordinate.x);
-        bool        adaptive = lane >= 9u;
-        uint        index    = adaptive ? screenProbe.grid.z + base / screenProbe.adaptiveTiles : base;
-        ScreenProbe probe    = probes[index];
-        if (probe.position.w != 0.0 && (!adaptive || all(equal(ivec2(probe.source.yz / screenProbe.spacing), coordinate))))
-        {
-            vec4 stats     = filteredProbeLighting[ProbeGatherStatisticsAddress(index)];
-            value.position = probe.position.xyz;
-            value.identity = probe.source.w;
-            value.normal   = probe.normal.xyz;
-            value.noise    = max(stats.xy, vec2(0));
-        }
+        vec2 noise         = max(filteredProbeLighting[ProbeGatherStatisticsAddress(index)].xy, vec2(0));
+        historyProbes[tap] = HistoryProbe(probe.position.xyz, probe.source.w, probe.normal.xyz, pixel, noise);
+        atomicOr(historyMask[tap / 32u], 1u << (tap % 32u));
     }
-    historyProbes[lane] = value;
 }
 
-bool PixelHistoryProbeMatches(HistoryProbe probe, GIDenoiseGuide guide, float planeLimit)
+// The gathered noise of the compatible probes around a pixel, over the same two-tile cubic footprint
+// as screen_probe_gather.glsl so the neighbourhood clamp never drops a contributing probe's variance.
+vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 pixel)
 {
-    vec3 delta = probe.position - guide.position;
-    return probe.identity == guide.identity && dot(probe.normal, guide.geometric) >= .9
-        && max(abs(dot(delta, probe.normal)), abs(dot(delta, guide.geometric))) <= planeLimit;
-}
-
-// The gathered noise of the compatible probes around a pixel, for the neighbourhood clamp.
-vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 local)
-{
-    vec2  coordinate = (vec2(local) + .5) / float(kTileWidth) + .5;
-    ivec2 base       = ivec2(coordinate);
-    vec2  fraction   = fract(coordinate);
-    float planeLimit = DenoisePlaneLimit(guide.position);
+    vec2  center     = vec2(pixel) + .5;
     float weight     = 0.0;
     vec2  noise      = vec2(0);
-    for (int tap = 0; tap < 4; ++tap)
+    for (uint word = 0u; word < kProbeMaskWords; ++word)
     {
-        ivec2        offset     = ivec2(tap & 1, tap >> 1);
-        ivec2        tile       = base + offset;
-        int          index      = tile.y * 3 + tile.x;
-        HistoryProbe probe      = historyProbes[index];
-        bool         compatible = PixelHistoryProbeMatches(probe, guide, planeLimit);
-        if (!compatible)
+        uint mask = historyMask[word];
+        while (mask != 0u)
         {
-            probe      = historyProbes[index + 9];
-            compatible = PixelHistoryProbeMatches(probe, guide, planeLimit);
-        }
-        if (compatible)
-        {
-            vec2  axes  = mix(1.0 - fraction, fraction, vec2(offset));
-            float w     = axes.x * axes.y;
-            noise      += w * probe.noise;
-            weight     += w;
+            uint tap            = word * 32u + uint(findLSB(mask));
+            mask               &= mask - 1u;
+            HistoryProbe probe  = historyProbes[tap];
+            if (probe.identity == guide.identity)
+            {
+                vec2 delta = abs(probe.pixel - center) / float(screenProbe.spacing);
+                if (all(lessThan(delta, vec2(2.0))))
+                {
+                    vec2  axes = ProbeCubicWeight(delta);
+                    float w =
+                        axes.x * axes.y * ProbePlaneAgreement(guide.position, guide.geometric, probe.position, probe.normal);
+                    noise  += w * probe.noise;
+                    weight += w;
+                }
+            }
         }
     }
     noise   /= max(weight, 1e-20);
@@ -365,9 +352,14 @@ void main()
         {
             needsVariance = 0u;
         }
-        if (lane < 18u)
+        if (lane < kProbeMaskWords)
         {
-            LoadHistoryProbe(lane);
+            historyMask[lane] = 0u;
+        }
+        barrier();
+        for (uint tap = lane; tap < kProbeFootprints; tap += uint(kHistoryLanes))
+        {
+            LoadHistoryProbe(tap);
         }
         barrier();
     }
@@ -390,7 +382,7 @@ void main()
                 LoadPixelHistory(p, extent, guide, packed, oldSky, oldBounce);
                 if (oldSky.w > 0.0 || oldBounce.w > 0.0)
                 {
-                    noise      = PixelHistoryNoise(guide, ivec2(gl_LocalInvocationID.xy));
+                    noise      = PixelHistoryNoise(guide, p);
                     difference = abs(vec2(HybridLuminance(oldSky.rgb), HybridLuminance(oldBounce.rgb)) - current);
                     // A stationary, mature footprint has no resampling error. Average its residual
                     // sampling noise longer only while the new observation agrees with the history.

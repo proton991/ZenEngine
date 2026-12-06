@@ -393,7 +393,9 @@ void SkyboxRenderer::PrepareEnvCubemaps(EnvTexture* pTexture)
 
         samplerInfo.repeatW       = RHISamplerRepeatMode::eClampToEdge;
 
-        samplerInfo.maxLod        = static_cast<float>(numMips);
+        const uint32_t skyboxMips = pTexture->pSkybox != nullptr ? pTexture->pSkybox->GetNumMipmaps() : 1u;
+
+        samplerInfo.maxLod        = static_cast<float>(irradiance ? numMips : std::max(numMips, skyboxMips));
 
         samplerInfo.maxAnisotropy = 1.0f;
 

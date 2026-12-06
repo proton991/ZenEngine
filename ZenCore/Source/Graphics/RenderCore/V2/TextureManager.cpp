@@ -8,6 +8,7 @@
 #include "AssetLib/TextureLoader.h"
 
 #include <gli/gli.hpp>
+#include <glm/packing.hpp>
 #include <filesystem>
 #include <cmath>
 #include <algorithm>
@@ -269,6 +270,89 @@ bool ValidDDSEnvironment(const HeapVector<char>& bytes)
     }
 
     return valid;
+}
+
+Vec4 ReadEnvironmentCubeTexel(const uint8_t* data, size_t index, bool isHalf)
+{
+    Vec4 value(0.0f);
+    if (isHalf)
+    {
+        glm::uvec2 packed(0u);
+        std::memcpy(&packed, data + index * sizeof(glm::uvec2), sizeof(glm::uvec2));
+        const Vec2 rg = glm::unpackHalf2x16(packed.x);
+        const Vec2 ba = glm::unpackHalf2x16(packed.y);
+        value         = Vec4(rg.x, rg.y, ba.x, ba.y);
+    }
+    else
+    {
+        std::memcpy(&value, data + index * sizeof(Vec4), sizeof(Vec4));
+    }
+    return value;
+}
+
+void WriteEnvironmentCubeTexel(uint8_t* data, size_t index, const Vec4& value, bool isHalf)
+{
+    if (isHalf)
+    {
+        const glm::uvec2 packed(glm::packHalf2x16(Vec2(value.x, value.y)), glm::packHalf2x16(Vec2(value.z, value.w)));
+        std::memcpy(data + index * sizeof(glm::uvec2), &packed, sizeof(glm::uvec2));
+    }
+    else
+    {
+        std::memcpy(data + index * sizeof(Vec4), &value, sizeof(Vec4));
+    }
+}
+
+gli::texture_cube BuildEnvironmentCubeMipChain(const gli::texture_cube& source)
+{
+    gli::texture_cube result  = source;
+    const bool        isHalf  = source.format() == gli::FORMAT_RGBA16_SFLOAT_PACK16;
+    const bool        isFloat = source.format() == gli::FORMAT_RGBA32_SFLOAT_PACK32;
+    const uint32_t    width   = static_cast<uint32_t>(source.extent().x);
+    const uint32_t    height  = static_cast<uint32_t>(source.extent().y);
+    if ((isHalf || isFloat) && source.levels() == 1 && width > 1 && height > 1)
+    {
+        const uint32_t    fullLevels = RHITexture::CalculateTextureMipLevels(width, height);
+        gli::texture_cube mipmapped(source.format(), source.extent(), fullLevels);
+        for (uint32_t face = 0; face < 6; ++face)
+        {
+            std::memcpy(mipmapped.data(0, face, 0), source.data(0, face, 0), source.size(0));
+            for (uint32_t level = 1; level < fullLevels; ++level)
+            {
+                const uint32_t       srcWidth  = static_cast<uint32_t>(mipmapped.extent(level - 1).x);
+                const uint32_t       srcHeight = static_cast<uint32_t>(mipmapped.extent(level - 1).y);
+                const uint32_t       dstWidth  = static_cast<uint32_t>(mipmapped.extent(level).x);
+                const uint32_t       dstHeight = static_cast<uint32_t>(mipmapped.extent(level).y);
+                const uint8_t* const srcData   = static_cast<const uint8_t*>(mipmapped.data(0, face, level - 1));
+                uint8_t* const       dstData   = static_cast<uint8_t*>(mipmapped.data(0, face, level));
+                for (uint32_t y = 0; y < dstHeight; ++y)
+                {
+                    // Express both texel grids in integer units so odd extents share boundary texels exactly.
+                    const uint32_t top    = y * srcHeight;
+                    const uint32_t bottom = top + srcHeight;
+                    for (uint32_t x = 0; x < dstWidth; ++x)
+                    {
+                        const uint32_t left  = x * srcWidth;
+                        const uint32_t right = left + srcWidth;
+                        Vec4           sum(0.0f);
+                        for (uint32_t sy = top / dstHeight; sy <= (bottom - 1u) / dstHeight; ++sy)
+                        {
+                            const uint32_t dy = std::min(bottom, (sy + 1u) * dstHeight) - std::max(top, sy * dstHeight);
+                            for (uint32_t sx = left / dstWidth; sx <= (right - 1u) / dstWidth; ++sx)
+                            {
+                                const uint32_t dx = std::min(right, (sx + 1u) * dstWidth) - std::max(left, sx * dstWidth);
+                                sum += ReadEnvironmentCubeTexel(srcData, static_cast<size_t>(sy) * srcWidth + sx, isHalf)
+                                     * (static_cast<float>(dx * dy) / static_cast<float>(srcWidth * srcHeight));
+                            }
+                        }
+                        WriteEnvironmentCubeTexel(dstData, static_cast<size_t>(y) * dstWidth + x, sum, isHalf);
+                    }
+                }
+            }
+        }
+        result = std::move(mipmapped);
+    }
+    return result;
 }
 } // namespace
 
@@ -718,6 +802,8 @@ bool TextureManager::LoadTextureEnv(const std::string& file, EnvTexture* pOutTex
 
         if (!texCube.empty())
         {
+            texCube            = BuildEnvironmentCubeMipChain(texCube);
+
             uint32_t width     = static_cast<uint32_t>(texCube.extent().x);
 
             uint32_t height    = static_cast<uint32_t>(texCube.extent().y);

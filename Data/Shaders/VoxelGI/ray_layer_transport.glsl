@@ -31,7 +31,10 @@ vec3 TraceOpticalLayers(RayLayer layer,
                         vec3     direction,
                         float    firstDistance,
                         uint     seed,
+                        float    surfaceScale,
                         float    skyScale,
+                        float    skyLod,
+                        bool     residualSky,
                         int      channel,
                         out bool dispersive)
 {
@@ -56,16 +59,22 @@ vec3 TraceOpticalLayers(RayLayer layer,
         HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
         if (!hit.hit)
         {
-            if (hit.valid)
+            if (hit.valid && skyScale > 0.0)
             {
-                radiance += weight * textureLod(coneEnvironmentMap, EnvironmentDirection(direction), 0.0).rgb * skyScale;
+                vec3 cubeDirection = EnvironmentDirection(direction);
+#ifdef ZEN_ENVIRONMENT_SAMPLING
+                if (!residualSky || !EnvironmentCubeDirectionIsSource(cubeDirection))
+#endif
+                {
+                    radiance += weight * textureLod(coneEnvironmentMap, cubeDirection, skyLod).rgb * skyScale;
+                }
             }
             break;
         }
         weight *= RayMediumAttenuation(media.materials[media.depth], length(hit.position - layer.position));
         vec3 nextRadiance;
         layer     = ReadRayLayer(hit, direction, nextSeed, nextRadiance);
-        radiance += weight * nextRadiance;
+        radiance  += weight * nextRadiance * surfaceScale;
         if (layer.crossing == 0u)
         {
             break;
@@ -74,25 +83,40 @@ vec3 TraceOpticalLayers(RayLayer layer,
     return radiance;
 }
 
-vec3 TransmittedHitRadiance(RayLayer first, vec3 direction, float firstDistance, uint seed, float skyScale)
+vec3 TransmittedHitRadiance(RayLayer first,
+                            vec3     direction,
+                            float    firstDistance,
+                            uint     seed,
+                            float    surfaceScale,
+                            float    skyScale,
+                            float    skyLod,
+                            bool     residualSky)
 {
 #ifdef HYBRID_RAY_PIPELINE
     uint firstFlags = hitPayload.skipNormalMap;
     uint firstSeed  = rayShading.x;
 #endif
     bool dispersive;
-    vec3 result = TraceOpticalLayers(first, direction, firstDistance, seed, skyScale, 1, dispersive);
+    vec3 result =
+        TraceOpticalLayers(first, direction, firstDistance, seed, surfaceScale, skyScale, skyLod, residualSky, 1, dispersive);
     if (dispersive)
     {
         // All wavelengths share the first hit. Only dispersive paths require separate continuations.
         bool unused;
-        result.r = TraceOpticalLayers(first, direction, firstDistance, seed, skyScale, 0, unused).r;
-        result.b = TraceOpticalLayers(first, direction, firstDistance, seed, skyScale, 2, unused).b;
+        result.r =
+            TraceOpticalLayers(first, direction, firstDistance, seed, surfaceScale, skyScale, skyLod, residualSky, 0, unused).r;
+        result.b =
+            TraceOpticalLayers(first, direction, firstDistance, seed, surfaceScale, skyScale, skyLod, residualSky, 2, unused).b;
     }
 #ifdef HYBRID_RAY_PIPELINE
     hitPayload.skipNormalMap = firstFlags;
     rayShading.x             = firstSeed;
 #endif
     return result;
+}
+
+vec3 TransmittedHitRadiance(RayLayer first, vec3 direction, float firstDistance, uint seed, float skyScale)
+{
+    return TransmittedHitRadiance(first, direction, firstDistance, seed, 1.0, skyScale, 0.0, false);
 }
 #endif

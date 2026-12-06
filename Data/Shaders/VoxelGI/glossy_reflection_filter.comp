@@ -32,7 +32,8 @@ void main()
                     GlossyHistory  sampleHistory = glossyCurrent[other];
                     GIDenoiseGuide sampleGuide   = GlossyHistoryGuide(sampleHistory);
                     vec4           value         = repair ? sampleHistory.slow : glossyFiltered[other];
-                    float          weight = DenoiseSurfaceWeight(guide, sampleGuide) * DenoiseLobeWeight(guide, sampleGuide);
+                    float          weight = DenoiseSurfaceWeight(guide, sampleGuide) * DenoiseLobeWeight(guide, sampleGuide)
+                                          * float(mirror == (sampleGuide.roughness < glossy.control.w));
                     if (mirror)
                     {
                         weight *= float(abs(center.moments.y - sampleHistory.moments.y) <= max(.005, .1 * center.moments.y));
@@ -40,13 +41,15 @@ void main()
                     weight *= exp(-(mirror ? .5 : 1.0 / 18.0) * float(offset * offset));
                     // Nearby mirror rays can hit different objects. Fade neighbor repair once the
                     // center has accumulated beyond the short history used on moving paths.
-                    float centerSamples  = min(center.moments.z, 4.0) + max(center.moments.z - kGlossyHistoryFrames, 0.0);
-                    weight              *= min(sampleHistory.moments.z, 4.0) / max(centerSamples, 1.0);
-                    weight              *= !mirror && center.moments.z < 4.0
-                                             ? 1.0
-                                             : exp(-abs(GlossyLuma(value.rgb) - centerLuma) / max(3.0 * sqrt(variance), .02));
-                    result              += value * weight;
-                    total               += weight;
+                    float centerSamples =
+                        min(center.moments.z, 4.0) + (mirror ? max(center.moments.z - kGlossyHistoryFrames, 0.0) : 0.0);
+                    weight          *= min(sampleHistory.moments.z, 4.0) / max(centerSamples, 1.0);
+                    float stdError   = sqrt(variance / max(center.moments.z, 1.0));
+                    float lumaScale  = max(max(.02, 3.0 * stdError), .2 * min(centerLuma, GlossyLuma(value.rgb)));
+                    weight *=
+                        !mirror && center.moments.z < 4.0 ? 1.0 : exp(-abs(GlossyLuma(value.rgb) - centerLuma) / lumaScale);
+                    result += value * weight;
+                    total  += weight;
                 }
             }
         }

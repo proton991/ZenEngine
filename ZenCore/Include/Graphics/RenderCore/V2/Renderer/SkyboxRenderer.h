@@ -82,7 +82,7 @@ private:
     {
         glm::mat4 mvp;
         float     roughness;
-        uint32_t  numSamples = 32u;
+        uint32_t  numSamples = 256u;
     };
 
     const DataFormat cIrradianceFormat = DataFormat::eR32G32B32A32SFloat;

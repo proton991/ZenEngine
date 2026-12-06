@@ -23,17 +23,6 @@ consts;
 
 const float PI = 3.1415926536;
 
-// Based omn http://byteblacksmith.com/improvements-to-the-canonical-one-liner-glsl-rand-for-opengl-es-2-0/
-float random(vec2 co)
-{
-    float a  = 12.9898;
-    float b  = 78.233;
-    float c  = 43758.5453;
-    float dt = dot(co.xy, vec2(a, b));
-    float sn = mod(dt, 3.14);
-    return fract(sin(sn) * c);
-}
-
 vec2 hammersley2d(uint i, uint N)
 {
     // Radical inverse based on http://holger.dammertz.org/stuff/notes_HammersleyOnHemisphere.html
@@ -51,7 +40,7 @@ vec3 importanceSample_GGX(vec2 Xi, float roughness, vec3 normal)
 {
     // Maps a 2D point to a hemisphere with spread based on roughness
     float alpha    = roughness * roughness;
-    float phi      = 2.0 * PI * Xi.x + random(normal.xz) * 0.1;
+    float phi      = 2.0 * PI * Xi.x;
     float cosTheta = sqrt((1.0 - Xi.y) / (1.0 + (alpha * alpha - 1.0) * Xi.y));
     float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
     vec3  H        = vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
@@ -76,6 +65,10 @@ float D_GGX(float dotNH, float roughness)
 
 vec3 prefilterEnvMap(vec3 R, float roughness)
 {
+    if (roughness == 0.0)
+    {
+        return textureLod(samplerEnv, R, 0.0).rgb;
+    }
     vec3  N           = R;
     vec3  V           = R;
     vec3  color       = vec3(0.0);
@@ -101,7 +94,7 @@ vec3 prefilterEnvMap(vec3 R, float roughness)
             // Solid angle of 1 pixel across all cube faces
             float omegaP = 4.0 * PI / (6.0 * envMapDim * envMapDim);
             // Biased (+1.0) mip level for better result
-            float mipLevel  = roughness == 0.0 ? 0.0 : max(0.5 * log2(omegaS / omegaP) + 1.0, 0.0f);
+            float mipLevel  = max(0.5 * log2(omegaS / omegaP) + 1.0, 0.0f);
             color          += textureLod(samplerEnv, L, mipLevel).rgb * dotNL;
             totalWeight    += dotNL;
         }

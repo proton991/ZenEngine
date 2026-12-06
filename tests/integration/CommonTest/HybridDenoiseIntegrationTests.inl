@@ -231,6 +231,53 @@ protected:
     }
 };
 
+TEST_P(HybridDenoiseIntegrationTest, StationaryGlossyHighlightOutlivesNeighborClamp)
+{
+    struct History
+    {
+        glm::uvec4 position{0, 0, 0, 1};
+        glm::uvec4 normal{glm::floatBitsToUint(0.5f), glm::floatBitsToUint(0.5f), glm::packUnorm2x16(Vec2(.12f, 0)),
+                          glm::packUnorm2x16(Vec2(.5f))};
+        Vec4       slow{0};
+        Vec4       fast{0};
+        Vec4       moments{0};
+    };
+    History pixels[18];
+    // Two isolated highlights on one flat receiver, immediately before and after the young-history cutoff.
+    for (uint32_t index : {7u, 10u})
+    {
+        pixels[index].slow = pixels[index].fast = Vec4(1);
+        pixels[index].moments.z                 = index == 7u ? 11.0f : 12.0f;
+    }
+    RHIBuffer*   current  = Buffer(sizeof(pixels), RHIBufferAllocateType::eCPUWriteGPURead, pixels);
+    RHIBuffer*   previous = Buffer(sizeof(pixels), RHIBufferAllocateType::eGPU);
+    RHIBuffer*   readback = Buffer(sizeof(pixels), RHIBufferAllocateType::eCPURead);
+    RenderGraph& graph    = *device->GetCurrentFrameRDG();
+    ASSERT_TRUE(graph.Begin());
+    Receivers(graph);
+    hybrid.resolution = glm::uvec4(6, 3, 0, 1);
+    struct
+    {
+        glm::uvec4 extent{6, 3, 1, 0};
+        Vec4       control{1, 1, .4f, .08f};
+    } glossy;
+    RDGComputePassDesc pass;
+    pass.SetShaderProgramName("GlossyClampSP");
+    Inputs(pass);
+    pass.BindStorageBuffer("GlossyPrevious", previous);
+    pass.BindValue("uGlossyData", glossy);
+    pass.BindStorageBuffer("GlossyCurrent", graph.GetResourceManager()->ImportHostWrittenBuffer(current));
+    graph.AddComputePass(std::move(pass)).RecordPassCommands([](RDGPassCmdEncoder& encoder) { encoder.Dispatch(1, 1, 1); });
+    graph.AddTransferPass("ReadGlossyHistory").CopyBuffer(current, readback, {0, 0, sizeof(pixels)});
+    ASSERT_TRUE(graph.End()) << graph.GetResult().message;
+    ASSERT_TRUE(device->ExecuteRenderGraph(graph));
+    device->WaitForIdle();
+    const HeapVector<History> result = ReadStaticBuffer<History>(readback);
+    EXPECT_LT(result[7].slow.x, 1.0f);
+    EXPECT_FLOAT_EQ(result[7].moments.z, 11.0f);
+    EXPECT_FLOAT_EQ(result[10].slow.x, 1.0f);
+}
+
 TEST_P(HybridDenoiseIntegrationTest, OutputStabilizationClampsAndRejectsUnrelatedSurfaces)
 {
     const char* const previousNames[] = {"previousSky",    "previousSpecular", "previousBounce", "previousPosition",

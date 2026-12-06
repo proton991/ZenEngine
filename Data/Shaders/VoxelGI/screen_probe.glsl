@@ -332,6 +332,14 @@ float ProbePlaneWeight(vec3 position, vec3 normal, ScreenProbe probe)
 {
     return float(probe.position.w != 0.0) * ProbePlaneAgreement(position, normal, probe.position.xyz, probe.normal.xyz);
 }
+// The cubic B-spline has support over two grid spacings and a continuous
+// derivative at every cell boundary. All eligible probes use the same kernel.
+vec2 ProbeCubicWeight(vec2 distance)
+{
+    vec2 outer = max(2.0 - distance, vec2(0));
+    vec2 inner = max(1.0 - distance, vec2(0));
+    return (outer * outer * outer - 4.0 * inner * inner * inner) / 6.0;
+}
 uint ProbeBaseTile(uint index)
 {
     return index < screenProbe.grid.z ? index : (index - screenProbe.grid.z) * screenProbe.adaptiveTiles;
