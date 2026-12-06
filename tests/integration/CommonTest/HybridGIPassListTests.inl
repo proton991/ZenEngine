@@ -141,16 +141,15 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
         }
         std::string nativePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, LightOccluders, " + fillHardware + nativeGIPasses
                                  + hardwarePasses.substr(hardwarePasses.find("ReceiverVisibilityCoarse"));
-        // The hardware probe trace samples, traces and shades its recorded samples in separate passes; the
-        // temporal integration accumulates them.
+        // The hardware probe trace fuses hit sampling into ScreenProbeProposal, then traces and shades its
+        // recorded samples before temporal integration accumulates them.
         nativePasses.replace(nativePasses.find("ScreenProbeTrace, "), std::string_view("ScreenProbeTrace, ").size(),
-                             "ScreenProbeSampleHits, ScreenProbeTraceHits, ScreenProbeShadeHits, ");
-        // Hardware probes leave the environment's source tiles to per-pixel shadow rays.
+                             "ScreenProbeTraceHits, ScreenProbeShadeHits, ");
+        // Hardware probes leave the environment's source tiles to per-pixel shadow rays; ScreenProbeHistory
+        // writes both the residual sky history and the composed lit sky output.
         const std::string nativeWithoutSky = nativePasses;
         nativePasses.insert(nativePasses.find("ScreenProbePrefilter"),
                             "ScreenProbeSourceSetup, ScreenProbeSourcesCoarse, ScreenProbeSources, ");
-        // The pixel history then keeps the residual sky, and a pass adds the sources back.
-        nativePasses.insert(nativePasses.find("GlossyUncovered"), "ScreenProbeSkySources, ");
         const std::string nativeComputePasses = "SkyboxDraw, GBufferFrustumCull, OffScreen, " + fillField + nativeGIPasses
                                               + computePasses.substr(computePasses.find("ForwardBackground"));
         const bool        budgetAvailable     = device->GetGPUMemoryStats().budgetAvailable;
@@ -228,13 +227,9 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             {
                 if (temporal)
                 {
-                    // Both diffuse signals must go through history before scene lighting samples them. With
-                    // per-pixel sources, the sky reaches scene lighting after the pass that adds them back.
-                    const uint32_t composed = hardware && !noSky ? 1u : 0u;
+                    // Both diffuse signals go through history before scene lighting samples them.
                     EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeGather", "ScreenProbeHistory"), 2u);
-                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeHistory", "SceneLighting"), 2u - composed);
-                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeHistory", "ScreenProbeSkySources"), composed);
-                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeSkySources", "SceneLighting"), composed);
+                    EXPECT_EQ(CountPassOutputReads(*device, "ScreenProbeHistory", "SceneLighting"), 2u);
                 }
                 else
                 {
@@ -282,11 +277,6 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
             {
                 expected.erase(expected.find("ScreenProbeHistory, "), std::string_view("ScreenProbeHistory, ").size());
                 expected.erase(expected.find("GlossyClamp, "), std::string_view("GlossyClamp, ").size());
-                if (expected.find("ScreenProbeSkySources, ") != std::string::npos)
-                {
-                    expected.erase(expected.find("ScreenProbeSkySources, "),
-                                   std::string_view("ScreenProbeSkySources, ").size());
-                }
             }
             if (diffuseOnly)
             {
@@ -295,6 +285,33 @@ TEST_P(RayQueryIntegrationTest, HybridGIFramePassListsArePinned)
                 expected.erase(expected.find("GlossyUncovered, "), std::string_view("GlossyUncovered, ").size());
             }
             EXPECT_EQ(second, expected) << queues;
+            if (tier == 2u && budgetAvailable)
+            {
+                // After kGlossyHistoryFrames (12) consecutive stationary frames, GlossyClamp becomes a no-op and is skipped.
+                for (uint32_t extra = 0; extra < 4; ++extra)
+                {
+                    ASSERT_EQ(server.DispatchRenderWorkloads(view), RenderFrameResult::eSubmitted);
+                    device->WaitForPreviousFrames();
+                    device->NextFrame();
+                }
+                const std::string settledPasses = CaptureLiveScenePasses(*device, server, view, submitted, queues);
+                ASSERT_TRUE(submitted);
+                device->WaitForPreviousFrames();
+                device->NextFrame();
+                std::string settledExpected = expected;
+                settledExpected.erase(settledExpected.find("GlossyClamp, "), std::string_view("GlossyClamp, ").size());
+                EXPECT_EQ(settledPasses, settledExpected) << queues;
+                // A lighting change invalidates the stationary glossy streak and re-enables GlossyClamp immediately.
+                light.intensity = 1.5f;
+                ASSERT_TRUE(fixture.scene->GetLights().Update(lightId, light));
+                const std::string editedPasses = CaptureLiveScenePasses(*device, server, view, submitted, queues);
+                ASSERT_TRUE(submitted);
+                device->WaitForPreviousFrames();
+                device->NextFrame();
+                EXPECT_EQ(editedPasses, expected) << queues;
+                light.intensity = 1.0f;
+                ASSERT_TRUE(fixture.scene->GetLights().Update(lightId, light));
+            }
             if (native)
             {
                 EXPECT_EQ(hybrid->GetGIExtent(), glm::uvec2(side));

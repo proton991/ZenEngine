@@ -69,9 +69,19 @@ vec3 GlossyHitLighting(HybridRayResult hit, vec3 normal, uint seed, vec3 diffuse
             vec3 direction = reflect(-view, normal);
             if (dot(hit.normal, direction) > 0.0)
             {
-                vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
-                result      += response * sky * MaterialEnvironment(direction, specular.a)
-                             * HardwareRayTransmittance(origin, direction, 1e20);
+                vec3  origin       = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+                float envRoughness = specular.a;
+                if ((hitPayload.skipNormalMap & kGlossySampledRough) != 0u)
+                {
+                    float receiverRoughness = unpackUnorm4x8(hitPayload.skipNormalMap).z;
+                    float hitAlpha          = specular.a * specular.a;
+                    float coneAlpha         = receiverRoughness * receiverRoughness;
+                    // Convolve the hit's specular lobe with the receiver's GGX footprint, matching
+                    // the distant-light limit of SampledHitLights's direct cone.
+                    envRoughness = sqrt(min(sqrt(hitAlpha * hitAlpha + coneAlpha * coneAlpha), 1.0));
+                }
+                result += response * sky * MaterialEnvironment(direction, envRoughness)
+                        * HardwareRayTransmittance(origin, direction, 1e20);
             }
         }
     }

@@ -15,11 +15,19 @@ layout(std430, set = 1, binding = 99) writeonly buffer ScreenProbeClipped
 {
     vec4 clippedProbeLighting[];
 };
-#endif
-#ifdef PROBE_FILTER_VERTICAL
+layout(std430, set = 1, binding = 145) buffer ScreenProbeSpreadIndirect
+{
+    uvec4 spreadIndirect;
+};
 // Keep the six directional coefficient sums out of the perpendicular pass's tap-loop registers.
 // Every invocation owns its column, so accumulation needs no inter-lane barriers.
 shared vec4 directionSums[6][64];
+shared uint groupClipped;
+#else
+layout(std430, set = 1, binding = 145) writeonly buffer ScreenProbeSpreadIndirect
+{
+    uvec4 spreadIndirect;
+};
 #endif
 #define PROBE_SIGNALS 2u
 #define SignalValues  vec2
@@ -88,6 +96,18 @@ layout(local_size_x = 64) in;
 void main()
 {
     uint index = ProbeInvocationIndex(64u);
+#ifdef PROBE_FILTER_VERTICAL
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        groupClipped = 0u;
+    }
+    barrier();
+#else
+    if (index == 0u)
+    {
+        spreadIndirect = uvec4(0u, 1u, 1u, 0u);
+    }
+#endif
     if (index < screenProbe.grid.w)
     {
         ScreenProbe  probe = probes[index];
@@ -415,24 +435,27 @@ void main()
                 }
             }
         }
-        outgoing         = outgoing >= kProbeSpreadMinimumWeight ? outgoing : 0.0;
-        uint clippedBase = index * (stride + 1u);
-        vec4 full[4u * PROBE_SIGNALS];
-        if (outgoing > 0.0)
+        outgoing = outgoing >= kProbeSpreadMinimumWeight ? outgoing : 0.0;
+        if (index < screenProbe.grid.z)
         {
-            ProbeFilterFinish(result, SignalValues(1), total, probe.normal.xyz, full);
+            uint clippedBase = index * (stride + 1u);
+            if (outgoing > 0.0)
+            {
+                vec4 full[4u * PROBE_SIGNALS];
+                ProbeFilterFinish(result, SignalValues(1), total, probe.normal.xyz, full);
+                // The spread recovers what clipping ordinary two- to four-fold tail samples removes; conserving a rare
+                // spike would spread it into a wide halo. The limit scales a signal uniformly, so its clipped light is
+                // (1 - scale) / scale times what it keeps. Hand out at most kProbeSpreadMaximumRatio times the kept light
+                // and drop the rest.
+                vec2 spreadable = min(vec2(1), kProbeSpreadMaximumRatio * scale / max(vec2(1) - scale, vec2(1e-20)));
+                for (uint item = 0u; item < stride; ++item)
+                {
+                    clippedProbeLighting[clippedBase + item] = (full[item] - kept[item]) * spreadable[item < 4u ? 0u : 1u];
+                }
+                atomicOr(groupClipped, 1u);
+            }
+            clippedProbeLighting[clippedBase + stride] = vec4(outgoing, 0.0, 0.0, 0.0);
         }
-        // The spread recovers what clipping ordinary two- to four-fold tail samples removes; conserving a rare
-        // spike would spread it into a wide halo. The limit scales a signal uniformly, so its clipped light is
-        // (1 - scale) / scale times what it keeps. Hand out at most kProbeSpreadMaximumRatio times the kept light
-        // and drop the rest.
-        vec2 spreadable = min(vec2(1), kProbeSpreadMaximumRatio * scale / max(vec2(1) - scale, vec2(1e-20)));
-        for (uint item = 0u; item < stride; ++item)
-        {
-            clippedProbeLighting[clippedBase + item] =
-                outgoing > 0.0 ? (full[item] - kept[item]) * spreadable[item < 4u ? 0u : 1u] : vec4(0);
-        }
-        clippedProbeLighting[clippedBase + stride] = vec4(outgoing, 0.0, 0.0, 0.0);
 #else
         kept[3].w         = filteredNoise.x;
         kept[7].w         = filteredNoise.y;
@@ -443,4 +466,11 @@ void main()
             filteredProbeLighting[index * stride + item] = kept[item];
         }
     }
+#ifdef PROBE_FILTER_VERTICAL
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && groupClipped != 0u)
+    {
+        atomicMax(spreadIndirect.x, (screenProbe.grid.z + 63u) / 64u);
+    }
+#endif
 }

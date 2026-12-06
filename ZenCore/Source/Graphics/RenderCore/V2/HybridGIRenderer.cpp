@@ -1105,7 +1105,7 @@ bool HybridGIRenderer::BuildRenderGraph(const RenderView& view, VoxelGIRenderer&
                 capture.SetPassTag("HybridCapture");
                 m_worldCache.Bind(capture);
                 BindHybridReceiverGuides(capture, m_sampler, m_uniforms);
-                capture.BindSampledTexture("rawSky", m_sampler, m_rawSky);
+                capture.BindSampledTexture("rawSky", m_sampler, m_screenProbes.RecordLitRawSky(m_uniforms, m_sampler));
                 capture.BindSampledTexture("rawBounce", m_sampler, m_rawBounce);
                 capture.BindSampledTexture("rawSpecular", m_sampler, m_outputSpecular);
                 capture.BindSampledTexture("reconstructedSky", m_sampler, m_outputSky);
@@ -1519,11 +1519,12 @@ DebugOutputDescription HybridGIRenderer::BuildDebugView(const RenderView& view, 
             data.selection.x         = selection.face >= 3 ? selection.face - 2u : 0u;
             RDGGraphicsPassDesc pass = MakeDebugVisualizationPass(view, "WorldCacheDisplaySP", data);
             // Raw GI shows the gather before the pixel history; output GI shows the history's result.
-            const bool raw = selection.output == DebugOutput::eGIRawSky;
-            pass.BindSampledTexture("worldIrradiance", m_sampler,
-                                    selection.face == 1   ? m_outputSpecular
+            const bool       raw    = selection.output == DebugOutput::eGIRawSky;
+            const RDGTexture signal = selection.face == 1 ? m_outputSpecular
                                     : selection.face >= 2 ? (raw ? m_rawBounce : m_outputBounce)
-                                                          : (raw ? m_rawSky : m_outputSky));
+                                    : raw                 ? m_screenProbes.RecordLitRawSky(m_uniforms, m_sampler)
+                                                          : m_outputSky;
+            pass.BindSampledTexture("worldIrradiance", m_sampler, signal);
             AddDebugVisualizationPass(*m_device->GetCurrentFrameRDG(), std::move(pass));
         }
     }

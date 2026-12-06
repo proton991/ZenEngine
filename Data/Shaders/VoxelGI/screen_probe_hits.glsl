@@ -24,6 +24,15 @@ uint ProbeRecordAddress(uint slot)
 {
     return slot * uint(ZEN_SCREEN_PROBE_HIT_WORDS);
 }
+#if !defined(SCREEN_PROBE_HITS_READ) && !defined(SCREEN_PROBE_PREFILTER_HITS)
+void ProbeWriteResolved(uint address, vec3 radiance, bool surface, bool valid)
+{
+    probeHits[address]      = kHitResolved | (surface ? kHitSurface : 0u) | (valid ? kHitValid : 0u);
+    probeHits[address + 1u] = floatBitsToUint(radiance.r);
+    probeHits[address + 2u] = floatBitsToUint(radiance.g);
+    probeHits[address + 3u] = floatBitsToUint(radiance.b);
+}
+#endif
 #ifndef SCREEN_PROBE_SAMPLE_HITS
 // Direction and density of a recorded sample.
 vec4 ProbeHitSample(uint address)

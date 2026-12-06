@@ -136,8 +136,10 @@ vec4 GlossyTraceRay(GIDenoiseGuide guide,
         }
         else
         {
-            vec3 origin         = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
-            rayShading          = uvec3(seed, mirror ? (kGlossyMirrorEndpoint | kGlossyReturnLobe) : kGlossySampledRough, 3u);
+            vec3 origin    = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
+            uint footprint = mirror ? 0u : packUnorm4x8(vec4(0, 0, guide.roughness, 0));
+            rayShading =
+                uvec3(seed, mirror ? (kGlossyMirrorEndpoint | kGlossyReturnLobe) : (kGlossySampledRough | footprint), 3u);
             HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
             if (hit.hit)
             {
@@ -212,19 +214,32 @@ vec3 GlossyDirectLighting(GIDenoiseGuide guide, vec3 view)
 }
 #endif
 #ifdef GLOSSY_TRACE_UNCOVERED
+#    ifdef GLOSSY_UNCOVERED_INDIRECT
+layout(set = 1, binding = 90, rgba16f) writeonly uniform image2D probeSpecular;
+layout(std430, set = 1, binding = 144) readonly buffer GlossyUncoveredPixels
+{
+    uint glossyUncoveredPixels[];
+};
+#    else
 layout(set = 1, binding = 90, rgba16f) uniform image2D probeSpecular;
+#    endif
 #    ifndef HYBRID_FIELD_TRAVERSAL
 #        include "glossy_reflection_edges.glsl"
 #    endif
 #endif
 void main()
 {
-#ifdef HYBRID_FIELD_TRAVERSAL
+#ifdef GLOSSY_UNCOVERED_INDIRECT
+    uint  entry       = glossyUncoveredPixels[gl_LaunchIDEXT.x];
+    ivec2 p           = ivec2(entry & 0x7fffu, (entry >> 15u) & 0x7fffu);
+    bool  edgeResolve = (entry & (1u << 30u)) != 0u;
+#elif defined(HYBRID_FIELD_TRAVERSAL)
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 #else
     ivec2 p = ivec2(gl_LaunchIDEXT.xy);
 #endif
 #ifdef GLOSSY_TRACE_UNCOVERED
+#    ifndef GLOSSY_UNCOVERED_INDIRECT
     if (all(lessThan(p, imageSize(probeSpecular))))
     {
         float marker = imageLoad(probeSpecular, p).a;
@@ -232,6 +247,10 @@ void main()
         {
             return;
         }
+        bool edgeResolve = marker == kGlossyEdgeResolve;
+#    else
+    {
+#    endif
         GIDenoiseGuide guide = DenoiseGuide(p);
         // Uncovered receivers use their own direction and a stable endpoint sample.
         vec3  view      = DenoiseView(guide.position);
@@ -243,8 +262,8 @@ void main()
 #    ifdef HYBRID_FIELD_TRAVERSAL
         vec4 value = GlossyTraceRay(guide, direction, seed, mirror, false, distance, geometry);
 #    else
-        vec4 value = marker == kGlossyEdgeResolve ? GlossyPixelMirror(p, guide, seed)
-                                                  : GlossyTraceRay(guide, direction, seed, mirror, false, distance, geometry);
+        vec4 value = edgeResolve ? GlossyPixelMirror(p, guide, seed)
+                                 : GlossyTraceRay(guide, direction, seed, mirror, false, distance, geometry);
         if (!mirror)
         {
             value.rgb += GlossyDirectLighting(guide, view);

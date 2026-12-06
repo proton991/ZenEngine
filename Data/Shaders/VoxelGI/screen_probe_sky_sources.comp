@@ -1,8 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// The pixel history keeps the residual sky without the exact per-pixel sources (screen_probe_history.glsl).
-// Add the current sources back for lighting. The output is the history's previous side, which is free until
-// the next frame's history pass overwrites it.
+// On-demand composition of per-pixel sources onto residual raw sky for diagnostics (HybridCapture, eGIRawSky).
+// Normal frames compose sources directly in screen_probe_history.glsl.
 #include "hybrid_guides.glsl"
 #include "hybrid_sampling.glsl"
 #define SCREEN_PROBE_DIFFUSE_ONLY

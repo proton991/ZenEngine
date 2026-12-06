@@ -2,10 +2,16 @@
 #extension GL_GOOGLE_include_directive : require
 #include "gi_common.glsl"
 #include "environment_sampling.glsl"
-// Per source tile: direction (w = 1 when the tile can be drawn), then energy (radiance times solid angle).
+// Per source tile: direction (w = 1 when the tile can be drawn), then energy (radiance times solid angle),
+// followed by indirect dispatch arguments for the coarse and full-resolution visibility passes.
 layout(std430, set = 1, binding = 131) writeonly buffer ScreenProbeSourceLights
 {
-    vec4 sourceLights[];
+    vec4  sourceLights[2u * ZEN_ENVIRONMENT_MAX_SOURCES];
+    uvec4 sourceDispatch[2];
+};
+layout(push_constant) uniform SourceDispatch
+{
+    uvec4 groups; // xy: coarse groups, zw: fine groups
 };
 layout(local_size_x = ZEN_ENVIRONMENT_MAX_SOURCES) in;
 // Resolve each source tile once per frame; the per-pixel passes only read the result.
@@ -27,4 +33,10 @@ void main()
     }
     sourceLights[2u * source]      = direction;
     sourceLights[2u * source + 1u] = vec4(energy, 0);
+    if (source == 0u)
+    {
+        bool hasSources   = environmentSourceCount > 0u && scale > 0.0;
+        sourceDispatch[0] = hasSources ? uvec4(groups.xy, 1u, 0u) : uvec4(0u);
+        sourceDispatch[1] = hasSources ? uvec4(groups.zw, 1u, 0u) : uvec4(0u);
+    }
 }

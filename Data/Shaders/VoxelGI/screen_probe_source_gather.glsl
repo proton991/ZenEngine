@@ -9,8 +9,12 @@ layout(set = 1, binding = 128) uniform sampler2D secondaryBRDFMap;
 // The diffuse cosine and the GGX lobe weight each visible source's RGB transmittance independently.
 void GatherProbeSources(ivec2 pixel, inout vec3 sky, out vec3 specular)
 {
+    specular = vec3(0);
+    if (sourceLights[0].w <= 0.0)
+    {
+        return;
+    }
     uvec4 packed = SourceVisibilityChannels(texelFetch(probeSourceVisibility, pixel, 0));
-    specular     = vec3(0);
     if (any(notEqual(packed, uvec4(0u))))
     {
         vec3 normal = HybridNormal(pixel);

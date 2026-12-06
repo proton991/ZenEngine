@@ -47,6 +47,7 @@ uniform bool useEnvironment;
 uniform bool hasLearned;
 uniform bool densityCheck;
 bool ProbeEnvironmentSampling(){return useEnvironment;}
+float ProbeColdAge(uint index){return cold!=0 ? 1. : 32.;}
 float ProbeCDFBoundary(uint index,uint boundary){return float(boundary)/64.;}
 float EnvironmentPDF(vec3 d){return 1./(4.*HYBRID_PI);}
 float EnvironmentResidualPDF(vec3 d,out bool src){src=false;return EnvironmentPDF(d);}
@@ -59,7 +60,8 @@ vec3 SampleEnvironmentDistribution(vec2 u,bool residual,out float pdf){
     lanes = (ROOT / 'ZenCore/Include/Graphics/Shared/ScreenProbeGI.h').read_text()
     parts.append(re.search(r'^#define\s+ZEN_SCREEN_PROBE_RAYS\s+\d+u?\b', lanes, re.M)[0])
     for path, constants in (
-        ('VoxelGI/screen_probe_trace.glsl', ('kProbeEnvironmentLanes', 'kProbeColdFrames')),
+        ('VoxelGI/screen_probe_sampling.glsl', ('kProbeEnvironmentLanes',)),
+        ('VoxelGI/screen_probe.glsl', ('kProbeColdFrames',)),
         ('VoxelGI/probe_light_sampling.glsl', ('kProbeLightAnisotropy',)),
     ):
         source = (SHADERS / path).read_text()
@@ -69,7 +71,7 @@ vec3 SampleEnvironmentDistribution(vec2 u,bool residual,out float pdf){
         ('VoxelGI/hybrid_sampling.glsl', ['HybridHash', 'HybridBasis', 'HybridHenyeyGreensteinPDF', 'HybridHenyeyGreensteinSample']),
         ('VoxelGI/probe_light_sampling.glsl', ['ProbeLightPDF', 'ProbeLightSample']),
         ('VoxelGI/screen_probe.glsl', ['ProbeOctBin', 'ProbeOctDensity', 'ProbeLightProjection']),
-        ('VoxelGI/screen_probe_trace.glsl', ['ProbeSampleDirection']),
+        ('VoxelGI/screen_probe_sampling.glsl', ['ProbeSampleDirection']),
     ):
         source = (SHADERS / path).read_text()
         for name in names:

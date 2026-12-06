@@ -1679,7 +1679,7 @@ def evaluate_motion(output_dir: Path, ray_pipeline: bool) -> dict:
     if ray_pipeline:
         cap = evaluate_lantern_cap_orbit(output_dir/'lantern_cap_orbit', manifest)
         results['lantern_cap_orbit'] = cap
-        if cap['matchedPoseRms'] > 1.5 or cap['highlightContrast'] < 25:
+        if cap['matchedPoseRms'] > 1.5 or cap['highlightContrast'] < 25 or cap['sunFireflyMax'] > 25:
             failures.append('lantern_cap_orbit')
     report = {'cases':results,'failures':failures}
     write_json(output_dir/'motion_report.json', report)
@@ -1717,9 +1717,43 @@ def evaluate_lantern_cap_orbit(output_dir: Path, manifest: dict) -> dict:
     # This interior patch covers the reflected glass highlight, away from the bulb and metal posts.
     delta = (images[0]-images[1])[247:307, 405:521]
     contrast = min(float(im[255:278, 448:467].mean() - im[255:278, 399:418].mean()) for im in images)
-    report = dict(matchedPoseRms=float(np.sqrt(np.mean(delta**2))), highlightContrast=contrast)
+
+    # Also verify a compact HDR sun does not leave 4x4 firefly dots on the rough metal cap behind the glass panes.
+    # Source cubemaps use inverted Y, so face 3 is world +Y sky and face 2 is world -Y ground.
+    sun_ktx = output_dir/'compact_sun.ktx'
+    faces = np.zeros((6, 64, 64, 4), dtype='<f2')
+    faces[..., :3] = 0.12
+    faces[2, :, :, :3] = [0.06, 0.06, 0.06]
+    faces[3, :, :, :3] = [0.22, 0.28, 0.36]
+    faces[3, 5:7, 25:27, :3] = [25000.0, 24000.0, 22000.0]
+    faces[..., 3] = 1.0
+    write_half_float_cube(sun_ktx, faces)
+    sun_setup = copy.deepcopy(setup)
+    for entry in sun_setup['rendering']['lights']:
+        entry['light']['enabled'] = False
+    sun_setup['rendering']['environment'].update(texturePath=str(sun_ktx), intensity=1.0, lighting=True, skybox=True)
+    sun_setup['camera'].update(eye=[0.33452082, -0.04387206, 0.021725476],
+                               target=[0.21981362, -0.97468305, 0.64644074],
+                               aspect=16/9, verticalFovDegrees=70)
+    sun_scene, sun_prefix = output_dir/'sun.zenrender', output_dir/'sun'
+    write_json(sun_scene, sun_setup)
+    sun_cmd = zenapp(launch, [f'--setup={sun_scene}', '--windowed', '--backend=hardware', '--width=960', '--height=540',
+                              '--no-ui', '--vsync=0', '--async-compute=0', '--warmup-frames=0', '--frames=16',
+                              f'--capture={sun_prefix}', '--capture-frames=4,8,16'], output_dir/'sun.log')
+    sun_firefly = 0.0
+    for f in (4, 8, 16):
+        with Image.open(Path(f'{sun_prefix}.frame-{f}.ppm')) as im:
+            luma = np.asarray(im, dtype=np.float32) @ np.array([.2126, .7152, .0722], dtype=np.float32)
+        # Interior of lantern_cap_bot, away from the bulb silhouette and vertical frame bars.
+        y0, y1, x0, x1 = 270, 480, 290, 670
+        blob = np.minimum(np.minimum(luma[y0:y1, x0:x1] - luma[y0:y1, x0-8:x1-8],
+                                     luma[y0:y1, x0:x1] - luma[y0:y1, x0+8:x1+8]),
+                          np.minimum(luma[y0:y1, x0:x1] - luma[y0-8:y1-8, x0:x1],
+                                     luma[y0:y1, x0:x1] - luma[y0+8:y1+8, x0:x1]))
+        sun_firefly = max(sun_firefly, float(blob.max()))
+    report = dict(matchedPoseRms=float(np.sqrt(np.mean(delta**2))), highlightContrast=contrast, sunFireflyMax=sun_firefly)
     write_json(output_dir/'report.json', report)
-    write_json(output_dir/'inputs.json', dict(provenance(launch, scene, [cmd]), replaySHA256=digest(path), capture=a))
+    write_json(output_dir/'inputs.json', dict(provenance(launch, scene, [cmd, sun_cmd]), replaySHA256=digest(path), capture=a))
     return report
 
 

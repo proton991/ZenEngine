@@ -723,6 +723,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     }
     if (SupportsHybridRayTracingPipeline(pRenderDevice->GetGPUInfo()))
     {
+        StoreProgram(
+            ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeProposalHitsSP", "VoxelGI/screen_probe_proposal_hits.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeIntegrateHitsSP",
                                              "VoxelGI/screen_probe_integrate_hits.comp.spv"));
         StoreProgram(
@@ -738,6 +740,15 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                                              "VoxelGI/screen_probe_gather_sources.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherDiffuseSourcesSP",
                                              "VoxelGI/screen_probe_gather_diffuse_sources.comp.spv"));
+        if (pRenderDevice->GetGPUInfo().rayTracing.indirect)
+        {
+            StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyTemporalIndirectSP",
+                                                 "VoxelGI/glossy_reflection_temporal_indirect.comp.spv"));
+            StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherIndirectSP",
+                                                 "VoxelGI/screen_probe_gather_indirect.comp.spv"));
+            StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherSourcesIndirectSP",
+                                                 "VoxelGI/screen_probe_gather_sources_indirect.comp.spv"));
+        }
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeHistorySourcesSP",
                                              "VoxelGI/screen_probe_history_sources.comp.spv"));
         StoreProgram(ZEN_NEW()
@@ -759,14 +770,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path                              = "VoxelGI/screen_probe_trace_hits.rgen.spv";
                 StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeTraceHits{}SP", bits)),
                                                         screenModules));
-                const char* splitStages[] = {"SampleHits", "ShadeHits"};
-                const char* splitFiles[]  = {"sample_hits", "shade_hits"};
-                for (uint32_t stage = 0; stage < std::size(splitStages); ++stage)
-                {
-                    StoreProgram(ZEN_NEW() ComputeFileSP(
-                        pRenderDevice, NameID(fmt::format("ScreenProbe{}{}SP", splitStages[stage], bits)),
-                        fmt::format("VoxelGI/screen_probe_{}{}.comp.spv", splitFiles[stage], bits).c_str()));
-                }
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHits{}SP", bits)),
+                                                     fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHitsBinary{}SP", bits)),
                                                      fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits),
                                                      binaryBlockers));
@@ -780,6 +785,12 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path = "VoxelGI/glossy_reflection_uncovered.rgen.spv";
                 StoreProgram(
                     ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncovered{}SP", bits)), screenModules));
+                if (pRenderDevice->GetGPUInfo().rayTracing.indirect)
+                {
+                    screenModules[0].path = "VoxelGI/glossy_reflection_uncovered_indirect.rgen.spv";
+                    StoreProgram(ZEN_NEW() RayTracingFileSP(
+                        pRenderDevice, NameID(fmt::format("GlossyUncoveredIndirect{}SP", bits)), screenModules));
+                }
                 for (bool noGuide : {false, true})
                 {
                     for (bool restir : {false, true})

@@ -56,13 +56,17 @@ void ScreenProbeGI::Destroy()
         m_specular[side] = nullptr;
         m_cdf[side]      = nullptr;
     }
-    m_useSpecular   = false;
-    m_extent        = glm::uvec2(0);
-    m_uniforms.grid = glm::uvec4(0);
-    m_needsClear    = true;
-    m_validHistory  = 0;
-    m_current       = 0;
-    m_recorded      = false;
+    m_useSpecular          = false;
+    m_extent               = glm::uvec2(0);
+    m_uniforms.grid        = glm::uvec4(0);
+    m_uniforms.gatherFlags = 0;
+    m_sourceVisibility     = {};
+    m_sourceLights         = {};
+    m_recordedResidual     = false;
+    m_needsClear           = true;
+    m_validHistory         = 0;
+    m_current              = 0;
+    m_recorded             = false;
 }
 
 bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes)
@@ -112,6 +116,7 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
                                    && ValidateGIStorageBuffer(uint64_t(extent.x) * extent.y, kPixelGuideBytes, info, guideBytes)
                                           == GIResourceStatus::eSuccess;
     bool ready = count != 0 && count <= uint64_t(info.maxComputeWorkGroupCount[0]) * info.maxComputeWorkGroupCount[1]
+              && (base + 63u) / 64u <= uint64_t(info.maxComputeWorkGroupCount[0])
               && count <= info.maxStorageBufferRange / bytesPerProbe;
     if (ready
         && (m_extent != extent || m_useSpecular != useSpecular || m_uniforms.layoutInfo.x != lightingStride
@@ -245,12 +250,13 @@ void ScreenProbeGI::AddTracePass(RDGRayTracingPassDesc&& pass, uint32_t width, u
         .RecordPassCommands([width, height](RDGPassCmdEncoder& encoder) { encoder.TraceRays(width, height, 1); });
 }
 
-// Resolve visibility once per pixel. The gather weights each visible source at the receiver.
+// Resolve visibility once per pixel. The gather and pixel history weight each visible source at the receiver.
 void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
                                   VoxelGIRenderer&           voxelGI,
                                   RenderScene&               scene,
                                   const HybridGIUniformData& receiver,
-                                  RHISampler*                sampler)
+                                  RHISampler*                sampler,
+                                  bool                       bindGather)
 {
     RenderGraph&   graph = *m_device->GetCurrentFrameRDG();
     RDGTextureDesc texture;
@@ -270,11 +276,14 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
     texture.texFormat.height = (m_extent.y + ZEN_SCREEN_PROBE_SOURCE_STRIDE - 1u) / ZEN_SCREEN_PROBE_SOURCE_STRIDE;
     const RDGTexture coarse  = graph.GetResourceManager()->CreateTexture(texture);
     RDGBufferDesc    buffer;
-    buffer.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    buffer.name            = "screen_probe_source_lights";
-    buffer.size            = 2u * ZEN_ENVIRONMENT_MAX_SOURCES * sizeof(Vec4);
-    const RDGBuffer lights = graph.GetResourceManager()->CreateBuffer(buffer);
-    // Resolve each source tile's direction and energy once, not in every pixel group.
+    buffer.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer);
+    buffer.name                   = "screen_probe_source_lights";
+    buffer.size                   = (2u * ZEN_ENVIRONMENT_MAX_SOURCES + 2u) * sizeof(Vec4);
+    const RDGBuffer  lights       = graph.GetResourceManager()->CreateBuffer(buffer);
+    const glm::uvec2 coarseGroups = (glm::uvec2(texture.texFormat.width, texture.texFormat.height) + glm::uvec2(7u)) / 8u;
+    const glm::uvec2 fineGroups   = (m_extent + glm::uvec2(7u)) / 8u;
+    const glm::uvec4 dispatchGroups(coarseGroups, fineGroups);
+    // Resolve each source tile's direction, energy, and indirect dispatch extents once.
     RDGComputePassDesc setup;
     setup.SetShaderProgramName("ScreenProbeSourceSetupSP");
     setup.SetPassTag("ScreenProbeSourceSetup");
@@ -282,7 +291,10 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
     voxelGI.BindLightingInputs(setup);
     voxelGI.BindEnvironmentSamplingInputs(setup);
     setup.BindStorageBuffer("ScreenProbeSourceLights", lights, RDGContentGuarantee::eFullWrite);
-    graph.AddComputePass(std::move(setup)).RecordPassCommands([](RDGPassCmdEncoder& encoder) { encoder.Dispatch(1, 1, 1); });
+    graph.AddComputePass(std::move(setup)).RecordPassCommands([dispatchGroups](RDGPassCmdEncoder& encoder) {
+        encoder.SetPushConstants(dispatchGroups);
+        encoder.Dispatch(1, 1, 1);
+    });
     for (uint32_t stage = 0; stage < 2; ++stage)
     {
         RDGComputePassDesc pass;
@@ -293,6 +305,9 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
         pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
         voxelGI.BindHardwareRayInputs(pass, false);
         pass.BindStorageBuffer("ScreenProbeSourceLights", lights);
+        pass.UseIndirectBuffer(lights);
+        // Zero-source environments dispatch (0, 0, 0) and leave coarse/sources unwritten; GatherProbeSources
+        // checks sourceLights[0].w > 0 before reading probeSourceVisibility.
         if (stage == 0)
         {
             pass.BindStorageImage("coarseSourceVisibility", coarse, RDGContentGuarantee::eFullWrite);
@@ -302,20 +317,22 @@ void ScreenProbeGI::RecordSources(RDGComputePassDesc&        gather,
             pass.BindSampledTexture("coarseSourceVisibility", sampler, coarse);
             pass.BindStorageImage("probeSourceVisibility", sources, RDGContentGuarantee::eFullWrite);
         }
-        const glm::uvec2 extent = stage == 0 ? glm::uvec2(texture.texFormat.width, texture.texFormat.height) : m_extent;
-        const glm::uvec2 groups = (extent + glm::uvec2(7u)) / 8u;
-        graph.AddComputePass(std::move(pass)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
-            encoder.Dispatch(groups.x, groups.y, 1);
+        const uint32_t offset = uint32_t((2u * ZEN_ENVIRONMENT_MAX_SOURCES + stage) * sizeof(Vec4));
+        graph.AddComputePass(std::move(pass)).RecordPassCommands([lights, offset](RDGPassCmdEncoder& encoder) {
+            encoder.DispatchIndirect(lights, offset);
         });
     }
-    gather.BindStorageBuffer("ScreenProbeSourceLights", lights);
-    gather.BindSampledTexture("probeSourceVisibility", sampler, sources);
+    if (bindGather)
+    {
+        gather.BindStorageBuffer("ScreenProbeSourceLights", lights);
+        gather.BindSampledTexture("probeSourceVisibility", sampler, sources);
+        if (m_useSpecular)
+        {
+            voxelGI.BindSecondaryBRDF(gather);
+        }
+    }
     m_sourceVisibility = sources;
     m_sourceLights     = lights;
-    if (m_useSpecular)
-    {
-        voxelGI.BindSecondaryBRDF(gather);
-    }
 }
 
 void ScreenProbeGI::RecordPixelHistory(VoxelGIRenderer&           voxelGI,
@@ -368,31 +385,41 @@ void ScreenProbeGI::RecordPixelHistory(VoxelGIRenderer&           voxelGI,
     }
     if (m_recordedResidual)
     {
+        const RDGTexture litSky = CreateSignalImage(resources, "probe_lit_sky");
         pass.BindStorageBuffer("ScreenProbeSourceLights", m_sourceLights);
         pass.BindSampledTexture("probeSourceVisibility", sampler, m_sourceVisibility);
+        pass.BindStorageImage("outputLitSky", litSky, RDGContentGuarantee::eFullWrite);
+        m_output[0] = litSky;
     }
     const glm::uvec2 groups = (m_extent + glm::uvec2(ZEN_SCREEN_PROBE_SPACING - 1u)) / ZEN_SCREEN_PROBE_SPACING;
     graph.AddComputePass(std::move(pass)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
         encoder.Dispatch(groups.x, groups.y, 1);
     });
-    if (m_recordedResidual)
+}
+
+RDGTexture ScreenProbeGI::RecordLitRawSky(const HybridGIUniformData& receiver, RHISampler* sampler) const
+{
+    RDGTexture rawSky = m_gatheredDiffuse[0];
+    if (m_uniforms.residualEnvironment != 0u && (m_uniforms.gatherFlags & 1u) != 0u && bool(m_sourceLights)
+        && bool(m_sourceVisibility))
     {
-        // The exact sources return after the blend. The previous side is free until the next frame's history
-        // pass overwrites it, so the lit sky needs no texture of its own.
+        RenderGraph&       graph  = *m_device->GetCurrentFrameRDG();
+        RDGTexture         litSky = CreateSignalImage(*graph.GetResourceManager(), "probe_lit_raw_sky");
         RDGComputePassDesc compose;
         compose.SetShaderProgramName("ScreenProbeSkySourcesSP");
-        compose.SetPassTag("ScreenProbeSkySources");
+        compose.SetPassTag("ScreenProbeRawSkySources");
         BindHybridReceiverGuides(compose, sampler, receiver);
         compose.BindStorageBuffer("ScreenProbeSourceLights", m_sourceLights);
         compose.BindSampledTexture("probeSourceVisibility", sampler, m_sourceVisibility);
-        compose.BindSampledTexture("residualSky", sampler, m_output[0]);
-        compose.BindStorageImage("outputLitSky", older[0], RDGContentGuarantee::eFullWrite);
-        m_output[0]                    = older[0];
-        const glm::uvec2 composeGroups = (m_extent + glm::uvec2(7u)) / 8u;
-        graph.AddComputePass(std::move(compose)).RecordPassCommands([composeGroups](RDGPassCmdEncoder& encoder) {
-            encoder.Dispatch(composeGroups.x, composeGroups.y, 1);
+        compose.BindSampledTexture("residualSky", sampler, rawSky);
+        compose.BindStorageImage("outputLitSky", litSky, RDGContentGuarantee::eFullWrite);
+        const glm::uvec2 groups = (m_extent + glm::uvec2(7u)) / 8u;
+        graph.AddComputePass(std::move(compose)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
+            encoder.Dispatch(groups.x, groups.y, 1);
         });
+        rawSky = litSky;
     }
+    return rawSky;
 }
 
 RDGComputePassDesc ScreenProbeGI::BeginGather(VoxelGIRenderer&           voxelGI,
@@ -400,13 +427,15 @@ RDGComputePassDesc ScreenProbeGI::BeginGather(VoxelGIRenderer&           voxelGI
                                               const HybridGIUniformData& receiver,
                                               RHISampler*                sampler)
 {
-    const bool         sources = m_uniforms.residualEnvironment != 0u;
+    const bool         sources        = m_uniforms.residualEnvironment != 0u;
+    const bool         bindGather     = sources && (m_useSpecular || m_pixelHistory[0].guide == nullptr);
+    const bool         indirectGlossy = m_useSpecular && m_glossy.GetUncoveredCapacity(voxelGI, receiver) != 0u;
     RDGComputePassDesc gather;
-    gather.SetShaderProgramName(
-        NameID(fmt::format("ScreenProbeGather{}{}SP", m_useSpecular ? "" : "Diffuse", sources ? "Sources" : "")));
+    gather.SetShaderProgramName(NameID(fmt::format("ScreenProbeGather{}{}{}SP", m_useSpecular ? "" : "Diffuse",
+                                                   bindGather ? "Sources" : "", indirectGlossy ? "Indirect" : "")));
     if (sources)
     {
-        RecordSources(gather, voxelGI, scene, receiver, sampler);
+        RecordSources(gather, voxelGI, scene, receiver, sampler, bindGather);
     }
     gather.SetPassTag("ScreenProbeGather");
     Bind(gather, receiver, sampler);
@@ -510,10 +539,14 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     m_uniforms.layoutInfo.y = settings.samplingPhase;
     m_uniforms.layoutInfo.w = settings.anchoredProbeHistoryFrames;
     // Hardware probes leave the environment's compact sources to per-pixel rays (RecordSources).
-    const bool recordedHits          = voxelGI.UsesRayTracingPipeline();
+    const bool                recordedHits = voxelGI.UsesRayTracingPipeline();
     const RayTransmissionMode transmission = recordedHits ? scene.GetRayTransmissionMode() : RayTransmissionMode::Binary;
-    m_uniforms.residualEnvironment   = recordedHits && skyLight ? 1u : 0u;
-    const SceneUniformData& lighting = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
+    m_uniforms.residualEnvironment         = recordedHits && skyLight ? 1u : 0u;
+    m_uniforms.gatherFlags                 = m_pixelHistory[0].guide != nullptr ? 1u : 0u;
+    m_sourceVisibility                     = {};
+    m_sourceLights                         = {};
+    m_recordedResidual                     = false;
+    const SceneUniformData& lighting       = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
     m_environmentHistory[m_current] =
         Vec4(lighting.environment.x * lighting.environment.z, lighting.environment.y, float(m_uniforms.residualEnvironment), 0);
     m_orientationHistory[m_current] = lighting.environmentOrientation;
@@ -557,30 +590,36 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     Bind(adaptive, receiver, sampler);
     Dispatch(graph, std::move(adaptive), count - m_uniforms.grid.z);
 
-    const uint32_t     bits = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
+    const uint32_t bits = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
+    RDGBuffer      hits;
+    uint32_t       slotBatches = 0;
+    uint32_t       slots       = 0;
+    if (recordedHits)
+    {
+        // Give each scheduled direction its own record from sampling through accumulation.
+        slotBatches = HitBatchesPerProbe(m_useSpecular);
+        slots       = count * ZEN_SCREEN_PROBE_RAYS * slotBatches;
+        buffer.name = "screen_probe_hits";
+        buffer.size = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
+        hits        = resources.CreateBuffer(buffer);
+    }
     RDGComputePassDesc proposal;
-    proposal.SetShaderProgramName("ScreenProbeProposalSP");
+    proposal.SetShaderProgramName(recordedHits ? "ScreenProbeProposalHitsSP" : "ScreenProbeProposalSP");
     proposal.SetPassTag("ScreenProbeProposal");
     Bind(proposal, receiver, sampler);
     BindHistory(proposal, "ScreenProbeCDF", "PreviousScreenProbeCDF", m_cdf);
     proposal.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
-    Dispatch(graph, std::move(proposal), count);
-
-    RDGBuffer hits;
     if (recordedHits)
     {
-        // Give each scheduled direction its own record from sampling through accumulation.
-        const uint32_t slotBatches = HitBatchesPerProbe(m_useSpecular);
-        const uint32_t slots       = count * ZEN_SCREEN_PROBE_RAYS * slotBatches;
-        buffer.name                = "screen_probe_hits";
-        buffer.size                = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
-        hits                       = resources.CreateBuffer(buffer);
-        RDGComputePassDesc sampleHits;
-        sampleHits.SetShaderProgramName(NameID(fmt::format("ScreenProbeSampleHits{}SP", bits)));
-        sampleHits.SetPassTag("ScreenProbeSampleHits");
-        BindTrace(sampleHits, voxelGI, scene, cache, receiver, sampler);
-        sampleHits.BindStorageBuffer("ScreenProbeHits", hits, RDGContentGuarantee::eFullWrite);
-        Dispatch(graph, std::move(sampleHits), (count * ZEN_SCREEN_PROBE_RAYS + 63u) / 64u);
+        voxelGI.BindLightingInputs(proposal);
+        voxelGI.BindEnvironmentSamplingInputs(proposal);
+        cache.BindLighting(proposal);
+        proposal.BindStorageBuffer("ScreenProbeHits", hits, RDGContentGuarantee::eFullWrite);
+    }
+    Dispatch(graph, std::move(proposal), count);
+
+    if (recordedHits)
+    {
         RDGRayTracingPassDesc findHits;
         findHits.SetShaderProgramName(NameID(fmt::format("ScreenProbeTraceHits{}SP", bits)));
         findHits.SetPassTag("ScreenProbeTraceHits");
@@ -612,20 +651,30 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     integrate.BindStorageBuffer("ScreenProbeCDF", m_cdf[m_current]);
     integrate.BindStorageBuffer(recordedHits ? "ScreenProbeHits" : "ScreenProbeRays", recordedHits ? hits : rays);
     Dispatch(graph, std::move(integrate), count);
-    // The light the vertical filter's young-probe limit removes, which the spread pass hands to neighbours.
+    // The light the vertical filter's young-probe limit removes from base probes, which the spread pass hands to neighbours.
     buffer.name             = "screen_probe_clipped";
-    buffer.size             = uint64_t(count) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);
+    buffer.size             = uint64_t(m_uniforms.grid.z) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);
     const RDGBuffer clipped = resources.CreateBuffer(buffer);
+    RDGBufferDesc   spreadIndirectDesc;
+    spreadIndirectDesc.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer);
+    spreadIndirectDesc.name        = "screen_probe_spread_indirect";
+    spreadIndirectDesc.size        = sizeof(glm::uvec4);
+    const RDGBuffer spreadIndirect = resources.CreateBuffer(spreadIndirectDesc);
     for (uint32_t axis = 0; axis < 2; ++axis)
     {
         RDGComputePassDesc filter;
         filter.SetShaderProgramName(axis == 0 ? "ScreenProbeFilterSP" : "ScreenProbeFilterVerticalSP");
         filter.SetPassTag(axis == 0 ? "ScreenProbeSpatialHorizontal" : "ScreenProbeSpatial");
         Bind(filter, receiver, sampler);
-        if (axis != 0)
+        if (axis == 0)
+        {
+            filter.BindStorageBuffer("ScreenProbeSpreadIndirect", spreadIndirect, RDGContentGuarantee::eFullWrite);
+        }
+        else
         {
             filter.BindStorageBuffer("HorizontalScreenProbeLighting", horizontal);
             filter.BindStorageBuffer("ScreenProbeClipped", clipped, RDGContentGuarantee::eFullWrite);
+            filter.BindStorageBuffer("ScreenProbeSpreadIndirect", spreadIndirect);
         }
         filter.BindStorageBuffer("FilteredScreenProbeLighting", axis == 0 ? horizontal : filtered,
                                  RDGContentGuarantee::eFullWrite);
@@ -637,7 +686,10 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     Bind(spread, receiver, sampler);
     spread.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
     spread.BindStorageBuffer("ScreenProbeClipped", clipped);
-    Dispatch(graph, std::move(spread), (count + 63u) / 64u);
+    spread.UseIndirectBuffer(spreadIndirect);
+    graph.AddComputePass(std::move(spread)).RecordPassCommands([spreadIndirect](RDGPassCmdEncoder& encoder) {
+        encoder.DispatchIndirect(spreadIndirect, 0);
+    });
     RDGComputePassDesc gather = BeginGather(voxelGI, scene, receiver, sampler);
     gather.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
     if (m_useSpecular)
@@ -663,8 +715,10 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         specularFilter.BindStorageBuffer("FilteredScreenProbeSpecular", filteredSpecular, RDGContentGuarantee::eFullWrite);
         Dispatch(graph, std::move(specularFilter), count);
 
-        // Straight source visibility cannot represent rays refracted by a solid volume.
-        const bool glossyResidual = m_uniforms.residualEnvironment != 0u && transmission != RayTransmissionMode::Volume;
+        // Compact environment sources are integrated analytically per pixel by ScreenProbeSources,
+        // matching the diffuse and rough-specular probe paths and keeping HDR suns out of the sparse
+        // rough glossy rays. Mirror receivers (< 0.08 roughness) still trace the full sky.
+        const bool glossyResidual = m_uniforms.residualEnvironment != 0u;
         m_glossy.Record(voxelGI, scene, cache, receiver, sampler, reset, glossyResidual);
         m_glossy.BindGather(gather);
         gather.BindStorageBuffer("FilteredScreenProbeSpecular", filteredSpecular);

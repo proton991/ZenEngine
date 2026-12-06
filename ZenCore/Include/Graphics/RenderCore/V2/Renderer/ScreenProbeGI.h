@@ -48,6 +48,7 @@ public:
     {
         return m_gatheredDiffuse[0];
     }
+    RDGTexture RecordLitRawSky(const HybridGIUniformData& receiver, RHISampler* sampler) const;
     RDGTexture GetRawBounce() const
     {
         return m_gatheredDiffuse[1];
@@ -112,7 +113,8 @@ private:
                                      VoxelGIRenderer&           voxelGI,
                                      RenderScene&               scene,
                                      const HybridGIUniformData& receiver,
-                                     RHISampler*                sampler);
+                                     RHISampler*                sampler,
+                                     bool                       bindGather);
     RDGComputePassDesc BeginGather(VoxelGIRenderer&           voxelGI,
                                    RenderScene&               scene,
                                    const HybridGIUniformData& receiver,
@@ -154,7 +156,8 @@ private:
         alignas(16) uint32_t spacing{0};
         uint32_t adaptiveTiles{0};
         uint32_t residualEnvironment{0};
-        uint32_t padding{0};
+        // Bit 0: pixel history runs this frame, so ScreenProbeGather keeps probeSky residual.
+        uint32_t gatherFlags{0};
         // Lighting stride, sampling phase, proposal stride, probe history frames.
         glm::uvec4 layoutInfo{};
         Vec4       environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};

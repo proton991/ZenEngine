@@ -3,10 +3,10 @@
 #include "gi_common.glsl"
 #include "screen_probe.glsl"
 #ifdef SCREEN_PROBE_HISTORY_SOURCES
-// The environment's compact sources are exact per pixel (screen_probe_sources.comp), and the gather adds
-// them to the sky. Resampling them with the history would blur their hard shadow edges during motion,
-// and the edge would widen the clamp's neighbourhood variance enough to keep the blur. The history
-// keeps only the probes' residual sky; screen_probe_sky_sources.comp adds the current sources again.
+// The environment's compact sources are exact per pixel (screen_probe_sources.comp). Resampling them
+// with the history would blur their hard shadow edges during motion and widen the clamp's neighbourhood
+// variance enough to keep the blur. ScreenProbeGather leaves inputSky residual when this pass runs;
+// outputSky stores the filtered residual history and outputLitSky adds the current sources for lighting.
 #    define SCREEN_PROBE_DIFFUSE_ONLY
 #    include "screen_probe_source_gather.glsl"
 #endif
@@ -41,6 +41,9 @@ layout(std430, set = 1, binding = 141) writeonly buffer ScreenProbeHistoryGuide
 {
     PackedProbeHistoryGuide outputGuides[];
 };
+#ifdef SCREEN_PROBE_HISTORY_SOURCES
+layout(set = 1, binding = 142, rgba16f) writeonly uniform image2D outputLitSky;
+#endif
 
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
 // Lumen's screen-space temporal filter keeps at most ten frames (MaxFramesAccumulated), whatever changed.
@@ -64,18 +67,6 @@ struct HistoryProbe
 };
 shared HistoryProbe historyProbes[kProbeFootprints];
 shared uint         historyMask[kProbeMaskWords];
-
-// The gathered sky at p without the diffuse light of the per-pixel sources, when the gather lights them.
-vec3 PixelResidualSky(ivec2 p)
-{
-    vec3 sky = texelFetch(inputSky, p, 0).rgb;
-#ifdef SCREEN_PROBE_HISTORY_SOURCES
-    vec3 sources = vec3(0), unused;
-    GatherProbeSources(p, sources, unused);
-    sky = max(sky - sources, vec3(0));
-#endif
-    return sky;
-}
 
 uint PixelHistoryAddress(ivec2 p, ivec2 extent)
 {
@@ -104,9 +95,9 @@ void LoadHistoryProbe(uint tap)
 // as screen_probe_gather.glsl so the neighbourhood clamp never drops a contributing probe's variance.
 vec2 PixelHistoryNoise(GIDenoiseGuide guide, ivec2 pixel)
 {
-    vec2  center     = vec2(pixel) + .5;
-    float weight     = 0.0;
-    vec2  noise      = vec2(0);
+    vec2  center = vec2(pixel) + .5;
+    float weight = 0.0;
+    vec2  noise  = vec2(0);
     for (uint word = 0u; word < kProbeMaskWords; ++word)
     {
         uint mask = historyMask[word];
@@ -292,8 +283,9 @@ void LoadGatherLuminance(ivec2 extent, ivec2 local, vec2 current)
         ivec2 offset = ivec2(i % kNeighborhoodWidth, i / kNeighborhoodWidth) - kVarianceRadius;
         if (!PixelHistoryInView(offset, ivec2(kTileWidth)))
         {
-            ivec2 p            = clamp(origin + offset, ivec2(0), extent - 1);
-            gatherLuminance[i] = vec2(HybridLuminance(PixelResidualSky(p)), HybridLuminance(texelFetch(inputBounce, p, 0).rgb));
+            ivec2 p = clamp(origin + offset, ivec2(0), extent - 1);
+            gatherLuminance[i] =
+                vec2(HybridLuminance(texelFetch(inputSky, p, 0).rgb), HybridLuminance(texelFetch(inputBounce, p, 0).rgb));
         }
     }
     barrier();
@@ -335,7 +327,7 @@ void main()
     ivec2                   extent         = imageSize(outputSky);
     bool                    inView         = PixelHistoryInView(pixel, extent);
     ivec2                   p              = min(pixel, extent - 1);
-    vec3                    sky            = PixelResidualSky(p);
+    vec3                    sky            = texelFetch(inputSky, p, 0).rgb;
     vec4                    gatheredBounce = texelFetch(inputBounce, p, 0);
     vec3                    bounce         = gatheredBounce.rgb;
     vec2                    age            = vec2(0);
@@ -421,7 +413,13 @@ void main()
     }
     if (inView)
     {
-        imageStore(outputSky, p, vec4(mix(oldSky.rgb, sky, 1.0 / max(age.x, 1.0)), age.x));
+        vec3 filteredSky = mix(oldSky.rgb, sky, 1.0 / max(age.x, 1.0));
+        imageStore(outputSky, p, vec4(filteredSky, age.x));
+#ifdef SCREEN_PROBE_HISTORY_SOURCES
+        vec3 sources = vec3(0), unused;
+        GatherProbeSources(p, sources, unused);
+        imageStore(outputLitSky, p, vec4(filteredSky + sources, age.x));
+#endif
         imageStore(outputBounce, p, vec4(mix(oldBounce.rgb, bounce, 1.0 / max(age.y, 1.0)), age.y));
         outputGuides[PixelHistoryAddress(p, extent)] = packed;
     }
