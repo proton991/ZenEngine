@@ -1,11 +1,11 @@
 #include "gi_common.glsl"
 #include "scene_ray_inputs.glsl"
-#if defined(RAY_ALPHA_RADIANCE) || defined(RAY_ALPHA_RADIANCE_COUNTS)
+#if defined(RAY_ALPHA_RADIANCE_COUNTS)
 #    include "ray_radiance_payload.glsl"
 layout(location = 0) rayPayloadInEXT HybridRadiancePayload hitPayload;
 #elif defined(RAY_ALPHA_TRIANGLE)
 layout(location = 0) rayPayloadInEXT uvec4 occluderTriangle;
-#else
+#elif !defined(RAY_ALPHA_RADIANCE)
 #    include "ray_shadow_payload.glsl"
 layout(location = 1) rayPayloadInEXT RayShadowPayload shadowPayload;
 #endif

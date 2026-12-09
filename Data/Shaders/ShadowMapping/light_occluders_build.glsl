@@ -94,12 +94,7 @@ void main()
         uvec4 triangle    = TraceLightOccluder(light.positionRange.xyz, normalize(direction));
         if (triangle.x != 0xffffffffu && RayCandidateHardOpaque(triangle))
         {
-            vec3 a        = RaySurfacePosition(triangle, vec2(0));
-            result.origin = vec4(a, 1);
-            result.edge1  = vec4(RaySurfacePosition(triangle, vec2(1, 0)) - a, 0);
-            result.edge2  = vec4(RaySurfacePosition(triangle, vec2(0, 1)) - a, 0);
-            // Reused by every receiver testing this candidate triangle.
-            result.edge1.w = length(cross(result.edge1.xyz, result.edge2.xyz));
+            result = LightOccluderTriangle(triangle);
         }
     }
     lightOccluders[LightOccluderIndex(lightIndex, face, pixel)] = result;

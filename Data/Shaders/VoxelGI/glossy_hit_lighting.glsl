@@ -55,6 +55,23 @@ vec3 GlossyHitDiffuseSky(HybridRayResult hit, vec3 normal, vec3 origin)
         mix(visibleWeight / max(totalWeight, 1e-20), visible / max(total, vec3(1e-20)), greaterThan(total, vec3(0)));
     return textureLod(envIrradianceMap, EnvironmentDirection(normal), 0.0).rgb * visibility;
 }
+// Match the cache's first-segment sky event, including alpha masks. A path that
+// meets a dielectric belongs to the cached multi-interface transport.
+float GlossyDirectSkyVisibility(vec3 origin, vec3 direction)
+{
+    float end;
+    float visible = 1.0;
+    if (HardwareRayInterval(origin, direction, 1e20, end))
+    {
+        shadowPayload.state = 1u;
+        // Use the radiance any-hit group for surface acceptance, and the
+        // visibility miss group to report escape without shading an endpoint.
+        traceRayEXT(sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                    ZEN_RAY_MASK_ALL, 0u, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
+        visible = float((shadowPayload.state & 1u) == 0u);
+    }
+    return visible;
+}
 vec3 GlossyHitLighting(HybridRayResult hit,
                        vec3            normal,
                        uint            seed,
@@ -72,19 +89,6 @@ vec3 GlossyHitLighting(HybridRayResult hit,
     vec3  result  = evaluateLights ? SampledHitLights(hit, normal, seed, true, diffuseWeight, specular, cachedDirect) : vec3(0);
     float sky     = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
     bool  diffuse = any(greaterThan(diffuseWeight, vec3(0)));
-    if (diffuse)
-    {
-        if (returnLobe)
-        {
-            hitPayload.continuationTransmittance = diffuseWeight;
-            hitPayload.reflectedLobe.x           = packUnorm2x16(EncodeGBufferNormal(normal));
-        }
-        else if (sky > 0.0)
-        {
-            vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
-            result      += diffuseWeight * sky * GlossyHitDiffuseSky(hit, normal, origin);
-        }
-    }
     vec3  view = -gl_WorldRayDirectionEXT;
     float nv   = dot(normal, view);
     if (any(greaterThan(specular.rgb, vec3(0))))
@@ -118,7 +122,7 @@ vec3 GlossyHitLighting(HybridRayResult hit,
             }
             else if (diffuse)
             {
-                hitPayload.continuationTransmittance += response;
+                diffuseWeight += response;
             }
         }
         else if (deferRoughBounce)
@@ -194,6 +198,33 @@ vec3 GlossyHitLighting(HybridRayResult hit,
             {
                 result += response * occluded * cachedDiffuse;
             }
+        }
+    }
+    if (diffuse)
+    {
+        vec4  source       = (hitPayload.skipNormalMap & kGlossyResidualSky) != 0u ? sourceLights[0] : vec4(0);
+        float sourceCosine = WORLD_HAS_SKY_SOURCE && source.w > 0.0 ? max(dot(normal, source.xyz), 0.0) : 0.0;
+        vec4  indirect     = WorldLookupFilteredIndirect(hit.position, hit.normal, normal, true, sourceCosine);
+        if (sourceCosine > 0.0 && indirect.a > 0.0 && dot(hit.normal, source.xyz) > 0.0)
+        {
+            vec3  origin      = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+            float visibility  = GlossyDirectSkyVisibility(origin, source.xyz);
+            indirect.rgb     += indirect.a * visibility * sourceLights[1].rgb * (sourceCosine / HYBRID_PI);
+        }
+        result              += diffuseWeight * indirect.rgb;
+        vec3 residualWeight  = diffuseWeight * max(1.0 - indirect.a, 0.0);
+        if (returnLobe)
+        {
+            hitPayload.continuationTransmittance = residualWeight;
+            if (hitPayload.reflectedLobe.y == 0u)
+            {
+                hitPayload.reflectedLobe.x = packUnorm2x16(EncodeGBufferNormal(normal));
+            }
+        }
+        else if (sky > 0.0)
+        {
+            vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+            result      += residualWeight * sky * GlossyHitDiffuseSky(hit, normal, origin);
         }
     }
     return result;

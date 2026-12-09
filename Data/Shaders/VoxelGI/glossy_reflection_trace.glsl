@@ -54,11 +54,12 @@ vec3 GlossyReflectedScene(HybridRayResult surface,
     float alpha   = max(lobe.a * lobe.a, 0.0016);
     vec3  sum = vec3(0), openSky = vec3(0), totalSky = vec3(0);
     float openWeight = 0.0, totalWeight = 0.0;
-    rayShading.y = kGlossyMirrorEndpoint;
+    bool  cachedSources = (glossy.extent.z & 4u) != 0u;
     for (uint i = 0u; i < count; ++i)
     {
         vec3  direction;
         float sampleWeight = 1.0;
+        float skyRoughness = 0.0;
         if (diffuse)
         {
             bool importance =
@@ -85,15 +86,29 @@ vec3 GlossyReflectedScene(HybridRayResult surface,
             float nl  = dot(normal, direction);
             if (nl <= 0.0)
             {
-                direction -= 2.0 * nl * normal;
-                nl         = -nl;
+                continue;
             }
-            sampleWeight = max(HybridSmithG1(nl, alpha), 1e-4);
+            sampleWeight = HybridSmithG1(nl, alpha);
+            // Each stratum represents a solid angle inversely proportional to the
+            // VNDF reflection density. Integrate the sky over that angular support.
+            float nv  = max(dot(normal, -incoming), 1e-5);
+            float nh  = max(dot(normalize(direction - incoming), normal), 0.0);
+            float a2  = alpha * alpha;
+            float d   = 1.0 + (a2 - 1.0) * nh * nh;
+            float pdf = a2 * HybridSmithG1(nv, alpha) / (4.0 * HYBRID_PI * nv * d * d);
+            // A GGX lobe at normal incidence has peak density 1/(4 pi alpha^2).
+            skyRoughness = pow(min(1.0 / (4.0 * HYBRID_PI * float(count) * pdf), 1.0), .25);
         }
         direction            = HybridClampReflectionDirection(direction, surface.normal);
-        vec3 skySample       = GlossyEscapedSky(direction, 0.0, false, skyScale);
+        vec3 skySample =
+            GlossyEscapedSky(direction, skyRoughness * float(textureQueryLevels(coneEnvironmentMap) - 1), false, skyScale);
         totalSky            += skySample * sampleWeight;
         totalWeight         += sampleWeight;
+        rayShading.y         = kGlossyMirrorEndpoint | (cachedSources ? kGlossyResidualSky : 0u);
+        if (!diffuse && !sharp)
+        {
+            rayShading.y = kGlossySampledRough | kGlossyDirectCone | packUnorm4x8(vec4(0, 0, skyRoughness, 0));
+        }
         HybridRayResult hit  = HardwareTraceRay(origin, direction, 1e20, true);
         if (hit.hit)
         {
@@ -264,7 +279,11 @@ vec4 GlossyTraceRay(GIDenoiseGuide guide,
 #    else
             roughFlags |= kGlossySampleLocalLights;
 #    endif
-            rayShading = uvec3(seed, mirror ? (kGlossyMirrorEndpoint | kGlossyReturnLobe | footprint) : roughFlags, 3u);
+            rayShading          = uvec3(seed,
+                                        mirror ? (kGlossyMirrorEndpoint | kGlossyReturnLobe | footprint
+                                                  | ((glossy.extent.z & 4u) != 0u ? kGlossyResidualSky : 0u))
+                                               : roughFlags,
+                                        3u);
             HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
             if (hit.hit)
             {

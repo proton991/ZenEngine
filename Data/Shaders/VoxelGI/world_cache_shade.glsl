@@ -146,12 +146,29 @@ vec3 WorldMissIndirect(HybridRayResult surface, vec4 cacheNormal, uint seed)
     return radiance * (cosine * cacheNormal.w * weight);
 }
 #endif
-void WorldProjectSegment(uint slot, vec3 direction, float rayWeight, float prevCos, vec3 incoming, vec3 skyIncoming)
+void WorldProjectSegment(uint  slot,
+                         vec3  direction,
+                         float rayWeight,
+                         float prevCos,
+                         vec3  incoming,
+                         vec3  skyIncoming,
+                         bool  directSky)
 {
     if (slot != kNoWorldCell)
     {
         vec3 weighted = incoming * rayWeight;
         WorldProject(slot, direction, weighted * giCache.grid.z + skyIncoming * rayWeight);
+        if (WORLD_HAS_SKY_SOURCE && directSky && environmentSourceCount > 0u && any(greaterThan(skyIncoming, vec3(0))))
+        {
+            uint  face;
+            vec2  uv, st;
+            uvec2 cell;
+            EnvironmentLocate(direction, face, uv, cell, st);
+            if (EnvironmentTileOf(face, cell) == environmentSourceTiles[0])
+            {
+                WorldAddRecord(slot * GI_CACHE_RECORDS + WORLD_AUX_RECORD, skyIncoming * rayWeight);
+            }
+        }
         if (WORLD_HAS_SEED && any(greaterThan(weighted, vec3(0))))
         {
             WorldAddRecord(slot * GI_CACHE_RECORDS + WORLD_SEED_RECORD, weighted * prevCos);
@@ -214,6 +231,10 @@ void main()
         vec3 emission = vec3(0), reflectance = vec3(0), normal = hit.normal;
         vec3 incoming   = vec3(0);
         skyIncoming     = !hit.hit && hit.valid ? WorldSkyRadiance(path.ray.xyz) : vec3(0);
+        if (!hit.hit && hit.valid)
+        {
+            segmentFlags |= kWorldSegmentDirectSky;
+        }
         vec3 throughput = vec3(1.0);
         uint ordinal    = 0u;
         uint nextSlot   = kNoWorldCell;
@@ -411,7 +432,8 @@ void main()
         vec3 nextTotal = vec3(0.0);
         if ((segmentFlags & kWorldSegmentActive) != 0u)
         {
-            WorldProjectSegment(segmentSlot, segmentDir, segmentRayWeight, segmentPrevCos, baseRadiance, skyIncoming);
+            WorldProjectSegment(segmentSlot, segmentDir, segmentRayWeight, segmentPrevCos, baseRadiance, skyIncoming,
+                                (segmentFlags & kWorldSegmentDirectSky) != 0u);
             nextTotal = baseRadiance + skyIncoming;
         }
         for (int prev = 2; prev >= 0; --prev)
@@ -426,8 +448,8 @@ void main()
                     segInc += WorldUnpackRGBE(seg.b.z) * WorldBoundRecord(nextTotal * factors.x);
                 }
                 vec3 segSky = WorldUnpackRGBE(seg.b.y);
-                WorldProjectSegment(seg.a.x, DecodeGBufferNormal(unpackUnorm2x16(seg.a.y)), uintBitsToFloat(seg.a.z),
-                                    factors.y, segInc, segSky);
+                WorldProjectSegment(seg.a.x, DecodeGBufferNormal(unpackUnorm2x16(seg.a.y)), uintBitsToFloat(seg.a.z), factors.y,
+                                    segInc, segSky, (seg.b.w & kWorldSegmentDirectSky) != 0u);
                 nextTotal = segInc + segSky;
             }
             else

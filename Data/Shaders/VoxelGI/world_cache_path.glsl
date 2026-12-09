@@ -20,7 +20,7 @@ const uint kDead = 0u, kMaterial = 1u, kTerminal = 2u, kIncludesReceiver = 3u, k
 #if defined(WORLD_PATH_SEGMENTS) || defined(WORLD_PATH_START)
 // Compact per-bounce record for in-frame backward multi-bounce propagation (32 bytes).
 // a: slot, packed ray direction, ray inverse pi*PDF (FP32), packed half2(carryFactor, prevCos)
-// b: packed RGBE baseRadiance, skyIncoming, carryReflectance, flags (bit 0 active, bit 1 hasCarry)
+// b: packed RGBE baseRadiance, skyIncoming, carryReflectance, flags (active, carry, direct sky escape)
 struct WorldSegment
 {
     uvec4 a;
@@ -34,7 +34,7 @@ layout(std430, set = 1, binding = 114) buffer WorldCacheSegments
 {
     WorldSegment segments[];
 };
-const uint kWorldSegmentActive = 1u, kWorldSegmentCarry = 2u;
+const uint kWorldSegmentActive = 1u, kWorldSegmentCarry = 2u, kWorldSegmentDirectSky = 4u;
 #endif
 #ifdef WORLD_PATH_SEGMENTS
 uint WorldPackRGBE(vec3 value)

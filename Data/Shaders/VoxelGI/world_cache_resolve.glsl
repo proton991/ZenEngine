@@ -72,7 +72,7 @@ void main()
                 count = max(count, 128u);
             }
             float blend = float(samples) / float(effectiveSamples);
-            if (axis >= WORLD_SEED_RECORD || (direct && worldCache.schedule.x - changedFrame < cap))
+            if ((axis >= WORLD_SEED_RECORD && !WORLD_HAS_SKY_SOURCE) || (direct && worldCache.schedule.x - changedFrame < cap))
             {
                 blend = 1.0 / float(age);
             }

@@ -15,7 +15,8 @@ struct VoxelGISettings;
 
 struct WorldCacheFrameData
 {
-    glm::uvec4 schedule{0};   // frame + 1, tile side, path count, initialization (1) and geometry change (2) bits
+    glm::uvec4 schedule{
+        0}; // frame + 1, tile side, path count, flags: initialization (1), geometry change (2), compact sky record (4)
     glm::uvec4 lightCount{0}; // local lights, records per cell, indirect intensity bits
     Vec4       localLights[MaxSceneLights + 1]{};
 };
@@ -59,7 +60,7 @@ private:
     RHIBuffer*    m_buffers[5]{};
     glm::uvec2    m_tiles{0};
     uint32_t      m_capacity{0};
-    uint32_t      m_records{12}; // Six indirect and six direct records, plus the seed record for worldCacheSeed.
+    uint32_t      m_records{12}; // Six indirect and six direct records, plus optional sky, seed or normal records.
     uint32_t      m_frame{0};
     uint32_t      m_lightingPolicy{UINT32_MAX};
     uint64_t      m_geometry{0}, m_recordedGeometry{0};

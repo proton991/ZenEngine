@@ -1080,14 +1080,22 @@ RDGTexture DeferredLightingRenderer::BuildLightVisibility(const RenderView& view
     desc.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
     const RDGTexture visibility = graph->GetResourceManager()->CreateTexture(desc);
     const bool       counts     = m_captureOutput == nullptr && voxelGI.CountsRays();
-    const bool       reuse      = m_hybrid->GetRecordedSettings().UsesShadowReuse() && !counts;
-    RDGTexture       coarse;
+    const uint32_t   lightSlots = static_cast<uint32_t>(sceneData.lightInfo.x) + 1u;
+    const glm::uvec2 tiles((view.GetWidth() + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE,
+                           (view.GetHeight() + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE);
+    uint64_t         blockerBytes = 0;
+    const bool       reuse        = m_hybrid->GetRecordedSettings().UsesShadowReuse() && !counts
+                                 && ValidateGIStorageBuffer(uint64_t(tiles.x) * tiles.y, lightSlots * sizeof(glm::uvec2),
+                                                            m_pRenderDevice->GetGPUInfo(), blockerBytes)
+                                        == GIResourceStatus::eSuccess;
+    RDGBuffer        blockers;
     if (reuse)
     {
-        desc.name             = "deferred_coarse_visibility";
-        desc.texFormat.width  = (view.GetWidth() + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE;
-        desc.texFormat.height = (view.GetHeight() + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE;
-        coarse                = graph->GetResourceManager()->CreateTexture(desc);
+        RDGBufferDesc candidates;
+        candidates.name = "receiver_blocker_triangles";
+        candidates.size = blockerBytes;
+        candidates.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
+        blockers = graph->GetResourceManager()->CreateBuffer(candidates);
     }
     for (uint32_t stage = reuse ? 0u : 1u; stage < 2u; ++stage)
     {
@@ -1096,34 +1104,41 @@ RDGTexture DeferredLightingRenderer::BuildLightVisibility(const RenderView& view
                                        : (counts ? "ReceiverVisibilityCountsSP" : "ReceiverVisibilitySP"));
         if (reuse)
         {
-            pass.SetShaderProgramName(
-                NameID(fmt::format("ReceiverVisibility{}{}SP", stage == 0u ? "Coarse" : "Refine", wide ? "Wide" : "")));
+            pass.SetShaderProgramName(stage == 0u ? "ReceiverVisibilityCoarseSP"
+                                                  : (wide ? "ReceiverVisibilityRefineWideSP" : "ReceiverVisibilityRefineSP"));
         }
         pass.SetPassTag(stage == 0u ? "ReceiverVisibilityCoarse" : "ReceiverVisibility");
         pass.SetShaderGroups({{RHIRayTracingShaderGroupType::eRayGeneration, 0},
                               {RHIRayTracingShaderGroupType::eMiss, 1},
-                              {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, kUnusedRayTracingShader, 2}});
+                              {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader,
+                               stage == 0u ? 2u : kUnusedRayTracingShader, stage == 0u ? 3u : 2u}});
         pass.BindValue("uSceneData", m_pScene->GetSceneUniformData(), sizeof(SceneUniformData));
         pass.BindSampledTexture("receiverPosition", m_pDepthSampler, "offscreen_position");
-        pass.BindSampledTexture("receiverNormal", m_pDepthSampler, "offscreen_normal");
-        pass.BindSampledTexture("receiverSurface", m_pDepthSampler, "offscreen_receiver");
         pass.BindSampledTexture("receiverDepth", m_pDepthSampler, "offscreen_depth");
-        pass.BindSampledTexture("receiverAlbedo", m_pDepthSampler, "offscreen_albedo");
-        pass.BindStorageImage("receiverVisibility", stage == 0u ? coarse : visibility, RDGContentGuarantee::eFullWrite);
-        if (reuse && stage == 1u)
+        pass.BindSampledTexture("receiverSurface", m_pDepthSampler, "offscreen_receiver");
+        if (stage == 0u)
         {
-            pass.BindSampledTexture("coarseVisibility", m_pDepthSampler, coarse);
+            pass.BindStorageBuffer("ReceiverBlockers", blockers, RDGContentGuarantee::eFullWrite);
         }
-        voxelGI.BindLightingInputs(pass);
-        voxelGI.BindShadowInputs(pass, nullptr);
+        else
+        {
+            pass.BindSampledTexture("receiverNormal", m_pDepthSampler, "offscreen_normal");
+            pass.BindSampledTexture("receiverAlbedo", m_pDepthSampler, "offscreen_albedo");
+            pass.BindStorageImage("receiverVisibility", visibility, RDGContentGuarantee::eFullWrite);
+            if (reuse)
+            {
+                pass.BindStorageBuffer("ReceiverBlockers", blockers);
+            }
+        }
+        voxelGI.BindHardwareRayInputs(pass, false, stage != 0u);
         if (counts)
         {
             voxelGI.BindRayTotals(pass);
         }
-        const glm::uvec2 extent = stage == 0u ? glm::uvec2(desc.texFormat.width, desc.texFormat.height)
-                                              : glm::uvec2(view.GetWidth(), view.GetHeight());
+        const glm::uvec3 extent =
+            stage == 0u ? glm::uvec3(tiles, lightSlots) : glm::uvec3(view.GetWidth(), view.GetHeight(), 1u);
         graph->AddRayTracingPass(std::move(pass)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
-            encoder.TraceRays(extent.x, extent.y, 1);
+            encoder.TraceRays(extent.x, extent.y, extent.z);
         });
     }
     return visibility;

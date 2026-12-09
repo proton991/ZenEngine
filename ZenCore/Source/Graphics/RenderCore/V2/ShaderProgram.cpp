@@ -864,6 +864,12 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_triangle.rahit.spv"}};
             StoreProgram(ZEN_NEW() RayTracingFileSP(
                 pRenderDevice, counts ? "LightOccludersPipelineCountsSP" : "LightOccludersPipelineSP", occluders));
+            if (!counts)
+            {
+                HeapVector<ShaderProgram::StageFile> blockers = occluders;
+                blockers[0].path                              = "ShadowMapping/receiver_visibility_coarse.rgen.spv";
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, "ReceiverVisibilityCoarseSP", blockers));
+            }
             for (bool wide : {false, true})
             {
                 const HeapVector<ShaderProgram::StageFile> modules = {
@@ -878,16 +884,11 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, name, modules));
                 if (!counts)
                 {
-                    for (bool coarse : {false, true})
-                    {
-                        HeapVector<ShaderProgram::StageFile> nativeModules = modules;
-                        nativeModules[0].path = fmt::format("ShadowMapping/receiver_visibility_{}{}.rgen.spv",
-                                                            coarse ? "coarse" : "refine", wide ? "_wide" : "");
-                        StoreProgram(ZEN_NEW() RayTracingFileSP(
-                            pRenderDevice,
-                            NameID(fmt::format("ReceiverVisibility{}{}SP", coarse ? "Coarse" : "Refine", wide ? "Wide" : "")),
-                            nativeModules));
-                    }
+                    HeapVector<ShaderProgram::StageFile> refine = modules;
+                    refine[0].path = wide ? "ShadowMapping/receiver_visibility_refine_wide.rgen.spv"
+                                          : "ShadowMapping/receiver_visibility_refine.rgen.spv";
+                    StoreProgram(ZEN_NEW() RayTracingFileSP(
+                        pRenderDevice, wide ? "ReceiverVisibilityRefineWideSP" : "ReceiverVisibilityRefineSP", refine));
                 }
             }
         }

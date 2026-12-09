@@ -5,7 +5,7 @@
 #endif
 layout(std140, set = 1, binding = 75) uniform uWorldCacheData
 {
-    uvec4 schedule;   // frame + 1, tile side, path count, initialization (1) and geometry change (2) bits
+    uvec4 schedule; // frame + 1, tile side, path count, flags: initialization (1), geometry change (2), compact sky record (4)
     uvec4 lightCount; // local lights, records per cell, indirect intensity bits, BRDF-aware per-pixel hit shading
     vec4  localLights[33];
 }

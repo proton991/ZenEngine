@@ -5,9 +5,13 @@
 // lights. The optional last record holds only the indirect part along the cell's shading normal, which seeds
 // disoccluded pixel histories (WorldIndirect).
 #define WORLD_DIRECT_RECORD 6u
-#define WORLD_SEED_RECORD   12u
+#define WORLD_AUX_RECORD    12u
+#define WORLD_SEED_RECORD   WORLD_AUX_RECORD
 #define GI_CACHE_RECORDS    max(12u, worldCache.lightCount.y)
-#define WORLD_HAS_SEED      (GI_CACHE_RECORDS >= 13u)
+// Screen probes use the optional thirteenth record for incident power from the
+// dominant compact sky tile. Pixel histories use this slot for their seed instead.
+#define WORLD_HAS_SKY_SOURCE ((worldCache.schedule.w & 4u) != 0u)
+#define WORLD_HAS_SEED       (GI_CACHE_RECORDS >= 13u && !WORLD_HAS_SKY_SOURCE)
 #define WORLD_NORMAL_RECORD 13u
 #include "../Common/gbuffer.glsl"
 #include "gi_radiance_cache.glsl"
@@ -169,11 +173,12 @@ vec3 WorldSurfaceTap(vec3                  position,
 }
 // A separable cubic B-spline integrates neighboring surface cells. Keep the covered
 // kernel mass so a first observation at its edge cannot light the entire receiver.
-vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int level)
+vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int level, bool poolObservations, float sourceCosine)
 {
     WorldSurfaceFootprint footprint = WorldFootprint(position, geometric, level);
     ivec3                 axes      = footprint.axes;
     vec4                  value     = vec4(0);
+    float                 varianceWeight = 0.0;
     ivec2                 base      = ivec2(floor(footprint.phase));
     for (int j = -1; j <= 2; ++j)
     {
@@ -194,7 +199,8 @@ vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int lev
                 vec2  r       = abs(delta);
                 vec2  tail    = 2.0 - r;
                 vec2  weight  = mix(tail * tail * tail, 4.0 + r * r * (3.0 * r - 6.0), lessThan(r, vec2(1.0)));
-                float samples = float(min(cacheResolved[slot * GI_CACHE_RECORDS].z, worldCells[slot].historyWeight));
+                float count   = float(min(cacheResolved[slot * GI_CACHE_RECORDS].z, worldCells[slot].historyWeight));
+                float samples = count;
                 // For nonnegative contributions, sum(w)/max(w) is a lower bound on the
                 // effective sample count sum(w)^2/sum(w^2). A rare bright path must not
                 // give a camera-visible cell the confidence of many comparable observations.
@@ -206,10 +212,29 @@ vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int lev
                 }
                 // Each cubic axis sums to six. Reserve one observation of prior
                 // irradiance so the first ray in an empty cell enters continuously.
-                float w  = weight.x * weight.y * samples / (36.0 * (1.0 + samples));
-                value   += w * vec4(tap, 1.0);
+                float spatial = weight.x * weight.y / 36.0;
+                float w       = spatial * samples / (1.0 + samples);
+                if (poolObservations)
+                {
+                    // Do not change relative surface weights according to how bright their paths were.
+                    if (WORLD_HAS_SKY_SOURCE && sourceCosine > 0.0)
+                    {
+                        vec3 sourcePower = CacheUnpack(cacheResolved[slot * GI_CACHE_RECORDS + WORLD_AUX_RECORD]);
+                        tap              = max(tap - sourceCosine * sourcePower, vec3(0));
+                    }
+                    w               = spatial * count / (1.0 + count);
+                    varianceWeight += w * w / max(samples, 1.0);
+                }
+                value += w * vec4(tap, 1.0);
             }
         }
+    }
+    if (poolObservations && value.a > 0.0)
+    {
+        // Variance of an interpolated mean is proportional to sum(w*w/n)/sum(w)^2.
+        float effectiveSamples = value.a * value.a / max(varianceWeight, 1e-20);
+        // Keep missing spatial support available for the parent level or the continuation.
+        value *= effectiveSamples / (1.0 + effectiveSamples);
     }
     return value;
 }
@@ -259,15 +284,20 @@ vec3 WorldLookup(vec3     position,
 {
     return WorldLookup(position, geometric, normal, feedback, selection, true, found, usable, sampledSlot);
 }
-vec4 WorldLookupFilteredIndirect(vec3 position, vec3 geometric, vec3 normal)
+vec4 WorldLookupFilteredIndirect(vec3 position, vec3 geometric, vec3 normal, bool poolObservations, float sourceCosine)
 {
     int level = WorldLevel(position);
-    vec4 field = WorldFilteredIrradiance(position, geometric, normal, level);
+    vec4 field = WorldFilteredIrradiance(position, geometric, normal, level, poolObservations, sourceCosine);
     if (field.a < 1.0)
     {
-        field += max(1.0 - field.a, 0.0) * WorldFilteredIrradiance(position, geometric, normal, level + 1);
+        field += max(1.0 - field.a, 0.0)
+               * WorldFilteredIrradiance(position, geometric, normal, level + 1, poolObservations, sourceCosine);
     }
     return field;
+}
+vec4 WorldLookupFilteredIndirect(vec3 position, vec3 geometric, vec3 normal)
+{
+    return WorldLookupFilteredIndirect(position, geometric, normal, false, 0.0);
 }
 vec3 WorldLookup(vec3 position, vec3 geometric, vec3 normal, bool feedback, vec2 selection, out bool found, out bool usable)
 {

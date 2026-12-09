@@ -144,8 +144,10 @@ bool WorldRadianceCache::Prepare(VoxelGIRenderer&       voxelGI,
 {
     m_recorded      = false;
     const bool seed = cacheSettings.worldCacheSeed && !cacheSettings.screenProbeGI;
-    // The confidence-weighted pixel prior also records its sampled shading normals.
-    const uint32_t   records      = 12u + uint32_t(seed) + uint32_t(seed && cacheSettings.worldCacheSeedYoungFrames != 0);
+    // Pixel histories store an irradiance seed and optionally its shading normal.
+    // Screen probes use the auxiliary record to separate first-segment sky visibility.
+    const uint32_t records =
+        12u + uint32_t(seed || cacheSettings.screenProbeGI) + uint32_t(seed && cacheSettings.worldCacheSeedYoungFrames != 0);
     const uint32_t   tileSize     = cacheSettings.worldCacheTileSize;
     const glm::uvec2 tiles        = (extent + (tileSize - 1u)) / tileSize;
     const uint64_t   pathBytes    = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
@@ -194,8 +196,8 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     m_cache.limits = glm::uvec4(m_capacity, settings.worldCacheHistory, settings.worldCacheUnusedFrames, changedFrame);
     // A renderer lighting toggle changes what every record estimates. Like a Lumen settings change, it starts an
     // empty cache; light edits never do.
-    const uint32_t lightingPolicy =
-        uint32_t(settings.analyticLighting) | (uint32_t(settings.emissiveLighting) << 1u) | (uint32_t(settings.shadows) << 2u);
+    const uint32_t lightingPolicy  = uint32_t(settings.analyticLighting) | (uint32_t(settings.emissiveLighting) << 1u)
+                                   | (uint32_t(settings.shadows) << 2u) | (uint32_t(settings.screenProbeGI) << 3u);
     m_needsClear       |= m_lightingPolicy != UINT32_MAX && m_lightingPolicy != lightingPolicy;
     m_lightingPolicy    = lightingPolicy;
     m_recordedGeometry  = scene.GetGeometryRevision();
@@ -215,7 +217,8 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
         }
     }
     m_frameData.schedule = glm::uvec4(m_frame + 1u, settings.worldCacheTileSize, tiles.x * tiles.y,
-                                      (m_needsClear ? 1u : 0u) | (m_geometry != m_recordedGeometry ? 2u : 0u));
+                                      (m_needsClear ? 1u : 0u) | (m_geometry != m_recordedGeometry ? 2u : 0u)
+                                          | (settings.screenProbeGI ? 4u : 0u));
     if (m_needsClear)
     {
         RDGComputePassDesc clear;
