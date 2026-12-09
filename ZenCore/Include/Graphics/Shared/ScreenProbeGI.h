@@ -1,6 +1,6 @@
 #ifndef ZEN_SCREEN_PROBE_CONSTANTS
 #define ZEN_SCREEN_PROBE_CONSTANTS
-#define ZEN_GLOSSY_RECEIVER_SPACING     4
+#define ZEN_GLOSSY_RECEIVER_SPACING     2
 #define ZEN_SCREEN_PROBE_SPACING        16u
 #define ZEN_SCREEN_PROBE_RAYS           16
 #define ZEN_SCREEN_PROBE_SPECULAR_RAYS  (ZEN_SCREEN_PROBE_RAYS * 4)
@@ -29,5 +29,5 @@
 #define ZEN_SCREEN_PROBE_SOURCE_STRIDE 8u
 // Receivers below this roughness take traced glossy reflections, which keep their own history. Above it the screen
 // probes supply the reflection, fading in over the 0.05 below.
-#define ZEN_GLOSSY_ROUGHNESS_LIMIT 0.4
+#define ZEN_GLOSSY_ROUGHNESS_LIMIT 0.50
 #endif

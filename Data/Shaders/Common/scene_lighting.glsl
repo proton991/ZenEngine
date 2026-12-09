@@ -36,4 +36,23 @@ vec3 EnvironmentSourceDirection(vec3 direction)
     return vec3(rotated.x, sceneUbo.environmentProperties.x > 0.5 ? rotated.y : -rotated.y, rotated.z);
 }
 
+// Mean Schlick weight (1 - V.H)^5 over a cosine-weighted incident hemisphere.
+float DiffuseSchlickWeight(float nv)
+{
+    float grazing = 1.0 - clamp(nv, 0.0, 1.0);
+    return 0.000082 + grazing * (0.003928 + grazing * (-0.001502 + grazing * 0.025649));
+}
+
+// Analytical directional single-scatter albedo E_ss(NdotV, roughness) for height-correlated Smith GGX,
+// used for Turquin multiscatter energy compensation on direct specular lighting.
+float SmithGGXDirectionalAlbedo(float nv, float roughness)
+{
+    float r    = clamp(roughness, 0.04, 1.0);
+    float s    = 1.0 - clamp(nv, 0.0, 1.0);
+    float loss = r
+               * ((-0.4994 + 1.6057 * r - 0.4262 * r * r) + s * (0.8384 - 1.2245 * r + 0.4992 * r * r)
+                  - s * s * (0.0237 + 0.6617 * r));
+    return clamp(1.0 - loss, 0.12, 1.0);
+}
+
 #endif

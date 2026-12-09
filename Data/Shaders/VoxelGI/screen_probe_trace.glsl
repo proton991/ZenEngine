@@ -192,7 +192,8 @@ void ProbeShadeRecorded(uint address, uint seed, vec3 origin)
             break;
         }
         uint crossing  = RayLayerCrossing(continues, layerCoverage, material, hit.triangle, sampleRay.xyz);
-        bool reflected = AdvanceRayInterface(crossing, hit.triangle.z, hit.normal, layerTransmittance,
+        vec3 optical   = crossing >= kRadianceEnter ? RayInterfaceNormal(hit, sampleRay.xyz) : hit.normal;
+        bool reflected = AdvanceRayInterface(crossing, hit.triangle.z, optical, hit.normal, layerTransmittance,
                                              layer == 0u ? length(hit.position - origin) : 0.0, 1, media, sampleRay.xyz,
                                              throughput, dispersive);
         if (all(lessThanEqual(throughput, vec3(1e-4))))
@@ -205,29 +206,29 @@ void ProbeShadeRecorded(uint address, uint seed, vec3 origin)
         {
             if (next.ray.valid)
             {
-                vec3 missSky = throughput * ProbeMissRadiance(sampleRay.xyz, true);
-                if (dot(sampleRay.xyz, initialDirection) < 0.999)
+                // Straight escaped paths are shared with analytic source lighting.
+                // After a dielectric deflection the original proposal no longer
+                // samples that source connection, so the probe carries the full sky.
+                vec3 missSky = ProbeMissRadiance(sampleRay.xyz, true);
+                if (!RayDirectionPreserved(initialDirection, sampleRay.xyz))
                 {
-                    // A refractive or total-internal-reflection deflection leaves the ray pointing in a sky
-                    // direction uncorrelated with the initial proposal density sampleRay.w. Bound the deflected
-                    // sample at the residual sky's importance-sampled weight ceiling so unguided caustics do
-                    // not firefly on remaining compact HDR peaks.
-                    vec4  env           = screenProbe.environment[0];
-                    float residualTotal = EnvironmentRow(env.z != 0.0, ZEN_ENVIRONMENT_IMPORTANCE_ROWS);
-                    float residualFlux  = residualTotal
-                                        * (4.0 / float(ZEN_ENVIRONMENT_IMPORTANCE_SIZE * ZEN_ENVIRONMENT_IMPORTANCE_SIZE))
-                                        * (env.x * gi.lighting.y);
-                    float skyLuma       = HybridLuminance(missSky);
-                    float maxSkyLuma    = 8.0 * residualFlux * sampleRay.w;
-                    if (residualFlux > 0.0 && skyLuma > maxSkyLuma)
-                    {
-                        missSky *= maxSkyLuma / skyLuma;
-                    }
+                    vec4 env  = screenProbe.environment[0];
+                    vec3 cube = EnvironmentDirection(sampleRay.xyz, env.y, screenProbe.orientation[0]);
+                    // Estimate the angular radiance density after the path bends. For a
+                    // two-dimensional angular kernel, variance is O(1 / (N h^2)) and
+                    // squared bias O(h^4), giving solid angle proportional to N^-1/3.
+                    // Match the median of that angular footprint to the prefiltered GGX lobe.
+                    float area      = 1.0 / (pow(float(ZEN_SCREEN_PROBE_RAYS), 1.0 / 3.0) * sampleRay.w);
+                    float medianCos = 1.0 - min(area / (4.0 * HYBRID_PI), 1.0);
+                    float roughness = sqrt(sqrt((1.0 - medianCos) / (1.0 + medianCos)));
+                    float lod       = roughness * float(textureQueryLevels(coneEnvironmentMap) - 1);
+                    missSky         = textureLod(coneEnvironmentMap, cube, lod).rgb * (env.x * gi.lighting.y);
                 }
-                probeHits[address]      = kHitResolved | kHitValid | kHitTransmittedSky;
-                probeHits[address + 1u] = ProbePackRGBE(missSky);
-                probeHits[address + 2u] = ProbePackRGBE(accumulated);
-                probeHits[address + 3u] = floatBitsToUint(HybridLuminance(throughput));
+                missSky                 *= throughput;
+                probeHits[address]       = kHitResolved | kHitValid | kHitTransmittedSky;
+                probeHits[address + 1u]  = ProbePackRGBE(missSky);
+                probeHits[address + 2u]  = ProbePackRGBE(accumulated);
+                probeHits[address + 3u]  = floatBitsToUint(HybridLuminance(throughput));
                 return;
             }
             break;

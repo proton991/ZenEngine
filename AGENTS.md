@@ -9,6 +9,13 @@
 7. Do not throw exceptions for error handling. Use status results, logs and assertions as appropriate, and stop invalid execution paths explicitly.
 8. Keep tests focused on observable behavior, important invariants, and concrete regressions. Extend an existing test when it covers the same behavior. Add a case or test at another layer only when it can catch a distinct failure. Skip trivial checks and assertions that merely restate the implementation.
 
+# Rendering & GI engineering principles
+
+- Do not use brute-force fixes (such as high-spp inline ray loops in forward/fragment shaders or uncovered-pixel fallbacks) to hide GI or reflection variance/aliasing. Keep real-time tracing bounded-ray (e.g. 1–2 spp/frame) and converge through proper importance sampling, analytic/residual separation, and spatiotemporal denoising.
+- Route opaque material specular lobes (including `KHR_materials_anisotropy`) through the shared GBuffer + `GlossyReflections` + `ScreenProbeSources` denoised pipeline instead of duplicating inline ray-tracing loops in forward shaders.
+- Fix variance and energy bias at the mathematical source (unbiased VNDF/MIS sampling, analytic compact-source separation, physical energy conservation) rather than masking 1-spp noise behind arbitrary heuristic clamp constants or scene-specific workarounds.
+- Never weaken ground-truth oracle thresholds or add scene-specific special cases to pass tests.
+
 # Profiling workflow
 
 - Run all application performance profiling through the standalone **ZenApp** executable with explicit startup arguments.

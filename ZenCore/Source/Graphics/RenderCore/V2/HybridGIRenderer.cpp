@@ -1465,6 +1465,9 @@ void HybridGIRenderer::BindLightingInputs(RDGPassDescBase& pass) const
 void HybridGIRenderer::BindForwardLightingInputs(RDGPassDescBase& pass) const
 {
     BindLightingInputs(pass);
+    const glm::uvec4 reflection(m_probePath && m_recordedSettings.specularOcclusion ? 1u : 0u,
+                                m_device->GetGPUInfo().supportBufferInt64Atomics ? 1u : 0u, 0u, 0u);
+    pass.BindValue("uForwardReflection", reflection);
     // Blended layers compare their lobe with the receiver's before reusing its reflections.
     pass.BindSampledTexture("hybridNormal", m_sampler, "offscreen_normal");
     pass.BindSampledTexture("hybridRoughness", m_sampler, "offscreen_roughness");

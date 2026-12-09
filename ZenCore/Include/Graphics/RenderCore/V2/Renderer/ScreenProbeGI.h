@@ -68,20 +68,23 @@ public:
     }
 
 private:
-    static constexpr uint32_t kPixelGuideBytes = 3u * sizeof(uint32_t);
+    static constexpr uint32_t kPixelGuideBytes      = 3u * sizeof(uint32_t);
+    static constexpr uint32_t kPixelReflectionBytes = 4u * sizeof(uint32_t);
     static_assert(ZEN_SCREEN_PROBE_HISTORY_FRAMES % 2u == 0u);
-    // Both sides of the per-pixel diffuse history: sky, bounce, and per-pixel guide.
+    // Both history sides, including directional radiance when reflections are enabled.
     uint64_t GetPixelHistoryBytes() const
     {
-        const uint64_t perPixel = 2u * 8u + kPixelGuideBytes;
+        const uint64_t perPixel =
+            2u * 8u + kPixelGuideBytes + (m_pixelHistory[0].reflection != nullptr ? kPixelReflectionBytes : 0u);
         return m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * perPixel : 0u;
     }
     struct PixelHistorySide
     {
         RHITexture* diffuse[2]{};
         RHIBuffer*  guide{nullptr};
+        RHIBuffer*  reflection{nullptr};
     };
-    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes);
+    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool useSpecular);
     void DestroyPixelHistory();
     void RecordPixelHistory(VoxelGIRenderer&           voxelGI,
                             RenderScene&               scene,
@@ -144,8 +147,9 @@ private:
     bool m_pixelHistoryRequested{false};
     // Whether the pixel history holds the residual sky without the per-pixel sources, as submitted
     // and as recorded this frame.
-    bool m_pixelHistoryResidual{false};
-    bool m_recordedResidual{false};
+    uint64_t m_reflectionSources{0}, m_recordedReflectionSources{0};
+    bool     m_pixelHistoryResidual{false};
+    bool     m_recordedResidual{false};
     struct Uniforms
     {
         Mat4       projectionView{1};

@@ -87,6 +87,13 @@ vec3 SurfaceNormal(Material material)
     return N;
 }
 
+// Schuessler et al. (2017): orient a normal-map microfacet towards the incident
+// hemisphere by reflecting its tangent components across the smooth surface normal.
+vec3 ViewFacingMappedNormal(vec3 mapped, vec3 smoothNormal, vec3 view)
+{
+    return dot(view, mapped) * dot(view, smoothNormal) <= 0.0 ? reflect(-mapped, smoothNormal) : mapped;
+}
+
 vec3 ClearcoatNormal(Material material)
 {
     vec3                N       = GeometricNormal(material);

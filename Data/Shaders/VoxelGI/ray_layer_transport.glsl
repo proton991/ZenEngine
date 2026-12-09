@@ -1,9 +1,11 @@
 #ifndef ZEN_RAY_LAYER_TRANSPORT
 #define ZEN_RAY_LAYER_TRANSPORT
+#include "../Common/gbuffer.glsl"
 struct RayLayer
 {
     vec3 position;
     vec3 normal;
+    vec3 opticalNormal;
     vec3 transmission;
     uint material;
     uint crossing;
@@ -11,8 +13,10 @@ struct RayLayer
 RayLayer ReadRayLayer(HybridRayResult hit, vec3 direction, uint seed, out vec3 radiance)
 {
 #ifdef HYBRID_RAY_PIPELINE
-    radiance = hitPayload.radiance;
-    return RayLayer(hit.position, hit.normal, hitPayload.continuationTransmittance, hitPayload.material,
+    radiance     = hitPayload.radiance;
+    vec3 optical = hitPayload.continuation >= kRadianceEnter ? DecodeGBufferNormal(unpackUnorm2x16(hitPayload.reflectedLobe.x))
+                                                             : hit.normal;
+    return RayLayer(hit.position, hit.normal, optical, hitPayload.continuationTransmittance, hitPayload.material,
                     hitPayload.continuation);
 #else
     Material material = LoadRayHitMaterial(hit.triangle.z);
@@ -21,7 +25,8 @@ RayLayer ReadRayLayer(HybridRayResult hit, vec3 direction, uint seed, out vec3 r
     bool     continues = RayLayerContinuation(hit.triangle, hit.barycentrics, material, direction, coverage, transmittance);
     uint     crossing  = RayLayerCrossing(continues, coverage, material, hit.triangle, direction);
     radiance           = HardwareHitRadiance(hit, seed) * coverage;
-    return RayLayer(hit.position, hit.normal, transmittance, hit.triangle.z, crossing);
+    vec3 optical       = crossing >= kRadianceEnter ? RayInterfaceNormal(hit, direction) : hit.normal;
+    return RayLayer(hit.position, hit.normal, optical, transmittance, hit.triangle.z, crossing);
 #endif
 }
 #include "ray_optical_interface.glsl"
@@ -48,8 +53,9 @@ vec3 TraceOpticalLayers(RayLayer layer,
 #endif
     for (uint i = 0u; i < kRayContinuationLimit; ++i)
     {
-        bool reflected = AdvanceRayInterface(layer.crossing, layer.material, layer.normal, layer.transmission,
-                                             i == 0u ? firstDistance : 0.0, channel, media, direction, weight, dispersive);
+        bool reflected =
+            AdvanceRayInterface(layer.crossing, layer.material, layer.opticalNormal, layer.normal, layer.transmission,
+                                i == 0u ? firstDistance : 0.0, channel, media, direction, weight, dispersive);
         if (all(lessThanEqual(weight, vec3(1e-4))))
         {
             break;

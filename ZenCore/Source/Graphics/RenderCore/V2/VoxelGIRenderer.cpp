@@ -404,8 +404,8 @@ bool VoxelGIRenderer::Init()
                                               nullptr, "environment_luminance");
             m_environmentTiles =
                 m_device->CreateStorageBuffer(ZEN_ENVIRONMENT_TILE_CDF_SIZE * sizeof(float), nullptr, "environment_tiles");
-            // Count, tile indices, residual CDF and three scalar RGB energy components per source.
-            m_environmentSources = m_device->CreateStorageBuffer((2u + 4u * ZEN_ENVIRONMENT_MAX_SOURCES + ZEN_ENVIRONMENT_TILES)
+            // Count, tile indices, residual CDF, three scalar RGB energy components and angular spread per source.
+            m_environmentSources = m_device->CreateStorageBuffer((2u + 5u * ZEN_ENVIRONMENT_MAX_SOURCES + ZEN_ENVIRONMENT_TILES)
                                                                      * sizeof(uint32_t),
                                                                  nullptr, "environment_sources");
             m_environmentResidualColumns = m_device->CreateStorageBuffer(

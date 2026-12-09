@@ -34,10 +34,25 @@ void main()
     {
         atomicAdd(cacheStats.z, 1u);
     }
-    // Lumen's world-cache update: N = min(N + 1, window), then a 1/N blend of this frame's samples into the history.
-    // Direct records keep the shorter kWorldDirectHistory window. A new cell inherits its parent's records and count.
-    uint cap       = giCache.limits.y;
-    uint parentAge = worldCells[slot].parentAge;
+    uint cap            = giCache.limits.y;
+    bool newCell        = cacheResolved[slot * GI_CACHE_RECORDS].z == 0u;
+    uint previousWeight = worldCells[slot].historyWeight;
+    uint parentAge      = newCell ? previousWeight : 0u;
+    // Parent records are a prior measured in resolve batches. Convert it into the same
+    // units as this cell's first batch, preserving the warm-start weight.
+    uint prior = newCell ? min(parentAge, cap - 1u) * samples : previousWeight;
+    uint changedFrame = max(giCache.limits.w, lightFootprint[8].y);
+    if (!newCell && worldCells[slot].lastSample < changedFrame)
+    {
+        prior = 0u;
+    }
+    // Use the configured response window while a lighting or geometry edit propagates.
+    // In a stationary lighting field every accepted path estimates the same integral.
+    if (cap == 1u || worldCache.schedule.x - changedFrame < cap)
+    {
+        prior = min(prior, (cap - 1u) * samples);
+    }
+    uint effectiveSamples = min(prior, 0xffffffffu - samples) + samples;
     for (uint axis = 0u; axis < GI_CACHE_RECORDS; ++axis)
     {
         uint  address = slot * GI_CACHE_RECORDS + axis;
@@ -56,10 +71,16 @@ void main()
             {
                 count = max(count, 128u);
             }
-            result = uvec4(CachePack(max(mix(previous, current, 1.0 / float(age)), vec3(0))), count, age);
+            float blend = float(samples) / float(effectiveSamples);
+            if (axis >= WORLD_SEED_RECORD || (direct && worldCache.schedule.x - changedFrame < cap))
+            {
+                blend = 1.0 / float(age);
+            }
+            result = uvec4(CachePack(max(mix(previous, current, blend), vec3(0))), count, age);
         }
         cacheResolved[address]     = result;
         cacheAccumulation[address] = uvec4(0);
     }
-    worldCells[slot] = WorldCellState(0u, worldCache.schedule.x, 0u);
+    uint peak = max(prior > 0u && !newCell ? worldCells[slot].historyPeak : 0u, worldCells[slot].batchPeak);
+    worldCells[slot] = WorldCellState(0u, worldCache.schedule.x, expired ? 0u : effectiveSamples, 0u, expired ? 0u : peak);
 }

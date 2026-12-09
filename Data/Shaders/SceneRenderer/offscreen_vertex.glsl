@@ -26,12 +26,7 @@ layout(location = 6) in vec4 inWeight0;
 layout(location = 7) in vec4 inColor;
 #endif
 
-layout(set = 1, binding = 0) uniform uCameraData
-{
-    mat4 uProjViewMatrix;
-    mat4 uProjMatrix;
-    mat4 uViewMatrix;
-};
+#include "material_camera.glsl"
 
 // scene graph node data
 struct NodeData

@@ -1,5 +1,6 @@
 #ifndef ZEN_RAY_HIT_MATERIAL
 #define ZEN_RAY_HIT_MATERIAL
+#include "hybrid_ray_result.glsl"
 // ABI mirrors Graphics/Shared/RayHitShading.h.
 struct RayHitVertex
 {
@@ -108,5 +109,24 @@ Material LoadRayHitMaterial(uint index)
     result = materialData[index];
 #endif
     return result;
+}
+// The interpolated vertex normal on the side of the geometric hit normal.
+vec3 RayHitVertexNormal(HybridRayResult hit, vec3 weights, out bool flipped)
+{
+    Vertex   a    = LoadRayHitVertex(indices[hit.triangle.x]);
+    Vertex   b    = LoadRayHitVertex(indices[hit.triangle.x + 1u]);
+    Vertex   c    = LoadRayHitVertex(indices[hit.triangle.x + 2u]);
+    NodeData node = nodesData[hit.triangle.y];
+    vec3 normal   = mat3(node.normalMatrix) * (a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z);
+    normal        = dot(normal, normal) > 1e-12 ? normalize(normal) : hit.normal;
+    flipped       = dot(normal, hit.normal) < 0.0;
+    return flipped ? -normal : normal;
+}
+vec3 RayInterfaceNormal(HybridRayResult hit, vec3 direction)
+{
+    bool flipped;
+    vec3 weights = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
+    vec3 normal  = RayHitVertexNormal(hit, weights, flipped);
+    return dot(normal, direction) < 0.0 ? normal : hit.normal;
 }
 #endif

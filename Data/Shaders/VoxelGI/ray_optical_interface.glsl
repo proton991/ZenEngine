@@ -1,5 +1,11 @@
 #ifndef ZEN_RAY_OPTICAL_INTERFACE
 #define ZEN_RAY_OPTICAL_INTERFACE
+// A plane-parallel transmission can translate a ray without changing its direction.
+bool RayDirectionPreserved(vec3 initial, vec3 outgoing)
+{
+    vec3 delta = outgoing - initial;
+    return dot(delta, delta) < 1e-10;
+}
 const uint kAir = 0xffffffffu;
 float      RayMediumIOR(uint medium, int channel, inout bool dispersive)
 {
@@ -41,9 +47,29 @@ void BeginRayMedia(out RayMediumState media)
     media.depth        = 0u;
     media.materials[0] = kAir;
 }
+// A perturbed shading normal can send an outgoing branch through the wrong
+// triangle hemisphere. Resolve that crossing on the geometric interface.
+float RayInterfaceDirections(vec3 incoming, vec3 normal, vec3 geometric, float eta, out vec3 mirrored, out vec3 transmitted)
+{
+    transmitted = refract(incoming, normal, eta);
+    mirrored    = reflect(incoming, normal);
+    bool tir    = dot(transmitted, transmitted) == 0.0;
+    if (tir ? dot(mirrored, geometric) <= 0.0 : dot(transmitted, geometric) >= 0.0)
+    {
+        normal      = geometric;
+        transmitted = refract(incoming, normal, eta);
+        mirrored    = reflect(incoming, normal);
+    }
+    else if (dot(mirrored, geometric) <= 0.0)
+    {
+        mirrored = reflect(incoming, geometric);
+    }
+    return clamp(-dot(incoming, normal), 0.0, 1.0);
+}
 bool AdvanceRayInterface(uint                 crossing,
                          uint                 material,
                          vec3                 normal,
+                         vec3                 geometric,
                          vec3                 transmission,
                          float                firstDistance,
                          int                  channel,
@@ -73,14 +99,19 @@ bool AdvanceRayInterface(uint                 crossing,
         uint  destination = entering ? material : (leaving == media.depth ? media.materials[leaving - 1u] : incident);
         float incidentIOR = RayMediumIOR(incident, channel, dispersive);
         float outgoingIOR = RayMediumIOR(destination, channel, dispersive);
-        vec3  transmitted = refract(direction, normal, incidentIOR / outgoingIOR);
-        reflected         = dot(transmitted, transmitted) == 0.0;
-        direction         = reflected ? reflect(direction, normal) : normalize(transmitted);
+        vec3  mirrored;
+        vec3  transmitted;
+        RayInterfaceDirections(direction, normal, geometric, incidentIOR / outgoingIOR, mirrored, transmitted);
+        reflected = dot(transmitted, transmitted) == 0.0;
+        direction = normalize(reflected ? mirrored : transmitted);
         if (!reflected && (entering || leaving != 0u))
         {
             if (entering)
             {
-                media.materials[++media.depth] = destination;
+                if (media.depth < kRayContinuationLimit)
+                {
+                    media.materials[++media.depth] = destination;
+                }
             }
             else
             {

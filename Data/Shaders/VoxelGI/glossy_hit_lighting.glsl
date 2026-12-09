@@ -11,18 +11,32 @@ vec3 GlossyHitDiffuseSky(HybridRayResult hit, vec3 normal, vec3 origin)
     vec3  total = vec3(0), visible = vec3(0);
     vec3  visibleWeight = vec3(0);
     float totalWeight   = 0.0;
-    // Stratified 3:1 sky/cosine quadrature (12 primary mirror rays, 4 second-bounce rays).
-    uint count    = (hitPayload.skipNormalMap & kGlossyReturnLobe) != 0u ? 12u : 4u;
-    uint skyCount = 3u * count / 4u;
+    // The terminal diffuse hit uses the same two cosine/sky strata as the preceding diffuse bounce.
+    const uint count      = 2u;
+    bool       hasSources = environmentSourceCount > 0u && environmentRows[ZEN_ENVIRONMENT_IMPORTANCE_ROWS] > 0.0;
+    uint       skyCount   = hasSources ? count / 2u : 0u;
+    float      skyShare   = float(skyCount) / float(count);
     for (uint i = 0u; i < count; ++i)
     {
-        // Stratify each proposal separately, keeping HybridSkySample's 3:1 mixture.
         bool  environment = i < skyCount;
         uint  j           = environment ? i : i - skyCount;
         vec2  u = vec2((float(j) + 0.5) / float(environment ? skyCount : count - skyCount), fract(float(j) * 0.618034 + 0.25));
         float pdf;
-        vec3  direction = HybridSkySample(normal, u, environment, pdf);
-        float cosine    = dot(normal, direction);
+        vec3  direction;
+        if (environment)
+        {
+            direction = SampleEnvironment(u, pdf);
+            pdf       = skyShare * pdf + (1.0 - skyShare) * max(dot(normal, direction), 0.0) / HYBRID_PI;
+        }
+        else
+        {
+            direction = HybridCosineSample(normal, u, pdf);
+            if (skyShare > 0.0)
+            {
+                pdf = (1.0 - skyShare) * pdf + skyShare * EnvironmentPDF(direction);
+            }
+        }
+        float cosine = dot(normal, direction);
         if (cosine > 0.0 && pdf > 0.0)
         {
             vec3 weight  = textureLod(coneEnvironmentMap, EnvironmentDirection(direction), 0.0).rgb * (cosine / pdf);
@@ -47,44 +61,72 @@ vec3 GlossyHitLighting(HybridRayResult hit,
                        vec3            diffuseWeight,
                        vec4            specular,
                        bool            returnLobe,
-                       vec3            cachedDiffuse)
+                       vec3            cachedDiffuse,
+                       vec3            cachedDirect)
 {
     bool sampledRough = (hitPayload.skipNormalMap & kGlossySampledRough) != 0u;
-    bool directCone   = (hitPayload.skipNormalMap & kGlossyDirectCone) != 0u;
-    // Rough stochastic rays get diffuse from the cache; the direct cone supplies secondary analytic
-    // specular outside history. Uncovered rough rays set both flags to evaluate it on the same hit.
-    vec3  result = (!sampledRough || directCone) ? SampledHitLights(hit, normal, seed, true, diffuseWeight, specular) : vec3(0);
-    float sky    = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
-    vec3  skyDiffuse    = vec3(0);
-    bool  hasSkyDiffuse = false;
-    if (sky > 0.0 && any(greaterThan(diffuseWeight, vec3(0))))
+    // Local-light visibility depends on the secondary surface hit by the sampled GGX direction.
+    // Directional lights and compact sky sources use the separate deterministic cone.
+    bool  evaluateLights = !sampledRough || (hitPayload.skipNormalMap & kGlossyDirectCone) != 0u
+                        || ((hitPayload.skipNormalMap & kGlossySampleLocalLights) != 0u && worldCache.lightCount.x != 0u);
+    vec3  result  = evaluateLights ? SampledHitLights(hit, normal, seed, true, diffuseWeight, specular, cachedDirect) : vec3(0);
+    float sky     = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
+    bool  diffuse = any(greaterThan(diffuseWeight, vec3(0)));
+    if (diffuse)
     {
-        vec3 origin    = HybridTraceOrigin(hit.position, hit.normal, 0.0);
-        skyDiffuse     = GlossyHitDiffuseSky(hit, normal, origin);
-        hasSkyDiffuse  = true;
-        result        += diffuseWeight * sky * skyDiffuse;
+        if (returnLobe)
+        {
+            hitPayload.continuationTransmittance = diffuseWeight;
+            hitPayload.reflectedLobe.x           = packUnorm2x16(EncodeGBufferNormal(normal));
+        }
+        else if (sky > 0.0)
+        {
+            vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+            result      += diffuseWeight * sky * GlossyHitDiffuseSky(hit, normal, origin);
+        }
     }
     vec3  view = -gl_WorldRayDirectionEXT;
     float nv   = dot(normal, view);
-    if (nv > 0.0 && (returnLobe || sky > 0.0) && any(greaterThan(specular.rgb, vec3(0))))
+    if (any(greaterThan(specular.rgb, vec3(0))))
     {
-        vec2  brdf        = textureLod(secondaryBRDFMap, vec2(min(nv, 1.0), specular.a), 0.0).rg;
-        vec3  response    = clamp(specular.rgb * brdf.x + brdf.y, vec3(0), vec3(1));
-        float maxResponse = max(response.r, max(response.g, response.b));
-        float maxF0       = max(specular.r, max(specular.g, specular.b));
-        if (returnLobe)
+        vec3 specNormal = normal;
+        if (nv < 1e-3)
         {
-            // Only launch a recursive second-bounce trace for smooth or metallic hits; rough matte
-            // dielectrics reuse the hit's diffuse sky estimate instead of launching 4 secondary rays.
-            if (specular.a < float(ZEN_GLOSSY_ROUGHNESS_LIMIT) || maxResponse >= 0.15)
+            vec3  lifted = normal + view * (1e-3 - nv);
+            float lenSq  = dot(lifted, lifted);
+            specNormal   = lenSq > 1e-12 ? lifted * inversesqrt(lenSq) : hit.normal;
+            nv           = 1e-3;
+        }
+        vec2  brdf    = textureLod(secondaryBRDFMap, vec2(min(nv, 1.0), specular.a), 0.0).rg;
+        vec3  single  = specular.rgb * brdf.x + brdf.y;
+        float escaped = max(1.0 - brdf.x - brdf.y, 0.0);
+        vec3  average = specular.rgb + (vec3(1.0) - specular.rgb) / 21.0;
+        vec3  response =
+            clamp(single + escaped * single * average / max(vec3(1.0) - average * escaped, vec3(1e-6)), vec3(0.0), vec3(1.0));
+        float maxResponse       = max(response.r, max(response.g, response.b));
+        float maxF0             = max(specular.r, max(specular.g, specular.b));
+        bool  deferMirrorBounce = returnLobe && !sampledRough;
+        bool  deferRoughBounce  = returnLobe && sampledRough && specular.a < 0.35 && maxResponse >= 0.15;
+        if (deferMirrorBounce)
+        {
+            // Evaluate smooth and metallic responses with their own lobe. Broad dielectric
+            // specular shares the diffuse quadrature at the same secondary hit.
+            if (specular.a < 0.4 || maxResponse >= 0.15)
             {
                 hitPayload.reflectedLobe =
-                    uvec2(packUnorm2x16(EncodeGBufferNormal(normal)), packUnorm4x8(vec4(response, specular.a)));
+                    uvec2(packUnorm2x16(EncodeGBufferNormal(specNormal)), packUnorm4x8(vec4(response, specular.a)));
             }
-            else if (sky > 0.0 && hasSkyDiffuse)
+            else if (diffuse)
             {
-                result += response * sky * skyDiffuse;
+                hitPayload.continuationTransmittance += response;
             }
+        }
+        else if (deferRoughBounce)
+        {
+            // Rough receivers run a single convolved second-bounce ray in GlossyReflectedRough so
+            // occluded glossy-on-glossy bounces (e.g. metal spheres in rough tiles) see true hit radiance.
+            hitPayload.reflectedLobe =
+                uvec2(packUnorm2x16(EncodeGBufferNormal(specNormal)), packUnorm4x8(vec4(response, specular.a)));
         }
         else if (sampledRough && specular.a >= 0.5 && maxF0 < 0.1)
         {
@@ -94,8 +136,38 @@ vec3 GlossyHitLighting(HybridRayResult hit,
         }
         else
         {
-            vec3 direction = reflect(-view, normal);
-            if (dot(hit.normal, direction) > 0.0)
+            bool residualSky = sampledRough && (hitPayload.skipNormalMap & kGlossyResidualSky) != 0u;
+            vec3 direction;
+            if (residualSky && specular.a >= 0.06)
+            {
+                vec2 u    = vec2(uvec2(HybridHash(seed ^ 0x68bc21ebu), HybridHash(seed ^ 0x02e5be93u)) >> 8) / 16777216.0;
+                direction = HybridGGXSample(specNormal, view, specular.a, u);
+                float nl  = dot(specNormal, direction);
+                if (nl <= 0.0)
+                {
+                    direction -= 2.0 * nl * specNormal;
+                }
+                direction = HybridClampReflectionDirection(direction, hit.normal);
+            }
+            else
+            {
+                direction = HybridClampReflectionDirection(reflect(-view, specNormal), hit.normal);
+            }
+            vec3 envSpec      = vec3(0.0);
+            bool inSourceTile = false;
+            if (residualSky)
+            {
+                vec3 cubeDirection = EnvironmentDirection(direction);
+                inSourceTile       = EnvironmentCubeDirectionIsSource(cubeDirection);
+                if (!inSourceTile && sky > 0.0)
+                {
+                    float receiverRoughness = unpackUnorm4x8(hitPayload.skipNormalMap).z;
+                    float safeRough         = GlossyResidualSkySafeRoughness(direction, receiverRoughness);
+                    float safeLod           = safeRough * float(textureQueryLevels(coneEnvironmentMap) - 1);
+                    envSpec                 = response * sky * textureLod(coneEnvironmentMap, cubeDirection, safeLod).rgb;
+                }
+            }
+            else if (sky > 0.0)
             {
                 float envRoughness = specular.a;
                 if (sampledRough)
@@ -107,12 +179,20 @@ vec3 GlossyHitLighting(HybridRayResult hit,
                     // the distant-light limit of SampledHitLights's direct cone.
                     envRoughness = sqrt(min(sqrt(hitAlpha * hitAlpha + coneAlpha * coneAlpha), 1.0));
                 }
-                vec3 envSpec = response * sky * MaterialEnvironment(direction, envRoughness);
-                if (dot(envSpec, vec3(0.2126, 0.7152, 0.0722)) > 1e-4)
-                {
-                    vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
-                    result      += envSpec * HardwareRayTransmittance(origin, direction, 1e20);
-                }
+                envSpec = response * sky * MaterialEnvironment(direction, envRoughness);
+            }
+            vec3 skyT = vec3(0);
+            if (dot(envSpec, vec3(0.2126, 0.7152, 0.0722)) > 1e-4
+                || (inSourceTile && any(greaterThan(cachedDiffuse, vec3(1e-4)))))
+            {
+                vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+                skyT         = HardwareRayTransmittance(origin, direction, 1e20);
+                result      += envSpec * skyT;
+            }
+            vec3 occluded = max(vec3(1.0) - skyT, vec3(0.0));
+            if (sampledRough && any(greaterThan(occluded, vec3(0.0))))
+            {
+                result += response * occluded * cachedDiffuse;
             }
         }
     }

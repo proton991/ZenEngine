@@ -10,6 +10,7 @@ layout(std430, set = 1, binding = 78) readonly buffer WorldCacheLighting
     uvec4 cacheStats;   // exact probe hits, other probe hits, resident cells, inserts rejected
     uvec4 lookupCounts; // parent usable, absent, unresolved, last light count + 1 (world_cache_lighting.comp)
     // Per-light probe guides: the nearest shadow-ray occluder each light saw last frame (probe_light_sampling.glsl).
+    // lightFootprint[8].y stores the last GPU-observed lighting change frame for world_cache_resolve.glsl.
     uvec4      lightFootprint[9];
     uvec4      nextLightFootprint[9];
     SceneLight lastLights[33];

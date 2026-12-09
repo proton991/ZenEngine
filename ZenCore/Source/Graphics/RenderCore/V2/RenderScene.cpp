@@ -7,6 +7,7 @@
 #include "SceneGraph/Camera.h"
 #include "SceneGraph/Light.h"
 #include "Graphics/RenderCore/V2/RenderingSettings.h"
+#include "AssetLib/SurfaceGeometry.h"
 #include "SceneGraph/SceneAnimation.h"
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,75 @@
 
 namespace zen::rc
 {
+namespace
+{
+void GenerateMissingSmoothTangents(const sg::Scene&            scene,
+                                   const HeapVector<uint32_t>& indices,
+                                   HeapVector<asset::Vertex>&  vertices)
+{
+    bool anyMissingTangent = false;
+    for (const asset::Vertex& vertex : vertices)
+    {
+        if (!asset::HasAuthoredTangent(vertex))
+        {
+            anyMissingTangent = true;
+            break;
+        }
+    }
+    if (anyMissingTangent)
+    {
+        const HeapVector<sg::VertexTextureCoordinates>& extraUVs = scene.GetAssetData().vertexTexCoords;
+        HeapVector<Vec2>                                uvScratch;
+        int32_t                                         cachedTexSet = -1;
+        for (const sg::Mesh* mesh : scene.GetComponents<sg::Mesh>())
+        {
+            for (const sg::SubMesh* subMesh : mesh->GetSubMeshes())
+            {
+                if (subMesh != nullptr && subMesh->topology == sg::MeshTopology::Triangles && subMesh->GetIndexCount() >= 3u
+                    && subMesh->GetMaterial() != nullptr)
+                {
+                    const sg::MaterialData& mat      = subMesh->GetMaterial()->data;
+                    const bool              needsTan = mat.normalTexIndex >= 0 || mat.featureTextures[6].properties.x >= 0.0f
+                                                    || mat.iridescenceAnisotropy.z > 0.0f;
+                    if (needsTan)
+                    {
+                        const int32_t             texSet = mat.normalTexIndex >= 0 ? mat.normalTexSet : mat.bcTexSet;
+                        asset::TangentUVTransform uvTransform;
+                        if (mat.normalTexIndex >= 0)
+                        {
+                            uvTransform.row0 = mat.textureTransforms[2].row0;
+                            uvTransform.row1 = mat.textureTransforms[2].row1;
+                        }
+                        VectorView<const Vec2> uvView;
+                        if (texSet > 0)
+                        {
+                            if (cachedTexSet != texSet)
+                            {
+                                uvScratch.resize(vertices.size());
+                                for (size_t vertex = 0; vertex < vertices.size(); ++vertex)
+                                {
+                                    Vec2 uv = texSet == 1 ? vertices[vertex].uv1 : vertices[vertex].uv0;
+                                    if (texSet >= 2 && vertex < extraUVs.size()
+                                        && static_cast<size_t>(texSet) < extraUVs[vertex].size())
+                                    {
+                                        uv = extraUVs[vertex][static_cast<size_t>(texSet)];
+                                    }
+                                    uvScratch[vertex] = uv;
+                                }
+                                cachedTexSet = texSet;
+                            }
+                            uvView = MakeVecView(uvScratch);
+                        }
+                        asset::GenerateSmoothTangents(vertices, indices, subMesh->GetFirstIndex(), subMesh->GetIndexCount(),
+                                                      uvView, uvTransform);
+                    }
+                }
+            }
+        }
+    }
+}
+} // namespace
+
 RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData) :
     m_pRenderDevice(pRenderDevice),
     m_pScene(sceneData.pScene),
@@ -38,11 +108,15 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     m_vertices = sceneData.ownedVertices != nullptr ? std::move(*sceneData.ownedVertices)
                                                     : HeapVector<asset::Vertex>(sceneData.pVertices, sceneData.numVertices);
 
+    m_indices  = sceneData.ownedIndices != nullptr ? std::move(*sceneData.ownedIndices)
+                                                   : HeapVector<uint32_t>(sceneData.pIndices, sceneData.numIndices);
+
     // Static scenes already supply their final vertices. Retaining another bind
     // copy and reapplying an empty deformation list duplicates large assemblies.
     if (!m_pScene->GetAssetData().deformations.empty())
     {
         m_bindVertices = m_pScene->GetAssetData().bindVertices.empty() ? m_vertices : m_pScene->GetAssetData().bindVertices;
+        GenerateMissingSmoothTangents(*m_pScene, m_indices, m_bindVertices);
         if (!sg::ApplySceneDeformations(*m_pScene, MakeVecView(m_bindVertices), m_vertices))
         {
             VERIFY_EXPR_MSG_F(false, "Invalid scene deformation payload");
@@ -50,6 +124,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     }
     else
     {
+        GenerateMissingSmoothTangents(*m_pScene, m_indices, m_vertices);
         m_pScene->UpdateAABB();
     }
 
@@ -72,9 +147,6 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
             }
         }
     }
-
-    m_indices = sceneData.ownedIndices != nullptr ? std::move(*sceneData.ownedIndices)
-                                                  : HeapVector<uint32_t>(sceneData.pIndices, sceneData.numIndices);
 
     BuildMeshVertexIndices();
 

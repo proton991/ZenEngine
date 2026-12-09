@@ -11,12 +11,7 @@
 #    include "screen_probe_source_gather.glsl"
 #endif
 
-layout(std140, set = 1, binding = 133) uniform uScreenProbeHistory
-{
-    mat4 previousInverseViewProjection;
-    vec4 previousWorldOrigin;
-}
-pixelHistory;
+#include "screen_probe_pixel_guide.glsl"
 layout(set = 1, binding = 134) uniform sampler2D inputSky;
 layout(set = 1, binding = 135) uniform sampler2D inputBounce;
 layout(set = 1, binding = 136) uniform sampler2D previousSky;
@@ -26,16 +21,6 @@ layout(set = 1, binding = 139, rgba16f) writeonly uniform image2D outputBounce;
 layout(std430, set = 1, binding = 87) readonly buffer FilteredScreenProbeLighting
 {
     vec4 filteredProbeLighting[];
-};
-struct PackedProbeHistoryGuide
-{
-    uint depth;
-    uint normals;
-    uint identity;
-};
-layout(std430, set = 1, binding = 140) readonly buffer PreviousScreenProbeHistoryGuide
-{
-    PackedProbeHistoryGuide previousGuides[];
 };
 layout(std430, set = 1, binding = 141) writeonly buffer ScreenProbeHistoryGuide
 {
@@ -190,18 +175,10 @@ void LoadPixelHistory(ivec2                   pixel,
 {
     sky = bounce       = vec4(0);
     bool stationary    = hybrid.resolution.w != 0u;
-    vec4 clip          = hybrid.previousProjectionView * vec4(guide.position, 1);
-    vec2 previousPixel = stationary ? vec2(pixel) : (clip.xy / max(clip.w, 1e-20) * .5 + .5) * vec2(extent) - .5;
-    if (!stationary)
+    vec2 previousPixel;
+    if (!ReprojectProbePixel(pixel, guide.position, extent, previousPixel))
     {
-        // A moving object's previous clip position does not follow camera-only reprojection,
-        // even if it slid in its own plane and the world-space guide still matches.
-        vec2 motion = texelFetch(receiverMotion, pixel, 0).xy * .5 * vec2(extent);
-        if (clip.w <= 0.0 || any(greaterThan(abs(previousPixel - vec2(pixel) - motion), vec2(1.0)))
-            || any(lessThanEqual(previousPixel, vec2(-1))) || any(greaterThanEqual(previousPixel, vec2(extent))))
-        {
-            return;
-        }
+        return;
     }
     ivec2 base      = ivec2(floor(previousPixel));
     vec2  fraction  = fract(previousPixel);
@@ -327,7 +304,9 @@ void main()
     ivec2                   extent         = imageSize(outputSky);
     bool                    inView         = PixelHistoryInView(pixel, extent);
     ivec2                   p              = min(pixel, extent - 1);
-    vec3                    sky            = texelFetch(inputSky, p, 0).rgb;
+    vec4                    gatheredSky    = texelFetch(inputSky, p, 0);
+    vec3                    sky            = gatheredSky.rgb;
+    float                   sampleMass     = gatheredSky.w;
     vec4                    gatheredBounce = texelFetch(inputBounce, p, 0);
     vec3                    bounce         = gatheredBounce.rgb;
     vec2                    age            = vec2(0);
@@ -364,7 +343,7 @@ void main()
             vec2 normal    = texelFetch(receiverNormal, p, 0).rg;
             vec2 geometric = unpackUnorm2x16(surface.x);
             packed         = PackedProbeHistoryGuide(floatBitsToUint(depth), packUnorm4x8(vec4(normal, geometric)), surface.y);
-            age            = vec2(1);
+            age            = vec2(sampleMass);
             if (historyValid)
             {
                 vec3           position = ReconstructGBufferPosition(vec2(p) + .5, extent, depth, hybrid.inverseViewProjection)
@@ -386,7 +365,7 @@ void main()
                         limit = mix(limit, vec2(stationaryLimit),
                                     lessThanEqual(difference, max(3.0 * sqrt(noise), floorTolerance)));
                     }
-                    age = clamp(vec2(oldSky.w, oldBounce.w) + 1.0, vec2(1), limit);
+                    age = sampleMass + min(vec2(oldSky.w, oldBounce.w), limit) * (1.0 - 1.0 / limit);
                     if (any(bvec2(age.x > 1.0 && difference.x > max(3.0 * sqrt(noise.x), floorTolerance.x),
                                   age.y > 1.0 && difference.y > max(3.0 * sqrt(noise.y), floorTolerance.y))))
                     {
@@ -405,7 +384,7 @@ void main()
             LoadGatherLuminance(extent, local, current);
             if (inView)
             {
-                vec2 tolerance = max(3.0 * sqrt(noise + GatherVariance(local)), floorTolerance);
+                vec2 tolerance = max(3.0 * sqrt((noise + GatherVariance(local)) / max(sampleMass, 1e-20)), floorTolerance);
                 oldSky.rgb     = ClampPixelHistory(oldSky.rgb, sky, difference.x, tolerance.x);
                 oldBounce.rgb  = ClampPixelHistory(oldBounce.rgb, bounce, difference.y, tolerance.y);
             }
@@ -413,14 +392,15 @@ void main()
     }
     if (inView)
     {
-        vec3 filteredSky = mix(oldSky.rgb, sky, 1.0 / max(age.x, 1.0));
+        vec3 filteredSky = age.x > sampleMass ? mix(oldSky.rgb, sky, sampleMass / age.x) : sky;
         imageStore(outputSky, p, vec4(filteredSky, age.x));
 #ifdef SCREEN_PROBE_HISTORY_SOURCES
         vec3 sources = vec3(0), unused;
         GatherProbeSources(p, sources, unused);
         imageStore(outputLitSky, p, vec4(filteredSky + sources, age.x));
 #endif
-        imageStore(outputBounce, p, vec4(mix(oldBounce.rgb, bounce, 1.0 / max(age.y, 1.0)), age.y));
+        vec3 filteredBounce = age.y > sampleMass ? mix(oldBounce.rgb, bounce, sampleMass / age.y) : bounce;
+        imageStore(outputBounce, p, vec4(filteredBounce, age.y));
         outputGuides[PixelHistoryAddress(p, extent)] = packed;
     }
 }

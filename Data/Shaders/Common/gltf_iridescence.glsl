@@ -1,3 +1,5 @@
+#ifndef ZEN_GLTF_IRIDESCENCE_GLSL
+#define ZEN_GLTF_IRIDESCENCE_GLSL
 // SPDX-License-Identifier: Apache-2.0
 // Source: KhronosGroup/glTF-Sample-Renderer, source/Renderer/shaders/iridescence.glsl.
 // See Khronos-LICENSE.md. Source equations are unmodified.
@@ -116,3 +118,4 @@ vec3 evalIridescence(float outsideIOR, float eta2, float cosTheta1, float thinFi
     // Since out of gamut colors might be produced, negative color values are clamped to 0.
     return max(I, vec3(0.0));
 }
+#endif

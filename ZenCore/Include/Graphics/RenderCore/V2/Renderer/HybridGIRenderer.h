@@ -81,6 +81,10 @@ public:
     Mat4                   PreviousModel(uint32_t node) const;
     bool                   BuildRenderGraph(const RenderView& view, VoxelGIRenderer& voxelGI);
     void                   BindLightingInputs(RDGPassDescBase& pass) const;
+    const WorldRadianceCache& GetWorldCache() const
+    {
+        return m_worldCache;
+    }
     void                   BindForwardLightingInputs(RDGPassDescBase& pass) const;
     DebugOutputDescription BuildDebugView(const RenderView& view, const DebugSelection& selection) const;
     void                   OnRenderGraphExecuted(RenderFrameResult result);

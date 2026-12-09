@@ -1,6 +1,9 @@
 #include "../Common/material_surface.glsl"
 #include "../Common/hdr_storage.glsl"
 #include "../Common/gbuffer.glsl"
+#ifdef HYBRID_RECEIVER
+#    include "material_camera.glsl"
+#endif
 layout(location = 0) out vec2 outNormal;
 layout(location = 1) out vec4 outAlbedo;
 layout(location = 2) out vec4 outMetallicRoughness;
@@ -84,5 +87,22 @@ void main()
 #ifdef HYBRID_RECEIVER
     MaterialSurface surface = ReadMaterialSurface(material);
     outMetallicRoughness.g  = surface.roughness;
+    if (surface.clearcoat > 0.0 && surface.clearcoatRoughness < surface.roughness && surface.anisotropy == 0.0
+        && material.materialProperties.y < 0.5)
+    {
+        outMetallicRoughness.ba = EncodeGBufferCoat(
+            ViewFacingMappedNormal(ClearcoatNormal(material), GeometricNormal(material), MaterialViewDirection(inWorldPos)));
+        outAlbedo.a = EncodeGBufferCoatRoughness(surface.clearcoatRoughness);
+    }
+    else if (surface.anisotropy > 0.0 && material.materialProperties.y < 0.5)
+    {
+        bool backface  = material.materialProperties.z > 0.5 && !(gl_FrontFacing == (inOrientation >= 0.0));
+        vec2 tangentUV = material.normalTexIndex >= 0 ? MaterialTransformedUV(material, 2, material.normalTexSet, inUV, inUV1)
+                                                      : MaterialBindingUV(0, material.bcTexSet);
+        mat3 basis     = SurfaceBasis(normal, tangentUV, true, backface);
+        vec3 tangent   = SafeNormalize(basis[0] * surface.anisotropyDirection.x + basis[1] * surface.anisotropyDirection.y,
+                                       basis[0]);
+        outMetallicRoughness.ba = EncodeGBufferAnisotropy(normal, tangent, surface.anisotropy);
+    }
 #endif
 }

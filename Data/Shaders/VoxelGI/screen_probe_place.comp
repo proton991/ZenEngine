@@ -14,6 +14,20 @@ ScreenProbe ProbeReceiver(ivec2 pixel)
                        vec4(valid ? HybridGeometricNormal(pixel) : vec3(0, 0, 1), 1),
                        uvec4(0xffffffffu, uvec2(pixel), identity));
 }
+
+bool ProbeTileOnReceiver(ScreenProbe probe)
+{
+    ivec2 tileOrigin = ivec2(probe.source.yz / screenProbe.spacing * screenProbe.spacing);
+    int   last       = int(screenProbe.spacing) - 1;
+    bool  onReceiver = true;
+    for (uint i = 0u; i < 4u && onReceiver; ++i)
+    {
+        ScreenProbe corner = ProbeReceiver(tileOrigin + ivec2(i & 1u, i >> 1u) * last);
+        onReceiver = corner.source.w == probe.source.w && ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, corner) > .5;
+    }
+    return onReceiver;
+}
+
 shared ScreenProbe supportBases[9 * ZEN_SCREEN_PROBE_ADAPTIVE_TILES];
 shared vec2        supportPixels[9 * ZEN_SCREEN_PROBE_ADAPTIVE_TILES];
 void               ProbeLoadBaseSupport(uint firstTile, uint lane)
@@ -26,7 +40,9 @@ void               ProbeLoadBaseSupport(uint firstTile, uint lane)
         ScreenProbe base = ScreenProbe(vec4(0), vec4(0), uvec4(0));
         if (all(greaterThanEqual(coordinate, ivec2(0))) && all(lessThan(coordinate, ivec2(screenProbe.grid.xy))))
         {
-            base = probes[uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x];
+            // Score the current receiver grid. A reprojected lighting anchor can move
+            // between tiles while the visible faces and their sampling needs stay fixed.
+            base = ProbeReceiver(coordinate * int(screenProbe.spacing) + int(screenProbe.spacing / 2u));
         }
         supportBases[lane]  = base;
         supportPixels[lane] = ProbeProject(base.position.xyz, screenProbe.projectionView);
@@ -34,8 +50,7 @@ void               ProbeLoadBaseSupport(uint firstTile, uint lane)
 }
 float ProbeBaseSupport(ScreenProbe candidate, uint owner, out float creaseDeficit)
 {
-    // The base probes have already reprojected their world anchors. Measure the
-    // weight and centroid of their actual footprint at this receiver. On a fully
+    // Measure the weight and centroid of the base receiver grid here. On a fully
     // covered regular grid the tent weights sum to one and its centroid is zero.
     vec2  receiver     = vec2(candidate.source.yz) + .5;
     float support      = 0.0;
@@ -117,7 +132,7 @@ shared ScreenProbe candidates[64];
 shared float       deficits[64];
 shared float       gains[64];
 shared uint        winners[64];
-ScreenProbe        ProbeAdaptiveReceiver(uint tile, out bool creaseReceiver)
+ScreenProbe        ProbeAdaptiveReceiver(uint tile)
 {
     uint lane = gl_LocalInvocationID.x;
     ProbeLoadBaseSupport(tile, lane);
@@ -176,11 +191,10 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile, out bool creaseReceiver)
         }
         barrier();
     }
-    deficits[lane] = creaseDeficit;
-    barrier();
-    creaseReceiver        = deficits[winners[0]] > .5;
     candidate             = candidates[winners[0]];
     candidate.position.w *= float(gains[0] > 0.0);
+    // Every lane must read the winner before the predecessor search reuses these arrays.
+    barrier();
     return candidate;
 }
 bool EvaluatePredecessorCandidate(ScreenProbe probe,
@@ -241,8 +255,7 @@ void main()
         uint        tile           = ProbeBaseTile(index);
         ivec2       center         = ivec2(uvec2(tile % screenProbe.grid.x, tile / screenProbe.grid.x) * screenProbe.spacing
                                            + (screenProbe.spacing / 2u));
-        bool        creaseReceiver = false;
-        ScreenProbe probe          = kAdaptive ? ProbeAdaptiveReceiver(tile, creaseReceiver) : ProbeReceiver(center);
+        ScreenProbe probe          = kAdaptive ? ProbeAdaptiveReceiver(tile) : ProbeReceiver(center);
         if (probe.position.w != 0.0 && screenProbe.control.y != 0.0)
         {
             if (kAdaptive)
@@ -335,10 +348,17 @@ void main()
                 bool  stationary    = motionSquared < 1e-4;
                 bool  coplanar      = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) > .5;
                 bool  keepDrifted   = !kAdaptive && stationary && coplanar && probe.source.x == index;
-                // Adaptive placement fills a measured hole in base coverage. Retain its world anchor
-                // only within half a spacing of the selected receiver, even during fast motion.
-                float drift = kAdaptive ? (creaseReceiver ? .015625 : .25) : (fast || keepDrifted ? 2.0 : .5625);
-                if (distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing) && (!fast || coplanar))
+                // Keep adaptive anchors on the texel they were allocated to cover. A base anchor
+                // can drift on a continuous face or retain its own stationary, coplanar position.
+                bool samePixel = all(equal(ivec2(floor(pixel)), ivec2(probe.source.yz)));
+                bool retain    = samePixel;
+                if (!kAdaptive && !samePixel)
+                {
+                    float drift = fast || keepDrifted ? 2.0 : .5625;
+                    retain = distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing)
+                          && (keepDrifted || ProbeTileOnReceiver(probe));
+                }
+                if (retain && (!fast || coplanar))
                 {
                     probe.position = old.position;
                     probe.normal   = vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0));

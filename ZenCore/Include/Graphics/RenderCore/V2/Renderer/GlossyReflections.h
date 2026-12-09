@@ -24,7 +24,9 @@ public:
                     const HybridGIUniformData& receiver,
                     RHISampler*                sampler,
                     bool                       reset,
-                    bool                       residualEnvironment);
+                    bool                       residualEnvironment,
+                      bool                       sampleRoughReceivers,
+                    RDGBuffer                  sourceLights = {});
     void     RecordTrace(VoxelGIRenderer&           voxelGI,
                          RenderScene&               scene,
                          const WorldRadianceCache&  cache,
@@ -59,6 +61,7 @@ private:
     bool                      m_residualEnvironment[2]{};
     RDGBuffer                 m_raw;
     RDGBuffer                 m_filtered;
+    RDGBuffer                 m_sourceLights;
     glm::uvec2                m_extent{0};
     uint32_t                  m_current{0};
     uint32_t                  m_stationaryFrames{0};

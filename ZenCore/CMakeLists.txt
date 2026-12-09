@@ -200,6 +200,7 @@ target_include_directories(ZenRenderCoreTestSources INTERFACE "${CMAKE_CURRENT_B
 target_sources(ZenRenderCoreTestSources INTERFACE
     Source/AssetLib/AssetHash.cpp
     Source/AssetLib/ImageAsset.cpp
+    Source/AssetLib/SurfaceGeometry.cpp
     Source/Graphics/RenderCore/V2/DebugVisualization.cpp
     Source/Graphics/RenderCore/V2/RenderDevice.cpp
     Source/Graphics/RenderCore/V2/SpatialTextureSampling.cpp

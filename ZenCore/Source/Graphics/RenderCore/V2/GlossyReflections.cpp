@@ -22,6 +22,7 @@ void GlossyReflections::Destroy()
         m_residualEnvironment[side] = false;
     }
     m_extent               = glm::uvec2(0);
+    m_sourceLights         = {};
     m_stationaryFrames     = 0;
     m_nextStationaryFrames = 0;
     m_valid                = false;
@@ -65,6 +66,7 @@ void GlossyReflections::Bind(RDGPassDescBase&           pass,
                              uint32_t                   filterPass) const
 {
     BindHybridReceiverGuides(pass, sampler, receiver);
+    pass.BindSampledTexture("receiverAlbedo", sampler, "offscreen_albedo");
     Uniforms uniforms = m_uniforms;
     uniforms.extent.w = filterPass;
     pass.BindValue("uGlossyData", uniforms);
@@ -117,6 +119,14 @@ void GlossyReflections::BindTrace(RDGPassDescBase&           pass,
         voxelGI.BindSecondaryBRDF(pass);
         const EnvTexture& env = scene.GetEnvTexture();
         pass.BindSampledTexture("envIrradianceMap", env.pIrradianceSampler, env.pIrradiance->GetDefaultView());
+        if (bool(m_sourceLights))
+        {
+            pass.BindStorageBuffer("ScreenProbeSourceLights", m_sourceLights);
+        }
+        else
+        {
+            pass.BindStorageBuffer("ScreenProbeSourceLights", m_history[1u - m_current]);
+        }
     }
     else
     {
@@ -180,7 +190,9 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
                                const HybridGIUniformData& receiver,
                                RHISampler*                sampler,
                                bool                       reset,
-                               bool                       residualEnvironment)
+                               bool                       residualEnvironment,
+                               bool                       sampleRoughReceivers,
+                               RDGBuffer                  sourceLights)
 {
     RenderGraph&           graph     = *m_device->GetCurrentFrameRDG();
     RDGResourceManager&    resources = *graph.GetResourceManager();
@@ -193,18 +205,19 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
     {
         historyState = m_sceneRevision[m_current] == m_sceneRevision[1u - m_current] ? 1u : 2u;
     }
-    m_uniforms.extent  = glm::uvec4(m_extent, historyState | (residualEnvironment ? 4u : 0u), 0u);
-    m_uniforms.control = Vec4(settings.temporal ? 1 : 0, settings.filter ? 1 : 0, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), .08f);
+    m_uniforms.extent =
+        glm::uvec4(m_extent, historyState | (residualEnvironment ? 4u : 0u) | (sampleRoughReceivers ? 8u : 0u), 0u);
+    m_uniforms.control = Vec4(settings.temporal ? 1 : 0, settings.filter ? 1 : 0, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), .06f);
     RDGBufferDesc desc;
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
     desc.name                 = "glossy_raw";
     desc.size                 = uint64_t(m_extent.x) * m_extent.y * 32u;
     m_raw                     = resources.CreateBuffer(desc);
     desc.name                 = "glossy_repaired";
-    desc.size                /= 2u;
     const RDGBuffer repaired  = resources.CreateBuffer(desc);
     desc.name                 = "glossy_filtered";
     m_filtered                = resources.CreateBuffer(desc);
+    m_sourceLights            = sourceLights;
     RecordTrace(voxelGI, scene, cache, receiver, sampler, m_raw, {});
     RDGComputePassDesc temporal;
     temporal.SetShaderProgramName("GlossyTemporalSP");
@@ -231,8 +244,11 @@ void GlossyReflections::Record(VoxelGIRenderer&           voxelGI,
         filter.SetShaderProgramName("GlossyFilterSP");
         filter.SetPassTag(filterPass == 1u ? "GlossyHistoryFix" : "GlossySpatial");
         Bind(filter, receiver, sampler, scene, filterPass);
+        voxelGI.BindLightingInputs(filter, true);
+        voxelGI.BindSecondaryBRDF(filter);
+        filter.BindStorageBuffer("ScreenProbeSourceLights", bool(sourceLights) ? sourceLights : m_raw);
         filter.BindStorageBuffer("GlossyRaw", m_raw);
-        // The horizontal pass reads history. Bind a defined input for the vertical variant.
+        // Pass 1 reads history and does not sample GlossyFiltered; keep its read distinct from its output.
         filter.BindStorageBuffer("GlossyFiltered", filterPass == 1u ? m_raw : repaired);
         filter.BindStorageBuffer("GlossyOutput", filterPass == 1u ? repaired : m_filtered, RDGContentGuarantee::eFullWrite);
         Dispatch(std::move(filter), m_extent);
@@ -251,6 +267,7 @@ void GlossyReflections::OnRenderGraphExecuted(RenderFrameResult result)
     {
         Destroy();
     }
-    m_recorded = false;
+    m_sourceLights = {};
+    m_recorded     = false;
 }
 } // namespace zen::rc

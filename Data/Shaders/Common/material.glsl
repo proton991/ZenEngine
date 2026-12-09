@@ -49,6 +49,12 @@ struct Material
     uvec4               normalEncoding;
     vec4                textureSampling; // Subtexel sampling xy, opaque-core cutoff z, optional feature texture mask + 1 in w.
 };
+// KHR_materials_pbrSpecularGlossiness stores RGB F0 and linear glossiness in alpha.
+vec4 MaterialSpecularRoughness(vec4 factor, vec4 texel)
+{
+    vec4 sg = factor * texel;
+    return vec4(sg.rgb, clamp(1.0 - sg.a, 0.001, 1.0));
+}
 vec3 MaterialNormalVector(vec3 sampled, uint encoding, float scale)
 {
     vec3 mapped = sampled * 2.0 - 1.0;

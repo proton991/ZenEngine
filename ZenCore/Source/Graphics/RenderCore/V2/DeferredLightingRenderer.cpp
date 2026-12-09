@@ -109,10 +109,11 @@ GBufferDrawGroups GroupGBufferDraws(const RenderScene&      scene,
                                       || (hybrid != nullptr && material.diffuseTransmissionColorFactor.w > 0.0f);
                 if (mesh->topology == sg::MeshTopology::Triangles && !forwardOnly)
                 {
-                    const bool masked = core || material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Mask);
-                    const RHIPolygonCullMode cullMode = material.materialProperties.z >= 0.5f ? RHIPolygonCullMode::eDisabled
-                                                      : mirrored                              ? RHIPolygonCullMode::eFront
-                                                                                              : RHIPolygonCullMode::eBack;
+                    const bool masked       = core || material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Mask);
+                    const bool cullBackface = material.materialProperties.z < 0.5f || material.volumeIridescence.x > 0.0f;
+                    const RHIPolygonCullMode cullMode = !cullBackface ? RHIPolygonCullMode::eDisabled
+                                                      : mirrored      ? RHIPolygonCullMode::eFront
+                                                                      : RHIPolygonCullMode::eBack;
                     const NameID shader     = GBufferShaderName(hybrid != nullptr, masked, indirect, scene.GetUVSetCount());
                     uint32_t     groupIndex = (masked ? 3u : 0u) + static_cast<uint32_t>(cullMode);
                     if (preserveDrawOrder)
@@ -1805,6 +1806,11 @@ void DeferredLightingRenderer::BuildForwardGraph(const RenderView&    view,
             if (rayShadows)
             {
                 const bool counts = !capture && voxelGI->CountsRays();
+                if (!gpuRun)
+                {
+                    WorldRadianceCache::BindForwardLookup(forward, hybrid ? &m_hybrid->GetWorldCache() : nullptr,
+                                                          m_pScene->GetNodesDataSSBO());
+                }
                 forward.SetShaderProgramName(
                     capture  ? (basicPBR ? "ForwardHardwareShadowsCaptureBasicSP" : "ForwardHardwareShadowsCaptureSP")
                     : counts ? (basicPBR ? "ForwardHardwareShadowsCountsBasicSP" : "ForwardHardwareShadowsCountsSP")

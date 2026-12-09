@@ -16,7 +16,7 @@ layout(std140, set = 1, binding = 80) uniform uScreenProbeData
     // Nonzero when per-pixel rays light the environment's source tiles (screen_probe_sources.comp).
     // Probes then sample and integrate only the residual environment.
     uint residualEnvironment;
-    // Bit 0: pixel history runs this frame, so ScreenProbeGather leaves probeSky residual.
+    // Bit 0 leaves probeSky residual for pixel history. Bit 1 allows reuse of the previous rough reflection.
     uint  gatherFlags;
     uvec4 layoutInfo; // lighting stride, sampling phase, proposal stride, probe history frames
     vec4  environment[ZEN_SCREEN_PROBE_HISTORY_FRAMES]; // effective intensity, rotation, source-tile mask enabled

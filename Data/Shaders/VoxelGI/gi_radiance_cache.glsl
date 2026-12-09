@@ -6,12 +6,14 @@
 #    extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #    extension GL_EXT_shader_atomic_int64 : require
 #    define CacheKey uint64_t
+#elif defined(GI_CACHE_PORTABLE_LOOKUP)
+#    define CacheKey uvec2
 #else
 #    define CacheKey uint
 #endif
 layout(std140, set = 1, binding = 70) uniform uGICacheData
 {
-    uvec4 limits; // capacity (power of two), frame cap, stale cap, reset response
+    uvec4 limits; // capacity (power of two), frame cap, stale cap, last radiance change frame
     vec4  camera;
     vec4  previousCamera;
     vec4  grid; // base cell size, minimum distance, moving, clear
@@ -30,10 +32,12 @@ layout(std430, set = 1, binding = 71) CACHE_ACCESS buffer GICacheKeys
     uvec2 cacheKeys[]; // Keep the same 40-byte entry budget on both capability paths.
 #endif
 };
+#ifndef GI_CACHE_PORTABLE_LOOKUP
 layout(std430, set = 1, binding = 72) CACHE_ACCESS buffer GICacheAccumulation
 {
     uvec4 cacheAccumulation[];
 };
+#endif
 layout(std430, set = 1, binding = 73) CACHE_ACCESS buffer GICacheResolved
 {
     uvec4 cacheResolved[];
@@ -57,10 +61,14 @@ CacheKey CacheSpatialKey(ivec3 cell, uint surface, int level)
 {
     uint low = HybridHash(uint(cell.x) ^ HybridHash(uint(cell.y)) ^ HybridHash(uint(cell.z) + 0x92d68ca2u));
     low      = HybridHash(low ^ (uint(level) << 3u) ^ surface) | 1u;
-#ifdef GI_CACHE_KEY64
+#if defined(GI_CACHE_KEY64) || defined(GI_CACHE_PORTABLE_LOOKUP)
     uint high = HybridHash(uint(cell.z) ^ HybridHash(uint(cell.x) + 0x18bc9a53u) ^ HybridHash(uint(cell.y) + 0xa0761d65u)
                            ^ (uint(level) * 8u + surface));
+#    ifdef GI_CACHE_PORTABLE_LOOKUP
+    return uvec2(low, cacheWideKeys ? high : 0u);
+#    else
     return (uint64_t(high) << 32) | uint64_t(low);
+#    endif
 #else
     return low;
 #endif
@@ -77,6 +85,8 @@ CacheKey CacheLoadKey(uint slot)
 #    else
     return cacheKeys[slot];
 #    endif
+#elif defined(GI_CACHE_PORTABLE_LOOKUP)
+    return uvec2(cacheKeys[slot].x, cacheWideKeys ? cacheKeys[slot].y : 0u);
 #else
 #    if defined(GI_CACHE_WRITE) && !defined(GI_CACHE_EXCLUSIVE_READ)
     return atomicCompSwap(cacheKeys[slot].x, 0u, 0u);
@@ -92,6 +102,8 @@ uint CacheProbeSlot(CacheKey key, uint probe)
     // Independent pairs disperse keys with a shared home slot.
 #ifdef GI_CACHE_KEY64
     uint stride = uint(key >> 32u) | 1u;
+#elif defined(GI_CACHE_PORTABLE_LOOKUP)
+    uint stride = (cacheWideKeys ? key.y : HybridHash(key.x ^ 0xa0761d65u)) | 1u;
 #else
     uint stride = HybridHash(uint(key) ^ 0xa0761d65u) | 1u;
 #endif

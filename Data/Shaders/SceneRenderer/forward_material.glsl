@@ -14,12 +14,7 @@ vec3 captureDiffuseBounced = vec3(0), captureDiffuseEscaped = vec3(0);
 #endif
 // ForwardDrawCache selects this only when every omitted lobe is disabled.
 layout(constant_id = 0) const bool basicForwardMaterial = false;
-layout(set = 1, binding = 0) uniform uCameraData
-{
-    mat4 uProjViewMatrix;
-    mat4 uProjMatrix;
-    mat4 uViewMatrix;
-};
+#include "material_camera.glsl"
 #if !defined(HYBRID_HARDWARE_PROVIDER)
 struct NodeData
 {
@@ -77,8 +72,14 @@ layout(set = 4, binding = 4) uniform usampler2D receiverLightVisibility;
 #endif
 #ifdef HYBRID_GI
 #    include "../VoxelGI/hybrid_composition.glsl"
+layout(std140, set = 3, binding = 16) uniform uForwardReflection
+{
+    uint probeSpecular;
+    uint forwardCacheKeys64;
+};
 float hybridSpecularVisibility = 1.0;
 vec3  hybridReflectedRadiance  = vec3(0);
+vec3  hybridDiffuseBounce      = vec3(0);
 
 // The opaque receiver's shading normal and roughness, for reflection reuse by decals.
 layout(set = 3, binding = 14) uniform sampler2D hybridNormal;
@@ -102,12 +103,14 @@ bool HybridReceiverSupports(vec3 normal, bool tracedGI)
 bool HybridReceiverReflects(vec3 normal, float roughness)
 {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    return HybridLayerLobeMatches(DecodeGBufferNormal(texelFetch(hybridNormal, p, 0).rg), texelFetch(hybridRoughness, p, 0).g,
-                                  normal, roughness);
+    vec4  surface = texelFetch(hybridRoughness, p, 0);
+    return !(probeSpecular != 0u && GBufferHasCoat(surface))
+        && HybridLayerLobeMatches(DecodeGBufferNormal(texelFetch(hybridNormal, p, 0).rg), surface.g, normal, roughness);
 }
 #else
 const float hybridSpecularVisibility = 1.0;
 const vec3  hybridReflectedRadiance  = vec3(0);
+const vec3  hybridDiffuseBounce      = vec3(0);
 #endif
 
 vec3 Prefiltered(vec3 direction, float roughness)
@@ -122,16 +125,15 @@ vec3 Prefiltered(vec3 direction, float roughness)
 
 // Non-base lobes (anisotropy, clearcoat, retroreflection, sheen) sample envPrefilteredMap at a
 // different direction or roughness than the isotropic base lobe subtracted into hybridReflectedRadiance.
-// Adding a negative isotropic sun difference there carves black/blue holes; keep only the occluded
-// directional environment plus non-negative bounced scene radiance weighted by the hit fraction.
+// Use non-negative scene bounce irradiance (rather than clamping signed base-lobe residuals) for the
+// occluded fraction so chromatic sky residuals never bleed onto grazing rims.
 vec3 PrefilteredLobe(vec3 direction, float roughness)
 {
     vec3 env = textureLod(envPrefilteredMap, EnvironmentDirection(direction),
                           roughness * float(textureQueryLevels(envPrefilteredMap) - 1))
                    .rgb
              * sceneUbo.environment.x * sceneUbo.environment.z;
-    return max(env * hybridSpecularVisibility + max(hybridReflectedRadiance, vec3(0)) * (1.0 - hybridSpecularVisibility),
-               vec3(0));
+    return max(env * hybridSpecularVisibility + hybridDiffuseBounce * (1.0 - hybridSpecularVisibility), vec3(0));
 }
 
 vec3 SheenEnvironment(MaterialSurface s, vec3 N, vec3 V)
@@ -155,9 +157,17 @@ vec3 SheenEnvironment(MaterialSurface s, vec3 N, vec3 V)
             float nl       = max(dot(N, L), 0.0);
             if (nl > 0.0 && vh > 0.0)
             {
-                result += max(textureLod(envSourceMap, EnvironmentSourceDirection(L), 0.0).rgb * sceneUbo.environment.x
-                                      * sceneUbo.environment.z * hybridSpecularVisibility
-                                  + max(hybridReflectedRadiance, vec3(0)) * (1.0 - hybridSpecularVisibility),
+                // Integrate the solid angle represented by this Charlie half-vector sample.
+                // Point sampling the source cube aliases compact lights into isolated glints.
+                vec3  cubeDir    = EnvironmentSourceDirection(L);
+                float major      = max(max(abs(cubeDir.x), abs(cubeDir.y)), abs(cubeDir.z));
+                float size       = float(textureSize(envSourceMap, 0).x);
+                float texelOmega = 4.0 * major * major * major / (size * size);
+                float pdf        = D_Charlie(s.sheenRoughness, cosTheta) * cosTheta / (4.0 * vh);
+                float lod        = -0.5 * log2(max(64.0 * pdf * texelOmega, 1e-20));
+                result += max(textureLod(envSourceMap, cubeDir, lod).rgb * sceneUbo.environment.x * sceneUbo.environment.z
+                                      * hybridSpecularVisibility
+                                  + hybridDiffuseBounce * (1.0 - hybridSpecularVisibility),
                               vec3(0))
                         * V_Sheen(nl, nv, s.sheenRoughness) * nl * 4.0 * vh / max(cosTheta, 1e-5);
             }
@@ -166,6 +176,10 @@ vec3 SheenEnvironment(MaterialSurface s, vec3 N, vec3 V)
     }
     return result;
 }
+
+#if defined(HYBRID_HARDWARE_PROVIDER) && !defined(GPU_FORWARD_DRAW)
+#    include "forward_glass_refraction.glsl"
+#endif
 
 vec3 Refraction(MaterialSurface s, vec3 N, vec3 V)
 {
@@ -292,13 +306,34 @@ void main()
 #endif
     if (material.materialProperties.y < 0.5 && (topology == 2 || dot(inNormal, inNormal) > 1e-12))
     {
-        vec3  V    = uProjMatrix[3][3] > 0.5 ? normalize(transpose(mat3(uViewMatrix))[2])
-                                             : SafeNormalize(sceneUbo.viewPosition.xyz - inWorldPos, N);
+        vec3  V                = MaterialViewDirection(inWorldPos);
+        vec3  smoothCoatNormal = GeometricNormal(material);
+        float coatCosine       = abs(dot(coatN, V));
+        coatN                  = ViewFacingMappedNormal(coatN, smoothCoatNormal, V);
         vec3  T    = SafeNormalize(basis[0] * s.anisotropyDirection.x + basis[1] * s.anisotropyDirection.y, basis[0]);
         vec3  B    = cross(N, T);
         float nv   = max(dot(N, V), 1e-5);
-        vec2  brdf = texture(lutBRDFMap, vec2(nv, s.roughness)).rg;
-        vec3  iblF = SurfaceIBLFresnel(s, nv, brdf);
+        vec2  brdf      = texture(lutBRDFMap, vec2(nv, s.roughness)).rg;
+        vec3  iblF      = SurfaceIBLFresnel(s, nv, brdf);
+#if defined(HYBRID_HARDWARE_PROVIDER) && !defined(GPU_FORWARD_DRAW)
+        if (s.thickness > 0.0 && s.transmission > 0.0 && s.iridescence == 0.0 && s.metallic == 0.0)
+        {
+            // Resolve the dielectric interface with the same Fresnel law used at the traced exit.
+            float f0         = sq((s.ior - 1.0) / (s.ior + 1.0));
+            float exact      = ForwardGlassFresnel(nv, 1.0, s.ior);
+            float angular    = (exact - f0) / max(1.0 - f0, 1e-6);
+            vec3  interfaceF = mix(s.dielectricF0, s.dielectricF90, clamp(angular, 0.0, 1.0));
+            iblF             = mix(interfaceF, iblF, s.roughness * s.roughness);
+        }
+#endif
+        float essRough  = s.roughness;
+        if (s.anisotropy > 0.0)
+        {
+            float ab = clamp(s.roughness * s.roughness, 1e-3, 1.0);
+            float at = mix(ab, 1.0, s.anisotropy * s.anisotropy);
+            essRough = clamp(sqrt(sqrt(0.5 * (at * at + ab * ab))), 0.04, 1.0);
+        }
+        float directEss = SmithGGXDirectionalAlbedo(nv, essRough);
         vec3  irradiance =
             texture(envIrradianceMap, EnvironmentDirection(N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
         uvec2 receiverVisibility = uvec2(0);
@@ -306,7 +341,7 @@ void main()
 #    ifdef HYBRID_GI
         // Only the matching receiver or a resting decal may reuse screen GI.
         // Other layers retain PBR/environment lighting and their own shadow queries.
-        bool receiverLayer    = topology == 2u && s.transmission == 0.0 && s.diffuseTransmission == 0.0;
+        bool receiverLayer    = topology == 2u && s.transmission == 0.0;
         bool reconstructed    = gl_HelperInvocation
                              || (receiverLayer && material.surfaceProperties.y != 2.0
                                  && HybridReceiverMatches(uNodeIndex, gl_FrontFacing == (inOrientation >= 0.0)));
@@ -325,7 +360,8 @@ void main()
 #        endif
         if (indirect && diffuse)
         {
-            irradiance = texelFetch(hybridBounce, ivec2(gl_FragCoord.xy), 0).rgb;
+            hybridDiffuseBounce = texelFetch(hybridBounce, ivec2(gl_FragCoord.xy), 0).rgb;
+            irradiance          = hybridDiffuseBounce;
         }
         if (diffuse)
         {
@@ -350,10 +386,12 @@ void main()
         }
 #    endif
 #endif
-        color = (vec3(1.0) - iblF) * irradiance * s.diffuse * (1.0 - s.transmission) * (1.0 - s.diffuseTransmission);
+        vec3 diffuseF      = mix(s.dielectricF0, s.dielectricF90, DiffuseSchlickWeight(nv));
+        diffuseF           = s.iridescence > 0.0 ? iblF : diffuseF;
+        vec3 diffuseFactor = (vec3(1.0) - diffuseF) * s.diffuse * (1.0 - s.transmission) * (1.0 - s.diffuseTransmission);
+        color              = diffuseFactor * irradiance;
 #ifdef LIGHTING_CAPTURE
         capturedDiffuse    = color;
-        vec3 diffuseFactor = (vec3(1) - iblF) * s.diffuse * (1.0 - s.transmission) * (1.0 - s.diffuseTransmission);
         capturedSky        = captureDiffuseEscaped * diffuseFactor;
         capturedBounce     = captureDiffuseBounced * diffuseFactor;
 #endif
@@ -364,9 +402,50 @@ void main()
             float bend         = 1.0 - s.anisotropy * (1.0 - s.roughness);
             reflectionN        = SafeNormalize(mix(anisotropicN, N, bend * bend * bend * bend), N);
         }
-        vec3 baseSpecular = s.anisotropy > 0.0 ? PrefilteredLobe(reflect(-V, reflectionN), s.roughness)
-                                               : Prefiltered(reflect(-V, reflectionN), s.roughness);
-        color            += baseSpecular * iblF;
+#ifdef HYBRID_GI
+        bool useDenoisedAniso = reflected;
+        bool traceCoat        = probeSpecular != 0u && reflected && !decal && s.clearcoat > 0.0
+                             && GBufferHasCoat(texelFetch(hybridRoughness, ivec2(gl_FragCoord.xy), 0));
+#else
+        bool useDenoisedAniso = false;
+        bool traceCoat        = false;
+#endif
+        vec3 baseDirection = reflect(-V, reflectionN);
+        vec3 baseSpecular  = (s.anisotropy > 0.0 && !useDenoisedAniso) ? PrefilteredLobe(baseDirection, s.roughness)
+                                                                       : Prefiltered(baseDirection, s.roughness);
+#ifdef HYBRID_GI
+        if (traceCoat)
+        {
+            // A resolved mirror stores its full radiance in RGB, including escaping sky,
+            // so its alpha cannot represent visibility for the broad substrate lobe.
+            vec3 unoccluded =
+                texture(envIrradianceMap, EnvironmentDirection(N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
+            vec3 skyFraction =
+                indirect ? clamp((irradiance - hybridDiffuseBounce) / max(unoccluded, vec3(1e-6)), 0.0, 1.0) : vec3(1);
+            vec3 environment = textureLod(envPrefilteredMap, EnvironmentDirection(baseDirection),
+                                          s.roughness * float(textureQueryLevels(envPrefilteredMap) - 1))
+                                   .rgb
+                             * sceneUbo.environment.x * sceneUbo.environment.z;
+            baseSpecular     = environment * skyFraction + hybridDiffuseBounce;
+        }
+#endif
+#if defined(HYBRID_HARDWARE_PROVIDER) && !defined(GPU_FORWARD_DRAW)
+        vec3 tracedRefraction = vec3(0.0);
+        vec3 tracedBackIrr    = vec3(0.0);
+        bool hasTracedBackIrr = false;
+        if (!basicForwardMaterial && (s.transmission > 0.0 || s.diffuseTransmission > 0.0) && !gl_HelperInvocation)
+        {
+            bool traceFrontRefl = s.transmission > 0.0 && s.anisotropy <= 0.0 && s.roughness < 0.25;
+            vec3 frontRefl;
+            ForwardEvaluateGlass(s, N, shadowNormal, V, traceFrontRefl, frontRefl, tracedRefraction, tracedBackIrr);
+            hasTracedBackIrr = s.transmission <= 0.0 && s.diffuseTransmission > 0.0;
+            if (traceFrontRefl)
+            {
+                baseSpecular = frontRefl;
+            }
+        }
+#endif
+        color += baseSpecular * iblF;
         if (s.retroreflection > 0.0)
         {
             vec3 retroV = reflect(-V, N);
@@ -381,32 +460,67 @@ void main()
         }
         if (s.diffuseTransmission > 0.0)
         {
+#if defined(HYBRID_HARDWARE_PROVIDER) && !defined(GPU_FORWARD_DRAW)
+            vec3 backIrradiance =
+                hasTracedBackIrr
+                    ? tracedBackIrr
+                    : texture(envIrradianceMap, EnvironmentDirection(-N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
+#else
             vec3 backIrradiance =
                 texture(envIrradianceMap, EnvironmentDirection(-N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
-            color += (vec3(1.0) - iblF) * backIrradiance * (1.0 - s.metallic) * (1.0 - s.transmission)
+#endif
+            color += (vec3(1.0) - SurfaceFresnel(s, nv)) * backIrradiance * (1.0 - s.metallic) * (1.0 - s.transmission)
                    * s.diffuseTransmissionColor * s.diffuseTransmission * VolumeAttenuation(s, DiffuseVolumeThickness(s))
                    * (vec3(1.0) - MultiscatterToSingleScatter(s.multiscatterColor));
         }
         if (s.transmission > 0.0)
         {
+#if defined(HYBRID_HARDWARE_PROVIDER) && !defined(GPU_FORWARD_DRAW)
+            color += (vec3(1.0) - iblF) * (!basicForwardMaterial && !gl_HelperInvocation ? tracedRefraction : Refraction(s, N, V))
+                   * s.transmission;
+#else
             color += (vec3(1.0) - iblF) * Refraction(s, N, V) * s.transmission;
+#endif
         }
-        color  = color * SheenLayerScale(s, nv, nv) + SheenEnvironment(s, N, V);
-        color *= s.ao;
+        color          = color * SheenLayerScale(s, nv, nv) + SheenEnvironment(s, N, V);
+        color         *= s.ao;
+        vec3 coatSpec  = vec3(0.0);
         if (s.clearcoat > 0.0)
         {
-            float coatNV   = max(dot(coatN, V), 1e-5);
-            vec3  coatF    = F_Schlick(vec3(0.04), coatNV);
-            vec2  coatBRDF = texture(lutBRDFMap, vec2(coatNV, s.clearcoatRoughness)).rg;
-            color = color * (vec3(1.0) - s.clearcoat * coatF)
-                  + s.clearcoat * PrefilteredLobe(reflect(-V, coatN), s.clearcoatRoughness) * (coatF * coatBRDF.x + coatBRDF.y)
-                        * s.ao;
+            float coatNV   = dot(coatN, V);
+            coatSpec       = F_Schlick(vec3(0.04), coatCosine);
+            vec3 direction = reflect(-V, coatN);
+            vec3 coatRefl =
+                traceCoat ? Prefiltered(direction, s.clearcoatRoughness) : PrefilteredLobe(direction, s.clearcoatRoughness);
+            vec2 coatBRDF = texture(lutBRDFMap, vec2(max(coatNV, 0.0), s.clearcoatRoughness)).rg;
+            // The coating attenuates the base at the incident interface. Its reflected
+            // radiance also includes the single-scattering albedo of the unit-Fresnel GGX lobe.
+            float reflectedAlbedo = coatNV > 0.0 ? coatBRDF.x + coatBRDF.y : 0.0;
+            if (traceCoat)
+            {
+                // Fraction of the projected GGX slopes whose reflection clears the smooth-surface horizon.
+                // Linearize reflection around the coat normal and integrate the marginal slope density.
+                vec3  geometric    = smoothCoatNormal;
+                float horizon      = dot(direction, geometric);
+                float alignment    = dot(geometric, coatN);
+                vec3  slope        = coatNV * (geometric - alignment * coatN) + alignment * (V - coatNV * coatN);
+                float width        = 2.0 * s.clearcoatRoughness * s.clearcoatRoughness * length(slope);
+                float denominator  = length(vec2(horizon, width));
+                reflectedAlbedo   *= denominator > 0.0 ? 0.5 + 0.5 * horizon / denominator : 0.5;
+                // Smith masking of the normal-map relief at the smooth-surface horizon
+                // (Estevez et al., Ray Tracing Gems, 2019).
+                float cosine2    = alignment * alignment;
+                float alpha2     = min(0.125 * (1.0 - cosine2) / max(cosine2, 1e-8), 1.0);
+                float h2         = horizon * horizon;
+                reflectedAlbedo *= 2.0 / (1.0 + sqrt(1.0 + alpha2 * max(1.0 - h2, 0.0) / max(h2, 1e-8)));
+            }
+            color = mix(color, coatRefl * reflectedAlbedo * s.ao, s.clearcoat * coatSpec);
         }
 #ifdef LIGHTING_CAPTURE
         vec3 layer = vec3(SheenLayerScale(s, nv, nv) * s.ao);
         if (s.clearcoat > 0.0)
         {
-            layer *= vec3(1) - s.clearcoat * F_Schlick(vec3(.04), max(dot(coatN, V), 1e-5));
+            layer *= vec3(1.0) - s.clearcoat * coatSpec;
         }
         capturedDiffuse  *= layer;
         capturedSky      *= layer;
@@ -422,6 +536,7 @@ void main()
             vec3  visibility = vec3(1.0);
             // All reflection lobes vanish below their surface. Transmission can light the back hemisphere.
             // Test that support before tracing, and evaluate the material only for visible lights.
+            float distribution = PixelGGXDistribution(N, T, B, SafeNormalize(V + L, N), s.roughness * s.roughness);
             float nl  = dot(N, L);
             bool  lit = any(greaterThan(radiance, vec3(0.0)))
                      && (nl > 0.0 || (s.clearcoat > 0.0 && dot(coatN, L) > 0.0)
@@ -432,14 +547,14 @@ void main()
             // support neighboring material samples and never contribute color.
             if (!gl_HelperInvocation && lit)
             {
-                bool traced = i < int(sceneUbo.lightInfo.x) && ((receiverVisibility.x >> uint(i)) & 1u) != 0u;
+                bool traced = nl > 0.0 && i < int(sceneUbo.lightInfo.x) && ((receiverVisibility.x >> uint(i)) & 1u) != 0u;
                 visibility  = traced ? vec3(float((receiverVisibility.y >> uint(i)) & 1u))
                                      : SceneLightVisibility(i == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : i, inWorldPos,
                                                             shadowNormal);
             }
 #endif
             vec3 direct  = lit && any(greaterThan(visibility, vec3(0.0)))
-                             ? SurfaceDirect(s, N, coatN, T, B, V, L) * radiance * visibility
+                             ? SurfaceDirect(s, N, coatN, T, B, V, L, directEss, distribution) * radiance * visibility
                              : vec3(0.0);
             color       += direct;
 #ifdef LIGHTING_CAPTURE

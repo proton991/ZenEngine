@@ -173,4 +173,76 @@ vec3 HybridSpecularDirection(vec3 normal, vec3 view, float roughness, uvec2 pixe
     }
     return found ? fallback : direction - 2.0 * dot(normal, direction) * normal;
 }
+float HybridSmithG1Aniso(vec3 wLocal, vec2 alpha)
+{
+    precise float nz = max(wLocal.z, 1e-5);
+    precise float ax = alpha.x * wLocal.x;
+    precise float ay = alpha.y * wLocal.y;
+    precise float g1 = wLocal.z > 0.0 ? 2.0 * nz / (nz + sqrt(nz * nz + ax * ax + ay * ay)) : 0.0;
+    return g1;
+}
+// Dupuy & Benyoub (2023) spherical-cap anisotropic GGX VNDF sampling in local (T, B, N) space
+// (alpha.x = at, alpha.y = ab), free of polar singularities around V == N.
+vec3 HybridGGXAnisoSample(vec3 normal, vec3 tangent, vec3 bitangent, vec3 view, vec2 alpha, vec2 u)
+{
+    precise vec3  vLocal   = vec3(dot(view, tangent), dot(view, bitangent), max(dot(view, normal), 1e-5));
+    precise vec3  wi       = normalize(vec3(alpha.x * vLocal.x, alpha.y * vLocal.y, vLocal.z));
+    precise float phi      = 2.0 * HYBRID_PI * u.y;
+    precise float z        = fma(1.0 - clamp(u.x, 0.0, 0.999999), 1.0 + wi.z, -wi.z);
+    precise float sinTheta = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    precise vec3  c        = vec3(sinTheta * cos(phi), sinTheta * sin(phi), z);
+    precise vec3  wm       = c + wi;
+    precise vec3  hLocal   = normalize(vec3(alpha.x * wm.x, alpha.y * wm.y, max(0.0, wm.z)));
+    precise vec3  h        = normalize(tangent * hLocal.x + bitangent * hLocal.y + normal * hLocal.z);
+    return reflect(-view, h);
+}
+// Anisotropic counterpart to HybridSpecularDirection: 1-spp VNDF draw with separable Smith G1(L)
+// acceptance, stratified across pixels and frames via Owen-scrambled Sobol + R2.
+vec3 HybridAnisoSpecularDirection(vec3  normal,
+                                  vec3  tangent,
+                                  vec3  bitangent,
+                                  vec3  view,
+                                  vec2  alpha,
+                                  uvec2 pixel,
+                                  uint  sampleIndex,
+                                  uint  dimension)
+{
+    vec2 clampedAlpha = clamp(alpha, vec2(0.0016), vec2(1.0));
+    vec3 direction = normal, fallback = normal;
+    bool found = false;
+    for (uint k = 0u; k < HYBRID_SPECULAR_CANDIDATES; ++k)
+    {
+        uint seed = HybridHash(HybridMorton(pixel) ^ HybridHash(sampleIndex) ^ HybridHash(dimension + k));
+        vec2 u    = k == 0u ? HybridSample(pixel, sampleIndex, dimension)
+                            : vec2(uvec2(HybridHash(seed ^ 0x68bc21ebu), HybridHash(seed ^ 0x02e5be93u)) >> 8) / 16777216.0;
+        direction = HybridGGXAnisoSample(normal, tangent, bitangent, view, clampedAlpha, u);
+        float nl  = dot(normal, direction);
+        if (nl <= 0.0)
+        {
+            continue;
+        }
+        vec3 lLocal = vec3(dot(direction, tangent), dot(direction, bitangent), nl);
+        if (float(HybridHash(seed ^ 0x9e3779b9u) >> 8) / 16777216.0 < HybridSmithG1Aniso(lLocal, clampedAlpha))
+        {
+            return direction;
+        }
+        fallback = found ? fallback : direction;
+        found    = true;
+    }
+    return found ? fallback : direction - 2.0 * dot(normal, direction) * normal;
+}
+// Keep shading-normal reflections above the geometric triangle plane so curved or
+// normal-mapped silhouettes trace along the horizon instead of self-occluding.
+vec3 HybridClampReflectionDirection(vec3 direction, vec3 geometric)
+{
+    const float kMinCosine = 1e-3;
+    float       cosine     = dot(direction, geometric);
+    if (cosine < kMinCosine)
+    {
+        vec3  lifted = direction + geometric * (kMinCosine - cosine);
+        float lenSq  = dot(lifted, lifted);
+        direction    = lenSq > 1e-12 ? lifted * inversesqrt(lenSq) : geometric;
+    }
+    return direction;
+}
 #endif

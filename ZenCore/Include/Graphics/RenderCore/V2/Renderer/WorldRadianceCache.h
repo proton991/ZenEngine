@@ -20,6 +20,8 @@ struct WorldCacheFrameData
     Vec4       localLights[MaxSceneLights + 1]{};
 };
 static_assert(sizeof(WorldCacheFrameData) == 32 + 16 * (MaxSceneLights + 1));
+// Scalar state in the matching WorldCellState storage buffer.
+constexpr uint32_t WorldCacheCellBytes = 5u * sizeof(uint32_t);
 // Cache statistics and the per-light probe guides with the light snapshot that keeps them (world_cache_lighting.glsl).
 constexpr uint32_t WorldCacheLightingBytes =
     (2u + 2u * ((MaxSceneLights + 4u) / 4u) + 4u * (MaxSceneLights + 1u)) * sizeof(Vec4);
@@ -37,6 +39,7 @@ public:
                 RHISampler*                sampler);
     void Bind(RDGPassDescBase& pass) const;
     void BindLighting(RDGPassDescBase& pass) const;
+    static void BindForwardLookup(RDGPassDescBase& pass, const WorldRadianceCache* cache, RHIBuffer* placeholder);
     void OnRenderGraphExecuted(RenderFrameResult result);
     void Destroy();
     uint32_t GetCapacity() const
@@ -60,6 +63,7 @@ private:
     uint32_t      m_frame{0};
     uint32_t      m_lightingPolicy{UINT32_MAX};
     uint64_t      m_geometry{0}, m_recordedGeometry{0};
+    uint64_t      m_radianceRevision{0}, m_recordedRadianceRevision{0};
     bool          m_needsClear{true};
     bool          m_recorded{false};
     bool          m_keptOverPlanLogged{false}; // A smaller plan left this allocation in place, and the log said so.

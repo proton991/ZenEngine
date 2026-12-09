@@ -638,6 +638,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeFilterVerticalSP", "VoxelGI/screen_probe_filter_vertical.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpreadSP", "VoxelGI/screen_probe_spread.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeHistorySP", "VoxelGI/screen_probe_history.comp.spv"));
+    StoreProgram(
+        ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistorySP", "VoxelGI/screen_probe_gather_history.comp.spv"));
     const char* probeStages[] = {"Clear",  "Place",    "Proposal",     "Integrate",    "Filter",
                                  "Gather", "Specular", "ClearDiffuse", "GatherDiffuse"};
     const char* probeFiles[]  = {"clear",  "place",    "proposal",      "integrate",     "filter",
@@ -738,6 +740,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                                              "VoxelGI/screen_probe_sources_coarse_binary.comp.spv", binaryBlockers));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherSourcesSP",
                                              "VoxelGI/screen_probe_gather_sources.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistorySourcesSP",
+                                             "VoxelGI/screen_probe_gather_history_sources.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherDiffuseSourcesSP",
                                              "VoxelGI/screen_probe_gather_diffuse_sources.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeHistorySourcesSP",

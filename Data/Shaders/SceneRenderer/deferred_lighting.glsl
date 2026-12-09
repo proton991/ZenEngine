@@ -68,26 +68,31 @@ float DistributionGGX(vec3 N, vec3 H, float roughness)
     float NdotH2 = NdotH * NdotH;
     float denom  = (NdotH2 * (a2 - 1.0) + 1.0);
     denom        = PI * denom * denom;
-    return a2 / max(denom, 1e-6);
+    return a2 / max(denom, 1e-12);
 }
 
-float GeometrySchlickGGX(float NdotV, float k)
+// Height-correlated Smith GGX visibility: G / (4 * NdotV * NdotL).
+float VisibilitySmithGGX(float NdotV, float NdotL, float roughness)
 {
-    return NdotV / (NdotV * (1.0 - k) + k);
-}
-
-float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
-{
-    float k    = (roughness + 1.0);
-    k          = k * k * 0.125;
-    float ggx1 = GeometrySchlickGGX(max(dot(N, V), 0.0), k);
-    float ggx2 = GeometrySchlickGGX(max(dot(N, L), 0.0), k);
-    return ggx1 * ggx2;
+    float a  = roughness * roughness;
+    float a2 = a * a;
+    float gv = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float gl = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-6);
 }
 
 vec3 FresnelSchlick(float cosTheta, vec3 F0)
 {
     return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
+}
+
+vec3 IBLSpecularResponse(vec3 f0, vec2 brdf)
+{
+    vec3  single   = f0 * brdf.x + brdf.y;
+    float escaped  = max(1.0 - brdf.x - brdf.y, 0.0);
+    vec3  average  = f0 + (vec3(1.0) - f0) / 21.0;
+    vec3  multiple = escaped * single * average / max(vec3(1.0) - average * escaped, vec3(1e-6));
+    return single + multiple;
 }
 
 vec3 SamplePrefiltered(vec3 R, float roughness)
@@ -140,7 +145,8 @@ void main()
 
     vec4  mr           = SURFACE_SAMPLE(metallicRoughnessMap);
     float metallic     = clamp(mr.r, 0.0, 1.0);
-    float roughness    = clamp(mr.g, 0.04, 1.0);
+    float roughness    = clamp(mr.g, 0.02, 1.0);
+    float envRoughness = clamp(mr.g, 0.001, 1.0);
 
     vec4  emissiveOccl = SURFACE_SAMPLE(emissiveOcclusionMap);
     vec3  emissive     = emissiveOccl.rgb;
@@ -148,8 +154,11 @@ void main()
 
     vec3 V =
         sceneUbo.viewPosition.w < 0.5 ? normalize(sceneUbo.lightInfo.yzw) : normalize(sceneUbo.viewPosition.xyz - worldPos);
-    float NdotV = max(dot(N, V), 0.001);
-    vec3  F0    = mix(vec3(0.04), albedo, metallic);
+    float NdotV          = max(dot(N, V), 0.001);
+    vec3  F0             = mix(vec3(0.04), albedo, metallic);
+    vec2  brdf           = texture(lutBRDFMap, vec2(NdotV, roughness)).rg;
+    float singleEss      = SmithGGXDirectionalAlbedo(NdotV, roughness);
+    vec3  specEnergyComp = vec3(1.0) + F0 * ((1.0 - singleEss) / singleEss);
 
     // ---------- Direct Lighting ----------
     vec3 Lo = vec3(0.0);
@@ -190,21 +199,17 @@ void main()
         {
             continue;
         }
-        vec3  H          = normalize(V + L);
-        float D          = DistributionGGX(N, H, roughness);
-        float G          = GeometrySmith(N, V, L, roughness);
-        vec3  F          = FresnelSchlick(max(dot(H, V), 0.0), F0);
+        vec3  H         = normalize(V + L);
+        float HdotV     = max(dot(H, V), 0.0);
+        float D         = DistributionGGX(N, H, roughness);
+        float Vis       = VisibilitySmithGGX(NdotV, NdotL, roughness);
+        vec3  F         = FresnelSchlick(HdotV, F0);
+        vec3  specular  = D * Vis * F * specEnergyComp;
 
-        vec3  numerator  = D * G * F;
-        float denom      = max(4.0 * NdotV * NdotL, 1e-6);
-        vec3  specular   = numerator / denom;
+        vec3 kD         = (vec3(1.0) - FresnelSchlick(HdotV, vec3(0.04))) * (1.0 - metallic);
+        vec3 diffuse    = albedo / PI;
 
-        vec3 kS          = F;
-        vec3 kD          = (vec3(1.0) - kS) * (1.0 - metallic);
-        vec3 diffuse     = albedo / PI;
-
-
-        Lo              += (kD * diffuse + specular) * radiance * NdotL * visibility;
+        Lo             += (kD * diffuse + specular) * radiance * NdotL * visibility;
 #ifdef LIGHTING_CAPTURE
         directIrradiance += radiance * NdotL * visibility / PI;
 #endif
@@ -215,14 +220,9 @@ void main()
 
     // ---------- IBL ----------
     vec3 irradiance = texture(envIrradianceMap, EnvironmentDirection(N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
-    vec3 R          = reflect(-V, N);
-    vec3 prefilteredColor = SamplePrefiltered(R, roughness);
-    vec2 brdf             = texture(lutBRDFMap, vec2(NdotV, roughness)).rg;
-    // Integrate the diffuse material's Schlick term over a cosine-weighted incident hemisphere.
-    // This cubic fits mean((1 - V.H)^5) to within 0.00011 for every N.V in [0, 1].
-    float grazing        = 1.0 - NdotV;
-    float diffuseFresnel = 0.000082 + grazing * (0.003928 + grazing * (-0.001502 + grazing * 0.025649));
-    vec3  kD             = (1.0 - F0) * ((1.0 - diffuseFresnel) * (1.0 - metallic));
+    vec3 R                = reflect(-V, N);
+    vec3 prefilteredColor = SamplePrefiltered(R, envRoughness);
+    vec3 kD               = vec3((1.0 - 0.04) * (1.0 - DiffuseSchlickWeight(NdotV)) * (1.0 - metallic));
 #if defined(VOXEL_GI)
 #    ifdef HYBRID_GI
     // Indirect diffuse off (GI tracing panel) keeps the unoccluded environment, as without GI.
@@ -246,10 +246,10 @@ void main()
 #else
     vec3 diffuseIBL = irradiance * albedo;
 #endif
-    vec3 specularIBL = prefilteredColor * (F0 * brdf.x + brdf.y);
+    vec3 specularIBL = prefilteredColor * IBLSpecularResponse(F0, brdf);
     vec3 ambient     = (kD * diffuseIBL * ao) + (specularIBL * ao);
 
-    bool unlit       = mr.b > 0.5;
+    bool unlit       = mr.b >= (254.5 / 255.0);
     if (unlit)
     {
         Lo       = vec3(0);

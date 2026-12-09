@@ -13,8 +13,9 @@ namespace zen::rc
 {
 namespace
 {
-constexpr uint32_t kWorldPathBytes = 64;
-constexpr uint32_t kCellStateBytes = 12;
+constexpr uint32_t kWorldPathBytes      = 64;
+constexpr uint32_t kWorldSegmentBytes   = 32;
+constexpr uint32_t kWorldSegmentBounces = 3;
 const char* const kNames[] = {"GICacheKeys", "GICacheAccumulation", "GICacheResolved", "WorldCacheCells", "WorldCacheLighting"};
 } // namespace
 
@@ -26,7 +27,7 @@ WorldRadianceCache::~WorldRadianceCache()
 
 uint64_t WorldRadianceCache::GetRequiredBytes() const
 {
-    return m_capacity != 0 ? uint64_t(m_capacity) * (8u + kCellStateBytes + 32u * m_records) + WorldCacheLightingBytes : 0;
+    return m_capacity != 0 ? uint64_t(m_capacity) * (8u + WorldCacheCellBytes + 32u * m_records) + WorldCacheLightingBytes : 0;
 }
 
 void WorldRadianceCache::Destroy()
@@ -55,11 +56,13 @@ bool WorldRadianceCache::Allocate(RenderScene& scene, bool reset, uint32_t recor
         pathBytes != uint64_t(m_frameData.schedule.z) * kWorldPathBytes || unusedFrames != m_cache.limits.z;
     if (reset || budgetChanged || m_capacity == 0 || m_frame % 32u == 0u)
     {
-        const uint32_t          strides[] = {8, 16u * m_records, 16u * m_records, kCellStateBytes};
-        const RHIGPUMemoryStats memory    = m_device->GetGPUMemoryStats();
+        const uint32_t          strides[]    = {8, 16u * m_records, 16u * m_records, WorldCacheCellBytes};
+        const RHIGPUMemoryStats memory       = m_device->GetGPUMemoryStats();
+        const uint64_t          segmentBytes = (pathBytes / kWorldPathBytes) * kWorldSegmentBounces * kWorldSegmentBytes;
         // The anchor-free identity has six geometric faces per spatial patch.
-        const uint32_t planned = PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(),
-                                                     GetRequiredBytes(), strides, WorldCacheLightingBytes + pathBytes, 600, 6);
+        const uint32_t planned =
+            PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(), GetRequiredBytes(),
+                                strides, WorldCacheLightingBytes + pathBytes + segmentBytes, 600, 6);
         // A live cache keeps its size while device memory is not under pressure and free headroom is at least its own
         // size (ChooseGIRadianceCacheCapacity). Shrinking it whenever the plan fell below half its size cleared New
         // Sponza's 4K cache a second after startup, with 1.5 GB still free.
@@ -117,6 +120,17 @@ void WorldRadianceCache::Bind(RDGPassDescBase& pass) const
     }
 }
 
+void WorldRadianceCache::BindForwardLookup(RDGPassDescBase& pass, const WorldRadianceCache* cache, RHIBuffer* placeholder)
+{
+    const bool active = cache != nullptr && cache->IsRecorded();
+    pass.BindValue("uGICacheData", active ? cache->m_cache : Uniforms{});
+    pass.BindValue("uWorldCacheData", active ? cache->m_frameData : WorldCacheFrameData{});
+    // Zero capacity disables lookups. Bind existing storage to the inactive descriptors.
+    pass.BindStorageBuffer(kNames[0], active ? cache->m_buffers[0] : placeholder);
+    pass.BindStorageBuffer(kNames[2], active ? cache->m_buffers[2] : placeholder);
+    pass.BindStorageBuffer(kNames[3], active ? cache->m_buffers[3] : placeholder);
+}
+
 void WorldRadianceCache::BindLighting(RDGPassDescBase& pass) const
 {
     pass.BindStorageBuffer(kNames[4], m_buffers[4]);
@@ -131,13 +145,15 @@ bool WorldRadianceCache::Prepare(VoxelGIRenderer&       voxelGI,
     m_recorded      = false;
     const bool seed = cacheSettings.worldCacheSeed && !cacheSettings.screenProbeGI;
     // The confidence-weighted pixel prior also records its sampled shading normals.
-    const uint32_t   records   = 12u + uint32_t(seed) + uint32_t(seed && cacheSettings.worldCacheSeedYoungFrames != 0);
-    const uint32_t   tileSize  = cacheSettings.worldCacheTileSize;
-    const glm::uvec2 tiles     = (extent + (tileSize - 1u)) / tileSize;
-    const uint64_t   pathBytes = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
-    const bool       ready     = (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal()) && pathBytes > 0
-                              && pathBytes <= m_device->GetGPUInfo().maxStorageBufferRange
-                              && Allocate(scene, reset, records, pathBytes, cacheSettings.worldCacheUnusedFrames);
+    const uint32_t   records      = 12u + uint32_t(seed) + uint32_t(seed && cacheSettings.worldCacheSeedYoungFrames != 0);
+    const uint32_t   tileSize     = cacheSettings.worldCacheTileSize;
+    const glm::uvec2 tiles        = (extent + (tileSize - 1u)) / tileSize;
+    const uint64_t   pathBytes    = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
+    const uint64_t   segmentBytes = uint64_t(tiles.x) * tiles.y * kWorldSegmentBounces * kWorldSegmentBytes;
+    const bool       ready        = (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal()) && pathBytes > 0
+                                 && pathBytes <= m_device->GetGPUInfo().maxStorageBufferRange
+                                 && segmentBytes <= m_device->GetGPUInfo().maxStorageBufferRange
+                                 && Allocate(scene, reset, records, pathBytes, cacheSettings.worldCacheUnusedFrames);
     if (ready)
     {
         m_tiles       = tiles;
@@ -171,7 +187,11 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     m_needsClear          |= m_cache.grid.x != cellSize;
     m_cache.grid           = Vec4(cellSize, std::max(scale * .05f, 1e-5f), 0, 0);
     m_cache.grid.z         = settings.worldCacheFeedback ? 1.0f : 0.0f;
-    m_cache.limits         = glm::uvec4(m_capacity, settings.worldCacheHistory, settings.worldCacheUnusedFrames, 0u);
+    m_recordedRadianceRevision =
+        scene.GetGeometryRevision() + scene.GetSurfaceRevision() + scene.GetLightingRevision() + scene.GetEnvironmentRevision();
+    const uint32_t changedFrame =
+        m_recordedRadianceRevision != m_radianceRevision || m_needsClear ? m_frame + 1u : m_cache.limits.w;
+    m_cache.limits = glm::uvec4(m_capacity, settings.worldCacheHistory, settings.worldCacheUnusedFrames, changedFrame);
     // A renderer lighting toggle changes what every record estimates. Like a Lumen settings change, it starts an
     // empty cache; light edits never do.
     const uint32_t lightingPolicy =
@@ -226,7 +246,12 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     pathDesc.name = "world_cache_paths";
     pathDesc.size = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
     pathDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    const RDGBuffer    paths = graph.GetResourceManager()->CreateBuffer(pathDesc);
+    const RDGBuffer paths = graph.GetResourceManager()->CreateBuffer(pathDesc);
+    RDGBufferDesc   segmentDesc;
+    segmentDesc.name = "world_cache_segments";
+    segmentDesc.size = uint64_t(tiles.x) * tiles.y * kWorldSegmentBounces * kWorldSegmentBytes;
+    segmentDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
+    const RDGBuffer    segments = graph.GetResourceManager()->CreateBuffer(segmentDesc);
     RDGComputePassDesc start;
     start.SetShaderProgramName(NameID(fmt::format("WorldCacheStart{}SP", bits)));
     start.SetPassTag("WorldCacheStart");
@@ -236,6 +261,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     voxelGI.BindEnvironmentSamplingInputs(start);
     BindHybridReceiverGuides(start, sampler, receiver);
     start.BindStorageBuffer("WorldCachePaths", paths, RDGContentGuarantee::eFullWrite);
+    start.BindStorageBuffer("WorldCacheSegments", segments, RDGContentGuarantee::eFullWrite);
     graph.AddComputePass(std::move(start)).RecordPassCommands([tiles](RDGPassCmdEncoder& encoder) {
         encoder.Dispatch((tiles.x + 7u) / 8u, (tiles.y + 7u) / 8u, 1);
     });
@@ -270,6 +296,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
         BindHybridReceiverGuides(shade, sampler, receiver);
         shade.BindValue("uSceneData", lighting);
         shade.BindStorageBuffer("WorldCachePaths", paths);
+        shade.BindStorageBuffer("WorldCacheSegments", segments);
         if (hardware)
         {
             voxelGI.BindHardwareRayInputs(shade, false);
@@ -326,8 +353,9 @@ void WorldRadianceCache::OnRenderGraphExecuted(RenderFrameResult result)
 {
     if (m_recorded && result == RenderFrameResult::eSubmitted)
     {
-        m_needsClear = false;
-        m_geometry   = m_recordedGeometry;
+        m_needsClear       = false;
+        m_geometry         = m_recordedGeometry;
+        m_radianceRevision = m_recordedRadianceRevision;
         ++m_frame;
     }
     else if (result != RenderFrameResult::eDeclined && result != RenderFrameResult::eSubmitted)

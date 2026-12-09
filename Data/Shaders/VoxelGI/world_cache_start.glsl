@@ -37,8 +37,8 @@ void WorldStart(uvec2 tile, out WorldPath path)
     {
         slot = WorldBeginSample(position, geometric, normal, ordinal);
     }
-    // Direction is stratified per raster pixel, independently of which pixels
-    // win atomics at the same cell. An 8x8 tile visits each pixel once per 64 frames.
+    // A raster pixel owns the glossy sample. Diffuse observations accumulate in world cells,
+    // so each accepted vertex advances that cell's sequence even as its screen coverage changes.
     uint  pixelVisit = worldCache.schedule.x / (size * size);
     vec2  u          = HybridSkySample(uvec2(pixel), pixelVisit, 0xf177u);
     float weight     = 0.0;
@@ -49,6 +49,7 @@ void WorldStart(uvec2 tile, out WorldPath path)
     }
     else
     {
+        u         = slot != kNoWorldCell ? WorldDirectionSample(slot, ordinal, seed) : u;
         direction = WorldSampleDirection(geometric, u, true, weight);
     }
     bool activeRay = visible && dot(direction, geometric) > 0.0;
@@ -65,8 +66,17 @@ void main()
     uvec2 tiles = (uvec2(textureSize(receiverDepth, 0)) + size - 1u) / size;
     if (all(lessThan(tile, tiles)))
     {
+        uint      tileCount = tiles.x * tiles.y;
+        uint      index     = tile.y * tiles.x + tile.x;
         WorldPath path;
         WorldStart(tile, path);
-        paths[tile.y * tiles.x + tile.x] = path;
+        paths[index] = path;
+        WorldSegment empty;
+        empty.a = uvec4(kNoWorldCell, 0u, 0u, 0u);
+        empty.b = uvec4(0u);
+        for (uint bounce = 0u; bounce < 3u; ++bounce)
+        {
+            segments[bounce * tileCount + index] = empty;
+        }
     }
 }

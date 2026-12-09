@@ -225,29 +225,41 @@ void main()
                 support[signal]  = ProbeFilterSupport(radii[signal], sampleAge[signal]);
                 combined        |= support[signal];
             }
-            int lastTap = int(ceil(radius));
-            for (int tap = -lastTap; tap <= lastTap; ++tap)
+            int   lastTap        = int(ceil(radius));
+            float blockThreshold = max(screenProbe.control.x * 0.004, 0.002);
+            for (int dirSign = -1; dirSign <= 1; dirSign += 2)
             {
-                int  offset = tap;
-                uint bit    = 1u << uint(abs(offset));
-                if ((combined & bit) == 0u)
+                for (int stepIdx = dirSign < 0 ? 0 : 1; stepIdx <= lastTap; ++stepIdx)
                 {
-                    continue;
-                }
-                ivec2 stepTile  = ivec2(round(stepDir * float(offset)));
-                vec2  stepTiles = vec2(stepTile);
-                float dist2     = dot(stepTiles, stepTiles);
-                float dist      = sqrt(dist2);
-                if (dist >= radius + 1.0)
-                {
-                    continue;
-                }
-                float axisOffset = dot(stepTiles, filterAxis);
-                ivec2 neighbor   = tile + stepTile;
-                if (all(greaterThanEqual(neighbor, ivec2(0))) && all(lessThan(neighbor, ivec2(screenProbe.grid.xy))))
-                {
-                    uint base = uint(neighbor.x) + uint(neighbor.y) * screenProbe.grid.x;
-                    for (uint kind = 0u; kind < 2u; ++kind)
+                    int   offset    = dirSign * stepIdx;
+                    ivec2 stepTile  = ivec2(round(stepDir * float(offset)));
+                    vec2  stepTiles = vec2(stepTile);
+                    float dist2     = dot(stepTiles, stepTiles);
+                    float dist      = sqrt(dist2);
+                    if (dist >= radius + 1.0)
+                    {
+                        break;
+                    }
+                    ivec2 neighbor = tile + stepTile;
+                    if (any(lessThan(neighbor, ivec2(0))) || any(greaterThanEqual(neighbor, ivec2(screenProbe.grid.xy))))
+                    {
+                        break;
+                    }
+                    uint        base      = uint(neighbor.x) + uint(neighbor.y) * screenProbe.grid.x;
+                    ScreenProbe baseProbe = probes[base];
+                    // Stop marching past a foreground overhang, shelf, or divider protruding in front of this plane.
+                    bool blocked = false;
+                    if (stepIdx > 0 && baseProbe.position.w != 0.0 && baseProbe.source.w != probe.source.w)
+                    {
+                        vec3  deltaToBase = baseProbe.position.xyz - probe.position.xyz;
+                        float inFront     = dot(deltaToBase, probe.normal.xyz);
+                        blocked           = inFront > max(blockThreshold, length(deltaToBase) * 0.08);
+                    }
+                    uint bit = 1u << uint(abs(offset));
+                    if (!blocked && (combined & bit) != 0u)
+                    {
+                        float axisOffset = dot(stepTiles, filterAxis);
+                        for (uint kind = 0u; kind < 2u; ++kind)
                     {
                         uint        other    = kind == 0u ? base : screenProbe.grid.z + base / screenProbe.adaptiveTiles;
                         ScreenProbe adjacent = probes[other];
@@ -358,6 +370,11 @@ void main()
                                 total[signal]              += weight;
                             }
                         }
+                    }
+                    }
+                    if (blocked)
+                    {
+                        break;
                     }
                 }
             }

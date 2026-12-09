@@ -36,7 +36,9 @@ void ScreenProbeGI::DestroyPixelHistory()
             signal = nullptr;
         }
         m_device->DestroyBuffer(side.guide);
-        side.guide = nullptr;
+        m_device->DestroyBuffer(side.reflection);
+        side.guide      = nullptr;
+        side.reflection = nullptr;
     }
 }
 
@@ -69,7 +71,7 @@ void ScreenProbeGI::Destroy()
     m_recorded             = false;
 }
 
-bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes)
+bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool useSpecular)
 {
     TextureFormat format;
     format.dimension = TextureDimension::e2D;
@@ -91,6 +93,33 @@ bool ScreenProbeGI::AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes)
             side.diffuse[1] = m_device->CreateTextureStorage(format, {}, "ScreenProbeHistoryBounce");
             side.guide      = m_device->CreateBuffer(guide);
             ready           = side.diffuse[0] != nullptr && side.diffuse[1] != nullptr && side.guide != nullptr;
+        }
+    }
+    if (ready && useSpecular)
+    {
+        RHIBufferCreateInfo reflection = guide;
+        reflection.tag                 = "ScreenProbeReflectionHistory";
+        uint64_t reflectionBytes       = 0;
+        bool allocated  = ValidateGIStorageBuffer(uint64_t(extent.x) * extent.y, kPixelReflectionBytes, m_device->GetGPUInfo(),
+                                                  reflectionBytes)
+                       == GIResourceStatus::eSuccess;
+        reflection.size = reflectionBytes;
+        for (PixelHistorySide& side : m_pixelHistory)
+        {
+            if (allocated)
+            {
+                side.reflection = m_device->CreateBuffer(reflection);
+                allocated       = side.reflection != nullptr;
+            }
+        }
+        if (!allocated)
+        {
+            for (PixelHistorySide& side : m_pixelHistory)
+            {
+                m_device->DestroyBuffer(side.reflection);
+                side.reflection = nullptr;
+            }
+            LOGW("Screen-probe reflection history unavailable at {}x{}", extent.x, extent.y);
         }
     }
     return ready;
@@ -143,7 +172,7 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
             ready = m_glossy.Prepare(extent);
         }
         // The pixel history only reduces motion noise. Without memory for it, the probes still gather.
-        if (ready && pixelHistory && !AllocatePixelHistory(extent, uint32_t(guideBytes)))
+        if (ready && pixelHistory && !AllocatePixelHistory(extent, uint32_t(guideBytes), useSpecular))
         {
             DestroyPixelHistory();
             LOGW("Screen-probe pixel history unavailable at {}x{}; gathering without it", extent.x, extent.y);
@@ -430,8 +459,19 @@ RDGComputePassDesc ScreenProbeGI::BeginGather(VoxelGIRenderer&           voxelGI
     const bool         sources    = m_uniforms.residualEnvironment != 0u;
     const bool         bindGather = sources && (m_useSpecular || m_pixelHistory[0].guide == nullptr);
     RDGComputePassDesc gather;
-    gather.SetShaderProgramName(
-        NameID(fmt::format("ScreenProbeGather{}{}SP", m_useSpecular ? "" : "Diffuse", bindGather ? "Sources" : "")));
+    const bool         reflectionHistory = m_pixelHistory[0].reflection != nullptr;
+    const char*        signal            = m_useSpecular ? (reflectionHistory ? "History" : "") : "Diffuse";
+    gather.SetShaderProgramName(NameID(fmt::format("ScreenProbeGather{}{}SP", signal, bindGather ? "Sources" : "")));
+    if (reflectionHistory)
+    {
+        const uint32_t          side     = m_current % 2u;
+        const PixelHistorySide& previous = m_pixelHistory[1u - side];
+        const bool              valid    = (m_uniforms.gatherFlags & 2u) != 0u;
+        gather.BindStorageBuffer("PreviousScreenProbeHistoryGuide", valid ? previous.guide : m_lighting[m_current]);
+        gather.BindStorageBuffer("PreviousProbeReflection", valid ? previous.reflection : m_lighting[m_current]);
+        gather.BindStorageBuffer("CurrentProbeReflection", m_pixelHistory[side].reflection, RDGContentGuarantee::eFullWrite);
+        gather.BindValue("uScreenProbeHistory", BuildGBufferUniformData(receiver.previousProjectionView));
+    }
     if (sources)
     {
         RecordSources(gather, voxelGI, scene, receiver, sampler, bindGather);
@@ -542,6 +582,17 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
     const RayTransmissionMode transmission = recordedHits ? scene.GetRayTransmissionMode() : RayTransmissionMode::Binary;
     m_uniforms.residualEnvironment         = recordedHits && skyLight ? 1u : 0u;
     m_uniforms.gatherFlags                 = m_pixelHistory[0].guide != nullptr ? 1u : 0u;
+    const CameraLightSettings& cameraLight = scene.GetCameraLight();
+    m_recordedReflectionSources =
+        settings.analyticLighting
+            ? (scene.GetLights().GetStructureRevision() << 1u) | uint64_t(cameraLight.enabled && cameraLight.intensity > 0.0f)
+            : 0u;
+    if (m_recordedReflectionSources == m_reflectionSources && !reset && !pixelReset && receiver.reflection.y != 0u
+        && m_validHistory != 0 && m_pixelHistory[0].reflection != nullptr
+        && (m_uniforms.residualEnvironment != 0u) == m_pixelHistoryResidual)
+    {
+        m_uniforms.gatherFlags |= 2u;
+    }
     m_sourceVisibility                     = {};
     m_sourceLights                         = {};
     m_recordedResidual                     = false;
@@ -718,7 +769,9 @@ void ScreenProbeGI::Record(VoxelGIRenderer&           voxelGI,
         // matching the diffuse and rough-specular probe paths and keeping HDR suns out of the sparse
         // rough glossy rays. Mirror receivers (< 0.08 roughness) still trace the full sky.
         const bool glossyResidual = m_uniforms.residualEnvironment != 0u;
-        m_glossy.Record(voxelGI, scene, cache, receiver, sampler, reset, glossyResidual);
+        m_glossy.Record(voxelGI, scene, cache, receiver, sampler, reset, glossyResidual,
+                        m_pixelHistory[0].reflection != nullptr, m_sourceLights);
+        gather.BindSampledTexture("receiverAlbedo", sampler, "offscreen_albedo");
         m_glossy.BindGather(gather);
         gather.BindStorageBuffer("FilteredScreenProbeSpecular", filteredSpecular);
     }
@@ -744,6 +797,7 @@ void ScreenProbeGI::OnRenderGraphExecuted(RenderFrameResult result)
     {
         m_validHistory         = std::min(uint32_t(m_uniforms.control.y) + 1u, uint32_t(ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1));
         m_pixelHistoryResidual = m_recordedResidual;
+        m_reflectionSources    = m_recordedReflectionSources;
         m_needsClear           = false;
         m_current              = (m_current + 1u) % ZEN_SCREEN_PROBE_HISTORY_FRAMES;
     }

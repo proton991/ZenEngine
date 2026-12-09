@@ -11,17 +11,15 @@
 #define WORLD_NORMAL_RECORD 13u
 #include "../Common/gbuffer.glsl"
 #include "gi_radiance_cache.glsl"
-// A cell's indirect history is a running mean over at most giCache.limits.y resolves, Lumen's world-cache window
-// (MaxFramesAccumulated). Its direct light keeps at most kWorldDirectHistory resolves: it is one light sample per path
-// vertex, not a chain of bounces, so a short window costs little noise and lets the first bounce of any lighting change
-// arrive within a few frames, as Lumen's surface cache recomputes direct lighting instead of accumulating it. Nothing
-// tracks light changes.
+// Direct illumination reacts within a short window following a lighting or geometry edit.
 const uint kWorldDirectHistory = 4u;
 struct WorldCellState
 {
     uint samples;
     uint lastSample;
-    uint parentAge; // resolves a new cell inherits with its parent's records
+    uint historyWeight; // inherited resolve age for a new cell, then effective diffuse sample count
+    uint batchPeak;    // largest indirect path weight in the current resolve batch, float bits
+    uint historyPeak;  // largest weight contributing to the accumulated irradiance
 };
 #ifdef GI_CACHE_WRITE
 layout(std430, set = 1, binding = 76) buffer WorldCacheCells
@@ -57,7 +55,7 @@ uint WorldFind(vec3 position, vec3 geometric, int level, ivec3 offset)
     ivec3 cell = ivec3(floor(position / CacheCellSize(level))) + offset;
     return CacheFind(CacheSpatialKey(cell, CacheNormalBin(geometric), level));
 }
-vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found)
+vec3 WorldEvaluateRecords(uint slot, vec3 geometric, vec3 normal, uint firstSet, uint lastSet, out bool found)
 {
     vec3 value = vec3(0);
     found      = false;
@@ -67,9 +65,9 @@ vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found)
         vec3 ambient = vec3(1e30), axial = vec3(0);
         for (uint axis = 0u; axis < 3u; ++axis)
         {
-            // Each face's irradiance is its indirect record plus its direct record.
+            // Each face stores independent measurements of direct and indirect irradiance.
             vec3 a = vec3(0), b = vec3(0);
-            for (uint set = 0u; set <= WORLD_DIRECT_RECORD; set += WORLD_DIRECT_RECORD)
+            for (uint set = firstSet; set <= lastSet; set += WORLD_DIRECT_RECORD)
             {
                 uvec4 positive  = cacheResolved[slot * GI_CACHE_RECORDS + set + axis * 2u];
                 uvec4 negative  = cacheResolved[slot * GI_CACHE_RECORDS + set + axis * 2u + 1u];
@@ -108,6 +106,14 @@ vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found)
     }
     return max(value, vec3(0));
 }
+vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, bool includeDirect, out bool found)
+{
+    return WorldEvaluateRecords(slot, geometric, normal, 0u, includeDirect ? WORLD_DIRECT_RECORD : 0u, found);
+}
+vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found)
+{
+    return WorldEvaluate(slot, geometric, normal, true, found);
+}
 // Reconstruct incoming radiance on the surface before it enters another bounce.
 // A cell stores an area mean; nearest-cell feedback broadcasts the noise of
 // one record to every path that lands anywhere in that footprint.
@@ -115,21 +121,32 @@ vec3 WorldEvaluate(uint slot, vec3 geometric, vec3 normal, out bool found)
 // expected value is the bilinear reconstruction. A neighbor costs up to four
 // hash probes; this way a path pays for at most one instead of three.
 // A missing neighbor's weight stays with the center cell.
-vec3 WorldSurfaceIrradiance(vec3       position,
-                            vec3       geometric,
-                            vec3       normal,
-                            int        level,
-                            vec3       centerValue,
-                            vec2       selection,
-                            inout uint sampledSlot)
+struct WorldSurfaceFootprint
 {
-    float size = CacheCellSize(level);
-    vec3  grid = position / size;
-    int   z    = int(CacheNormalBin(geometric) / 2u);
-    int   x = (z + 1) % 3, y = (z + 2) % 3;
-    vec2  phase  = vec2(fract(grid[x]), fract(grid[y])) - .5;
+    ivec3 axes;
+    vec2  phase;
+    float height;
+};
+WorldSurfaceFootprint WorldFootprint(vec3 position, vec3 geometric, int level)
+{
+    int   z        = int(CacheNormalBin(geometric) / 2u);
+    ivec3 axes     = ivec3((z + 1) % 3, (z + 2) % 3, z);
+    vec3  fraction = fract(position / CacheCellSize(level));
+    return WorldSurfaceFootprint(axes, vec2(fraction[axes.x], fraction[axes.y]) - 0.5, fraction[z]);
+}
+vec3 WorldSurfaceTap(vec3                  position,
+                     vec3                  geometric,
+                     vec3                  normal,
+                     int                   level,
+                     WorldSurfaceFootprint footprint,
+                     vec3                  centerValue,
+                     ivec2                 corner,
+                     bool                  includeDirect,
+                     inout uint            sampledSlot)
+{
+    int   x = footprint.axes.x, y = footprint.axes.y, z = footprint.axes.z;
+    vec2  phase  = footprint.phase;
     ivec2 step   = ivec2(sign(phase));
-    ivec2 corner = ivec2(lessThan(selection, abs(phase)));
     vec3  value  = centerValue;
     if (any(notEqual(corner, ivec2(0))))
     {
@@ -138,12 +155,61 @@ vec3 WorldSurfaceIrradiance(vec3       position,
         offset[y]    = corner.y * step.y;
         // Intersect this receiver's tangent plane with the neighboring column.
         vec2 shift = vec2(offset[x], offset[y]) - phase;
-        offset[z]  = int(floor(fract(grid[z]) - dot(vec2(geometric[x], geometric[y]), shift) / geometric[z]));
+        offset[z]  = int(floor(footprint.height - dot(vec2(geometric[x], geometric[y]), shift) / geometric[z]));
         bool found;
         uint neighbor   = WorldFind(position, geometric, level, offset);
-        vec3 irradiance = WorldEvaluate(neighbor, geometric, normal, found);
-        sampledSlot     = found ? neighbor : sampledSlot;
-        value           = found ? irradiance : centerValue;
+        vec3 irradiance = WorldEvaluate(neighbor, geometric, normal, includeDirect, found);
+        if (found)
+        {
+            sampledSlot = neighbor;
+            value       = irradiance;
+        }
+    }
+    return value;
+}
+// A separable cubic B-spline integrates neighboring surface cells. Keep the covered
+// kernel mass so a first observation at its edge cannot light the entire receiver.
+vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int level)
+{
+    WorldSurfaceFootprint footprint = WorldFootprint(position, geometric, level);
+    ivec3                 axes      = footprint.axes;
+    vec4                  value     = vec4(0);
+    ivec2                 base      = ivec2(floor(footprint.phase));
+    for (int j = -1; j <= 2; ++j)
+    {
+        for (int i = -1; i <= 2; ++i)
+        {
+            ivec2 cell  = base + ivec2(i, j);
+            vec2  delta = vec2(cell) - footprint.phase;
+            ivec3 offset;
+            offset[axes.x] = cell.x;
+            offset[axes.y] = cell.y;
+            offset[axes.z] =
+                int(floor(footprint.height - dot(vec2(geometric[axes.x], geometric[axes.y]), delta) / geometric[axes.z]));
+            uint slot = WorldFind(position, geometric, level, offset);
+            bool found;
+            vec3 tap = WorldEvaluate(slot, geometric, normal, false, found);
+            if (found)
+            {
+                vec2  r       = abs(delta);
+                vec2  tail    = 2.0 - r;
+                vec2  weight  = mix(tail * tail * tail, 4.0 + r * r * (3.0 * r - 6.0), lessThan(r, vec2(1.0)));
+                float samples = float(min(cacheResolved[slot * GI_CACHE_RECORDS].z, worldCells[slot].historyWeight));
+                // For nonnegative contributions, sum(w)/max(w) is a lower bound on the
+                // effective sample count sum(w)^2/sum(w^2). A rare bright path must not
+                // give a camera-visible cell the confidence of many comparable observations.
+                float peak = uintBitsToFloat(worldCells[slot].historyPeak);
+                float mean = dot(tap, vec3(.2126, .7152, .0722));
+                if (peak > 0.0)
+                {
+                    samples *= min(mean / peak, 1.0);
+                }
+                // Each cubic axis sums to six. Reserve one observation of prior
+                // irradiance so the first ray in an empty cell enters continuously.
+                float w  = weight.x * weight.y * samples / (36.0 * (1.0 + samples));
+                value   += w * vec4(tap, 1.0);
+            }
+        }
     }
     return value;
 }
@@ -158,26 +224,50 @@ vec3 WorldLookup(vec3     position,
                  vec3     normal,
                  bool     feedback,
                  vec2     selection,
+                 bool     includeDirect,
                  out bool found,
                  out bool usable,
                  out uint sampledSlot)
 {
     int  level  = WorldLevel(position);
     uint slot   = WorldFind(position, geometric, level, ivec3(0));
-    vec3 value  = WorldEvaluate(slot, geometric, normal, found);
+    vec3 value  = WorldEvaluate(slot, geometric, normal, includeDirect, found);
     sampledSlot = slot;
     usable      = found;
     if (found && feedback && giCache.grid.z > 0.0)
     {
-        value = WorldSurfaceIrradiance(position, geometric, normal, level, value, selection, sampledSlot);
+        WorldSurfaceFootprint footprint = WorldFootprint(position, geometric, level);
+        ivec2                 corner    = ivec2(lessThan(selection, abs(footprint.phase)));
+        value = WorldSurfaceTap(position, geometric, normal, level, footprint, value, corner, includeDirect, sampledSlot);
     }
     if (!found)
     {
         uint parent = WorldFind(position, geometric, level + 1, ivec3(0));
         sampledSlot = parent;
-        value       = WorldEvaluate(parent, geometric, normal, usable);
+        value       = WorldEvaluate(parent, geometric, normal, includeDirect, usable);
     }
     return value;
+}
+vec3 WorldLookup(vec3     position,
+                 vec3     geometric,
+                 vec3     normal,
+                 bool     feedback,
+                 vec2     selection,
+                 out bool found,
+                 out bool usable,
+                 out uint sampledSlot)
+{
+    return WorldLookup(position, geometric, normal, feedback, selection, true, found, usable, sampledSlot);
+}
+vec4 WorldLookupFilteredIndirect(vec3 position, vec3 geometric, vec3 normal)
+{
+    int level = WorldLevel(position);
+    vec4 field = WorldFilteredIrradiance(position, geometric, normal, level);
+    if (field.a < 1.0)
+    {
+        field += max(1.0 - field.a, 0.0) * WorldFilteredIrradiance(position, geometric, normal, level + 1);
+    }
+    return field;
 }
 vec3 WorldLookup(vec3 position, vec3 geometric, vec3 normal, bool feedback, vec2 selection, out bool found, out bool usable)
 {

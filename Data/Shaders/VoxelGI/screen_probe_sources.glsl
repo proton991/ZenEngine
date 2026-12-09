@@ -64,6 +64,50 @@ uint SourceCandidates(vec3 geometric)
     }
     return candidates;
 }
+#include "ray_optical_interface.glsl"
+
+// The analytic sky term integrates paths that preserve the proposal direction.
+// A slab may translate that connection. A curved dielectric generally bends
+// it away from the source, leaving that path to the probe transport estimator.
+vec3 ProbeSourceTransmittance(vec3 origin, vec3 direction)
+{
+    if (!kTraceMaterialLayers || !kTraceSolidMedia)
+    {
+        return HardwareRayTransmittance(origin, direction, 1e20);
+    }
+    vec3           initial = direction;
+    vec3           weight  = vec3(1);
+    vec3           result  = vec3(0);
+    RayMediumState media;
+    BeginRayMedia(media);
+    bool dispersive = false;
+    for (uint i = 0u; i <= kRayContinuationLimit; ++i)
+    {
+        HardwareRayHit hit = HardwareMaskedQuery(origin, direction, 1e20, true, ZEN_RAY_MASK_SHADOW_CASTER);
+        if (!hit.ray.hit)
+        {
+            result = RayDirectionPreserved(initial, direction) ? weight : vec3(0);
+            break;
+        }
+        float segment  = length(hit.ray.position - origin);
+        weight        *= RayMediumAttenuation(media.materials[media.depth], segment);
+        Material mat   = LoadRayHitMaterial(hit.material);
+        float    coverage;
+        vec3     transmission;
+        bool     continues = RayLayerContinuation(hit.ray.triangle, hit.barycentrics, mat, direction, coverage, transmission);
+        if (!continues)
+        {
+            break;
+        }
+        uint crossing  = RayLayerCrossing(continues, coverage, mat, hit.ray.triangle, direction);
+        vec3 optical   = crossing >= kRadianceEnter ? RayInterfaceNormal(hit.ray, direction) : hit.ray.normal;
+        bool reflected = AdvanceRayInterface(crossing, hit.material, optical, hit.ray.normal, transmission, segment, 1, media,
+                                             direction, weight, dispersive);
+        origin         = HybridTraceOrigin(hit.ray.position, reflected ? hit.ray.normal : -hit.ray.normal, 0.0);
+    }
+    return result;
+}
+
 // Packed RGB transmittance of each candidate source the receiver sees.
 uvec4 TraceSources(vec3 position, vec3 geometric, uint candidates)
 {
@@ -73,7 +117,7 @@ uvec4 TraceSources(vec3 position, vec3 geometric, uint candidates)
     {
         int source       = findLSB(candidates);
         candidates      &= candidates - 1u;
-        vec3 trans       = HardwareRayTransmittance(origin, sourceLights[2 * source].xyz, 1e20);
+        vec3 trans        = ProbeSourceTransmittance(origin, sourceLights[2 * source].xyz);
         visible[source]  = PackSourceTransmittance(trans);
     }
     return visible;

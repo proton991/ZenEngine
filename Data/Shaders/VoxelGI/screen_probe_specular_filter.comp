@@ -40,7 +40,7 @@ vec4 ProbeSpecularTexel(ScreenProbe probe, uint texel)
     uint  offset    = level == 0u ? 0u : 64u + (level - 1u) * 16u;
     uint  side      = level == 0u ? 8u : 4u;
     vec3  axis      = DecodeGBufferNormal((vec2((texel - offset) % side, (texel - offset) / side) + .5) / float(side));
-    float roughness = .25 * float(level + 1u);
+    float roughness = .4 + .2 * float(level);
     float alpha = roughness * roughness, alphaSquared = alpha * alpha;
     // Extend lower-hemisphere texels along the horizon so bilinear filtering is defined for grazing receivers.
     vec3  n       = probe.normal.xyz;
@@ -210,10 +210,11 @@ void main()
             cellAxes[pair]   = vec4(axis, upper ? 1.0 / ProbeOctDensity(axis) : 0.0);
         }
         barrier();
-        // The cells above the horizon are the sharpest level; the rest of the texels integrate them.
+        // Integrate every reflection level from the upper-hemisphere atlas cells so level 0
+        // supplies a GGX-convolved 8x8 reflection map at the probe handoff roughness (0.40).
         for (uint texel = lane; texel < ZEN_SCREEN_PROBE_SPECULAR_TEXELS; texel += 64u)
         {
-            vec4 result = texel < 64u && upper ? value : probe.position.w != 0.0 ? ProbeSpecularTexel(probe, texel) : vec4(0);
+            vec4 result = probe.position.w != 0.0 ? ProbeSpecularTexel(probe, texel) : vec4(0);
             filteredProbeSpecularData[index * ZEN_SCREEN_PROBE_SPECULAR_TEXELS + texel] =
                 uvec2(packHalf2x16(result.rg), packHalf2x16(result.ba));
         }

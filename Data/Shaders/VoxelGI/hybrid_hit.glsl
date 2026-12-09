@@ -1,3 +1,4 @@
+#include "../Common/gbuffer.glsl"
 #include "hybrid_sampling.glsl"
 #include "hybrid_provider.glsl"
 layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
@@ -48,7 +49,17 @@ void main()
                                               layerTransmittance);
     hitPayload.continuation = RayLayerCrossing(continues, layerCoverage, material, triangle, gl_WorldRayDirectionEXT);
     hitPayload.continuationTransmittance = layerTransmittance;
-    hitPayload.radiance                  = HardwareHitRadiance(hit, hitPayload.seed) * layerCoverage;
+#    ifdef NATIVE_GLOSSY_CACHE
+    if (hitPayload.continuation == 0u)
+    {
+        hitPayload.continuationTransmittance = vec3(0);
+    }
+#    endif
+    hitPayload.radiance = HardwareHitRadiance(hit, hitPayload.seed) * layerCoverage;
+    if (hitPayload.continuation >= kRadianceEnter)
+    {
+        hitPayload.reflectedLobe.x = packUnorm2x16(EncodeGBufferNormal(RayInterfaceNormal(hit, gl_WorldRayDirectionEXT)));
+    }
 #    ifdef HYBRID_COUNT_RAYS
     hitPayload.rays        = issuedHardwareRays;
     hitPayload.breakdown   = traceBreakdown;

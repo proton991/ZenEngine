@@ -1,3 +1,5 @@
+#ifndef ZEN_GLTF_BRDF_GLSL
+#define ZEN_GLTF_BRDF_GLSL
 // SPDX-License-Identifier: Apache-2.0
 // Source: KhronosGroup/glTF-Sample-Renderer, source/Renderer/shaders/brdf.glsl.
 // See Khronos-LICENSE.md. ZenEngine stabilizes the GGX denominator against
@@ -218,3 +220,4 @@ vec3 BRDF_specularSheen(vec3 sheenColor, float sheenRoughness, float NdotL, floa
     float sheenVisibility   = V_Sheen(NdotL, NdotV, sheenRoughness);
     return sheenColor * sheenDistribution * sheenVisibility;
 }
+#endif

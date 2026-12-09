@@ -34,9 +34,10 @@ vec4 ProbeSpecularLevel(uint index, vec2 uv, uint level)
     }
     return value;
 }
+const float kProbeSpecularMinRoughness = .4;
 vec4 ProbeSpecular(uint index, vec3 direction, float roughness)
 {
-    float level = clamp(roughness * 4.0 - 1.0, 0.0, 3.0);
+    float level = clamp((roughness - kProbeSpecularMinRoughness) * 5.0, 0.0, 3.0);
     vec2  uv    = EncodeGBufferNormal(direction);
     return mix(ProbeSpecularLevel(index, uv, uint(level)), ProbeSpecularLevel(index, uv, min(uint(level) + 1u, 3u)),
                fract(level));

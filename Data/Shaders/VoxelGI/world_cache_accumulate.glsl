@@ -61,7 +61,7 @@ uint WorldBeginSample(vec3 position, vec3 geometric, vec3 shadingNormal, out uin
             if (parent != kNoWorldCell)
             {
                 uint age                   = min(cacheResolved[parent * GI_CACHE_RECORDS].w, 255u);
-                worldCells[slot].parentAge = age;
+                worldCells[slot].historyWeight = age;
                 for (uint axis = 0u; axis < GI_CACHE_RECORDS && age != 0u; ++axis)
                 {
                     cacheAccumulation[slot * GI_CACHE_RECORDS + axis].w =
@@ -95,6 +95,11 @@ void WorldProjectRecords(uint slot, uint first, vec3 direction, vec3 value)
 // Indirect light arriving along `direction`: sky, or radiance leaving the next surface.
 void WorldProject(uint slot, vec3 direction, vec3 value)
 {
+    float energy = dot(value, vec3(.2126, .7152, .0722));
+    if (slot != kNoWorldCell && energy > 0.0 && !isinf(energy))
+    {
+        atomicMax(worldCells[slot].batchPeak, floatBitsToUint(energy));
+    }
     WorldProjectRecords(slot, 0u, direction, value);
 }
 // Direct light from a sampled scene light arriving along `direction`.

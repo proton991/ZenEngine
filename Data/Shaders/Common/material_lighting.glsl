@@ -1,7 +1,9 @@
 #ifndef ZEN_MATERIAL_LIGHTING_GLSL
 #define ZEN_MATERIAL_LIGHTING_GLSL
 const float M_PI = 3.141592653589793;
-float       sq(float value)
+#ifndef ZEN_GLSL_SQ
+#    define ZEN_GLSL_SQ
+float sq(float value)
 {
     return value * value;
 }
@@ -9,6 +11,7 @@ vec3 sq(vec3 value)
 {
     return value * value;
 }
+#endif
 #define MATERIAL_ANISOTROPY
 // Khronos glTF Sample Renderer, Apache-2.0; see Khronos-LICENSE.md.
 #include "gltf_brdf.glsl"
@@ -19,6 +22,8 @@ struct MaterialSurface
     vec4  baseColor;
     vec3  f0;
     vec3  f90;
+    vec3  dielectricF0;
+    vec3  dielectricF90;
     vec3  diffuse;
     vec3  emissive;
     vec3  sheenColor;
@@ -59,18 +64,23 @@ MaterialSurface ReadMaterialSurface(Material material)
     float dielectricF0   = infiniteIor ? 1.0 : sq((s.ior - 1.0) / (s.ior + 1.0));
     float specularWeight = material.clearcoatSheenSpecular.w * MaterialFeatureTexture(material, 0, inUV, inUV1).a;
     vec3  specularColor  = material.specularColorIor.rgb * MaterialFeatureTexture(material, 1, inUV, inUV1).rgb;
-    s.f0      = mix(min(vec3(dielectricF0) * specularColor, vec3(1.0)) * specularWeight, s.baseColor.rgb, s.metallic);
-    s.f90     = mix(infiniteIor ? min(specularColor, vec3(1.0)) * specularWeight : vec3(specularWeight), vec3(1.0), s.metallic);
+    s.dielectricF0       = min(vec3(dielectricF0) * specularColor, vec3(1.0)) * specularWeight;
+    s.dielectricF90      = infiniteIor ? min(specularColor, vec3(1.0)) * specularWeight : vec3(specularWeight);
+    s.f0                 = mix(s.dielectricF0, s.baseColor.rgb, s.metallic);
+    s.f90                = mix(s.dielectricF90, vec3(1.0), s.metallic);
     s.diffuse = s.baseColor.rgb * (1.0 - s.metallic);
     if (material.surfaceProperties.w > 0.5)
     {
-        s.baseColor    = material.diffuseFactor * inColor * MaterialFeatureTexture(material, 2, inUV, inUV1);
-        vec4 specGloss = MaterialFeatureTexture(material, 3, inUV, inUV1);
-        s.f0           = material.specularGlossiness.rgb * specGloss.rgb;
-        s.f90          = vec3(1.0);
-        s.metallic     = 0.0;
-        s.roughness    = clamp(1.0 - material.specularGlossiness.w * specGloss.a, 0.001, 1.0);
-        s.diffuse      = s.baseColor.rgb * (1.0 - max(max(s.f0.r, s.f0.g), s.f0.b));
+        s.baseColor = material.diffuseFactor * inColor * MaterialFeatureTexture(material, 2, inUV, inUV1);
+        vec4 specRough =
+            MaterialSpecularRoughness(material.specularGlossiness, MaterialFeatureTexture(material, 3, inUV, inUV1));
+        s.f0        = specRough.rgb;
+        s.f90       = vec3(1.0);
+        s.dielectricF0  = s.f0;
+        s.dielectricF90 = s.f90;
+        s.metallic  = 0.0;
+        s.roughness = specRough.a;
+        s.diffuse   = s.baseColor.rgb * (1.0 - max(max(s.f0.r, s.f0.g), s.f0.b));
     }
     s.emissive  = material.emissiveFactor.rgb
                 * MaterialSlotTexture(material, 4, material.emissiveTexIndex,
@@ -135,9 +145,8 @@ vec3 SurfaceFresnel(MaterialSurface s, float cosine)
 
 vec3 SurfaceIBLFresnel(MaterialSurface s, float nv, vec2 brdf)
 {
-    vec3  grazing   = min(s.f90, max(vec3(1.0 - s.roughness), s.f0));
-    vec3  reflected = s.f0 + (grazing - s.f0) * pow(1.0 - nv, 5.0);
-    vec3  single    = reflected * brdf.x + s.f90 * brdf.y;
+    // The LUT already integrates Schlick's grazing term in its second channel.
+    vec3  single    = s.f0 * brdf.x + s.f90 * brdf.y;
     float escaped   = max(1.0 - brdf.x - brdf.y, 0.0);
     vec3  average   = s.f0 + (s.f90 - s.f0) / 21.0;
     vec3  multiple  = escaped * single * average / max(vec3(1.0) - average * escaped, vec3(1e-6));
@@ -196,7 +205,45 @@ float SheenLayerScale(MaterialSurface s, float nv, float nl)
     return clamp(scale, 0.0, 1.0);
 }
 
-vec3 SurfaceDirect(MaterialSurface s, vec3 N, vec3 coatN, vec3 T, vec3 B, vec3 V, vec3 L)
+// Flux of s / (alpha^2 + |s|^2) through one oriented edge of a pixel in slope space.
+// Its divergence is twice pi times the normalized GGX slope density.
+float GGXSlopeEdge(vec2 start, vec2 edge, float alphaSquared)
+{
+    float lengthEdge = length(edge);
+    vec2  tangent    = edge / lengthEdge;
+    float distance   = dot(start, vec2(tangent.y, -tangent.x));
+    float radius     = sqrt(alphaSquared + distance * distance);
+    float t          = dot(start, tangent);
+    return (distance / radius) * atan(radius * lengthEdge, radius * radius + t * (t + lengthEdge));
+}
+
+float PixelGGXDistribution(vec3 N, vec3 T, vec3 B, vec3 H, float alpha)
+{
+    float nh            = dot(N, H);
+    vec3  projected     = H - N * nh;
+    float radiusSquared = alpha * alpha * nh * nh;
+    float denominator   = dot(projected, projected) + radiusSquared;
+    float distribution  = alpha * alpha / (M_PI * max(denominator * denominator, 1e-30));
+    // Differentiate in world space. A tangent seam can rotate the local coordinate
+    // frame across a pixel without changing an isotropic highlight.
+    vec3  worldDx = dFdx(projected), worldDy = dFdy(projected);
+    vec2  dx        = vec2(dot(T, worldDx), dot(B, worldDx));
+    vec2  dy        = vec2(dot(T, worldDy), dot(B, worldDy));
+    float area      = dx.x * dy.y - dx.y * dy.x;
+    float footprint = max(dot(dx, dx), dot(dy, dy));
+    // Across a narrow peak cos(theta) is constant to first order. The pixel then
+    // integrates a GGX density in the projected half-vector plane, with radius alpha*cos(theta).
+    if (nh > 0.0 && abs(area) > 1e-5 * footprint && footprint > 0.01 * denominator)
+    {
+        vec2  p      = vec2(dot(T, projected), dot(B, projected)) - 0.5 * (dx + dy);
+        float flux   = GGXSlopeEdge(p, dx, radiusSquared) + GGXSlopeEdge(p + dx, dy, radiusSquared)
+                     + GGXSlopeEdge(p + dx + dy, -dx, radiusSquared) + GGXSlopeEdge(p + dy, -dy, radiusSquared);
+        distribution = max(flux / (2.0 * M_PI * area), 0.0) / (nh * nh);
+    }
+    return distribution;
+}
+
+vec3 SurfaceDirect(MaterialSurface s, vec3 N, vec3 coatN, vec3 T, vec3 B, vec3 V, vec3 L, float directEss, float distribution)
 {
     vec3  H     = SafeNormalize(V + L, N);
     float nl    = max(dot(N, L), 0.0);
@@ -205,10 +252,13 @@ vec3 SurfaceDirect(MaterialSurface s, vec3 N, vec3 coatN, vec3 T, vec3 B, vec3 V
     float vh    = max(dot(V, H), 0.0);
     vec3  F     = SurfaceFresnel(s, vh);
     float alpha = s.roughness * s.roughness;
-    vec3  brdf  = s.anisotropy > 0.0 ? BRDF_specularGGXAnisotropy(alpha, s.anisotropy, N, V, L, H, T, B)
-                                     : BRDF_specularGGX(alpha, nl, nv, nh);
-    vec3  reflection =
-        nl * (F * brdf + (vec3(1.0) - F) * s.diffuse / M_PI * (1.0 - s.transmission) * (1.0 - s.diffuseTransmission));
+    vec3  brdf           = s.anisotropy > 0.0 ? BRDF_specularGGXAnisotropy(alpha, s.anisotropy, N, V, L, H, T, B)
+                                              : vec3(V_GGX(nl, nv, alpha) * distribution);
+    vec3  specEnergyComp = vec3(1.0) + s.f0 * ((1.0 - directEss) / max(directEss, 0.12));
+    vec3  diffuseF       = s.iridescence > 0.0 ? F : F_Schlick(s.dielectricF0, s.dielectricF90, vh);
+    vec3  reflection = nl
+                     * (F * brdf * specEnergyComp
+                        + (vec3(1.0) - diffuseF) * s.diffuse / M_PI * (1.0 - s.transmission) * (1.0 - s.diffuseTransmission));
     if (s.retroreflection > 0.0)
     {
         vec3 retroV    = reflect(-V, N);
@@ -218,7 +268,7 @@ vec3 SurfaceDirect(MaterialSurface s, vec3 N, vec3 coatN, vec3 T, vec3 B, vec3 V
                                             : BRDF_specularGGX(alpha, nl, nv, max(dot(N, retroH), 0.0));
         vec3 retroReflection =
             nl
-            * (retroF * retroBRDF
+            * (retroF * retroBRDF * specEnergyComp
                + (vec3(1.0) - retroF) * s.diffuse / M_PI * (1.0 - s.transmission) * (1.0 - s.diffuseTransmission));
         reflection = mix(reflection, retroReflection, s.retroreflection);
     }
@@ -247,12 +297,13 @@ vec3 SurfaceDirect(MaterialSurface s, vec3 N, vec3 coatN, vec3 T, vec3 B, vec3 V
     }
     if (s.clearcoat > 0.0)
     {
-        float coatNL = max(dot(coatN, L), 0.0);
-        float coatNV = max(dot(coatN, V), 1e-5);
-        vec3  coatF  = F_Schlick(vec3(0.04), coatNV);
+        float coatNL    = max(dot(coatN, L), 0.0);
+        float coatNV    = max(dot(coatN, V), 1e-5);
+        vec3  coatBaseF = F_Schlick(vec3(0.04), coatNV);
+        vec3  coatSpecF = F_Schlick(vec3(0.04), vh);
         reflection =
-            reflection * (vec3(1.0) - s.clearcoat * coatF)
-            + s.clearcoat * coatNL * coatF
+            reflection * (vec3(1.0) - s.clearcoat * coatBaseF)
+            + s.clearcoat * coatNL * coatSpecF
                   * BRDF_specularGGX(s.clearcoatRoughness * s.clearcoatRoughness, coatNL, coatNV, max(dot(coatN, H), 0.0));
     }
     return reflection;

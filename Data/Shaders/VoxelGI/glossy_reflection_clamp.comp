@@ -12,14 +12,18 @@ void main()
     }
     uint           i     = GlossyIndex(p);
     GIDenoiseGuide guide = GlossyHistoryGuide(glossyCurrent[i]);
-    if (!GlossyReceiver(guide) || guide.roughness < glossy.control.w)
+    float          aniso = GlossyHistoryAnisotropy(glossyCurrent[i]);
+    if (!GlossyReceiver(guide, aniso) || (aniso <= 0.0 && guide.roughness < glossy.control.w))
     {
         return;
     }
-    bool stationary = (glossy.extent.z & 3u) == 1u && hybrid.resolution.w != 0u;
-    vec4 lo = glossyCurrent[i].fast, hi = lo;
-    vec4 neighborHi    = vec4(0);
-    uint neighborCount = 0u;
+    bool  stationary    = (glossy.extent.z & 3u) == 1u && hybrid.resolution.w != 0u;
+    float planeLimit    = DenoisePlaneLimit(guide.position);
+    vec3  centerLobe    = reflect(-DenoiseView(guide.position), guide.normal);
+    vec4  lo            = glossyCurrent[i].fast;
+    vec4  hi            = lo;
+    vec4  neighborHi    = vec4(0);
+    uint  neighborCount = 0u;
     for (int y = -1; y <= 1; ++y)
     {
         for (int x = -1; x <= 1; ++x)
@@ -27,10 +31,10 @@ void main()
             ivec2 q = p + ivec2(x, y);
             if (GlossyInView(q))
             {
-                uint           j        = GlossyIndex(q);
-                GIDenoiseGuide adjacent = GlossyHistoryGuide(glossyCurrent[j]);
-                if ((guide.roughness < glossy.control.w) == (adjacent.roughness < glossy.control.w)
-                    && DenoiseSurfaceWeight(guide, adjacent) * DenoiseLobeWeight(guide, adjacent) > .5)
+                uint           j          = GlossyIndex(q);
+                GIDenoiseGuide adjacent   = GlossyHistoryGuide(glossyCurrent[j]);
+                float          adjAniso   = GlossyHistoryAnisotropy(glossyCurrent[j]);
+                if (GlossyRoughSurfaceWeight(guide, aniso, adjacent, adjAniso, centerLobe, planeLimit, 0.35) > .25)
                 {
                     vec4 sampleFast = glossyCurrent[j].fast;
                     lo              = min(lo, sampleFast);
@@ -63,12 +67,14 @@ void main()
     }
     if (neighborCount >= 3u && (!stationary || age < kGlossyHistoryFrames))
     {
-        float ceiling  = mix(4.0, 1.5, smoothstep(glossy.control.w, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), guide.roughness));
+        float effRough = GlossyEffectiveRoughness(guide.roughness, aniso);
+        float ceiling  = mix(4.0, 1.5, smoothstep(glossy.control.w, glossy.control.z, effRough));
         float maxLuma  = max(GlossyLuma(neighborHi.rgb) * ceiling + .05, .05);
         float slowLuma = GlossyLuma(slow.rgb);
         if (slowLuma > maxLuma)
         {
-            // A stationary highlight can stay brighter than every neighbor. Let its observations mature.
+            // Suppress lone single-texel fireflies whose neighbors are all dark; real multi-texel highlights
+            // see bright neighboring fast history.
             slow.rgb *= maxLuma / slowLuma;
             if (!stationary)
             {

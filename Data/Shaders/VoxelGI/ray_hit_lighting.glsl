@@ -32,18 +32,6 @@ vec4 RayHitTexture(HybridRayResult hit, int textureIndex, int set, TextureTransf
 // stage 4). Reflection hits and every other ray-hit shader keep it.
 bool hitSkipsNormalMap = false;
 #    endif
-// The interpolated vertex normal on the side of the geometric hit normal.
-vec3 RayHitVertexNormal(HybridRayResult hit, vec3 weights, out bool flipped)
-{
-    Vertex   a    = LoadRayHitVertex(indices[hit.triangle.x]);
-    Vertex   b    = LoadRayHitVertex(indices[hit.triangle.x + 1u]);
-    Vertex   c    = LoadRayHitVertex(indices[hit.triangle.x + 2u]);
-    NodeData node = nodesData[hit.triangle.y];
-    vec3 normal   = mat3(node.normalMatrix) * (a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z);
-    normal        = dot(normal, normal) > 1e-12 ? normalize(normal) : hit.normal;
-    flipped       = dot(normal, hit.normal) < 0.0;
-    return flipped ? -normal : normal;
-}
 vec3 RayHitNormal(HybridRayResult hit, Material material, vec3 weights)
 {
     bool flipped;
@@ -105,7 +93,7 @@ vec3 RayHitNormal(HybridRayResult hit, Material material, vec3 weights)
 
 // Decode reflection lobes from all supported material extensions (consistent across default MaterialBuffer
 // and --hybrid-hit-stream via LoadRayHitMaterial).
-vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission, out vec4 f0Roughness)
+vec3 RayHitReflectance(HybridRayResult hit, Material material, float cosTheta1, out vec3 emission, out vec4 f0Roughness)
 {
     uvec3 vertexIndices = RayVertexIndices(hit.triangle);
     vec3  weights       = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
@@ -158,8 +146,9 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
                              .rgb;
         vec4 specGloss = RayHitTexture(hit, int(specular.properties.x), int(specular.properties.y), specular.transform,
                                        material.textureSampling.xy);
-        f0             = clamp(material.specularGlossiness.rgb * specGloss.rgb, vec3(0.0), vec3(1.0));
-        roughness      = clamp(1.0 - material.specularGlossiness.w * specGloss.a, 0.04, 1.0);
+        vec4 specRough = MaterialSpecularRoughness(material.specularGlossiness, specGloss);
+        f0             = specRough.rgb;
+        roughness      = max(specRough.a, 0.04);
     }
     else
     {
@@ -181,10 +170,11 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
         f0            = mix(baseF0, clamp(albedo, vec3(0.0), vec3(1.0)), metal);
     }
 
+    bool frontFace = material.materialProperties.z > 0.5 || dot(RayGeometricNormal(hit.triangle), hit.normal) >= 0.0;
     // KHR_materials_unlit: self-illuminated base color with zero diffuse/specular reflection.
     if (material.materialProperties.y > 0.5)
     {
-        emission    = albedo;
+        emission    = frontFace ? albedo : vec3(0.0);
         f0Roughness = vec4(0.0, 0.0, 0.0, 1.0);
         return vec3(0.0);
     }
@@ -203,18 +193,19 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
         ao              = mix(1.0, occSample, material.materialProperties.x);
     }
 
-    // KHR_materials_iridescence: approximate thin-film spectral shift at normal incidence.
+    // KHR_materials_iridescence: lightweight thin-film spectral interference for secondary ray hits.
     if (material.volumeIridescence.z > 0.0)
     {
         float iridFactor = material.volumeIridescence.z;
         float iridIor    = max(material.volumeIridescence.w, 1.0);
-
         float thickness  = mix(material.iridescenceAnisotropy.x, material.iridescenceAnisotropy.y, tWeight);
         if (iridFactor > 0.0 && thickness > 0.0)
         {
-            float opd   = 2.0 * iridIor * thickness;
-            vec3  phase = 2.0 * 3.14159265 * opd / vec3(650.0, 530.0, 460.0);
-            float r12   = ((iridIor - 1.0) / (iridIor + 1.0)) * ((iridIor - 1.0) / (iridIor + 1.0));
+            float sinTheta2Sq = (1.0 - cosTheta1 * cosTheta1) / (iridIor * iridIor);
+            float cosTheta2   = sqrt(max(1.0 - sinTheta2Sq, 0.0));
+            float opd         = 2.0 * iridIor * thickness * cosTheta2;
+            vec3  phase       = 2.0 * HYBRID_PI * opd / vec3(650.0, 530.0, 460.0);
+            float r12         = ((iridIor - 1.0) / (iridIor + 1.0)) * ((iridIor - 1.0) / (iridIor + 1.0));
             vec3 iridF0 = clamp(vec3(r12) + (1.0 - r12) * (0.5 + 0.5 * cos(phase)) * max(f0, vec3(0.08)), vec3(0.0), vec3(1.0));
             f0          = mix(f0, iridF0, iridFactor);
         }
@@ -224,7 +215,7 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
                                                            : albedo * (vec3(1.0) - f0) * (1.0 - metal);
     reflectance      *= (1.0 - transmission) * (1.0 - diffTrans) * ao;
 
-    // KHR_materials_sheen: energy-conserving grazing velvet reflectance.
+    // KHR_materials_sheen: energy-conserving Charlie hemispherical reflectance (Estevez & Kulla 2017).
     if (any(greaterThan(material.sheenColorTransmission.rgb, vec3(0.0))))
     {
         vec3  sheenCol = material.sheenColorTransmission.rgb;
@@ -232,7 +223,7 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
         if (sheenMax > 0.0)
         {
             float sheenRough  = clamp(material.clearcoatSheenSpecular.z, 0.04, 1.0);
-            float sheenAlbedo = clamp(0.15 + 0.35 * sheenRough, 0.0, 0.5);
+            float sheenAlbedo = clamp(0.30 * sheenRough * (0.75 + 0.25 * sheenRough), 0.0, 0.30);
             reflectance       = reflectance * (1.0 - sheenMax * sheenAlbedo) + sheenCol * (sheenAlbedo * ao);
         }
     }
@@ -265,7 +256,8 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
 
     f0Roughness = vec4(f0, roughness);
     emission    = vec3(0.0);
-    if (gi.lighting.z != 0.0 && any(notEqual(material.emissiveFactor.rgb, vec3(0.0))))
+    if (gi.lighting.z != 0.0 && any(notEqual(material.emissiveFactor.rgb, vec3(0.0)))
+        && (material.materialProperties.z > 0.5 || dot(RayGeometricNormal(hit.triangle), hit.normal) >= 0.0))
     {
         emission = material.emissiveFactor.rgb * gi.lighting.z * coatAttenuation
                  * RayHitTexture(hit, material.emissiveTexIndex, material.emissiveTexSet, material.textureTransforms[4],
@@ -273,6 +265,11 @@ vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission
                        .rgb;
     }
     return reflectance;
+}
+
+vec3 RayHitReflectance(HybridRayResult hit, Material material, out vec3 emission, out vec4 f0Roughness)
+{
+    return RayHitReflectance(hit, material, 1.0, emission, f0Roughness);
 }
 
 // Diffuse-transmission weight (KHR_materials_diffuse_transmission + volume attenuation + volume scatter).
@@ -344,19 +341,30 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     else
     {
         vec4 f0Roughness;
-        reflectance = RayHitReflectance(hit, material, emission, f0Roughness);
-        normal      = RayHitNormal(hit, material, weights);
+        normal = RayHitNormal(hit, material, weights);
+#            ifdef HYBRID_CLOSEST_HIT
+        float cosTheta1 = clamp(dot(normal, -gl_WorldRayDirectionEXT), 0.0, 1.0);
+#            else
+        float cosTheta1 = 1.0;
+#            endif
+        reflectance = RayHitReflectance(hit, material, cosTheta1, emission, f0Roughness);
         cacheNormal = vec4(normal, 1.0);
     }
 #        else
     vec4 f0Roughness;
-    vec3 reflectance = RayHitReflectance(hit, material, emission, f0Roughness);
-    vec3 normal      = RayHitNormal(hit, material, weights);
+    vec3 normal = RayHitNormal(hit, material, weights);
+#            ifdef HYBRID_CLOSEST_HIT
+    float cosTheta1 = clamp(dot(normal, -gl_WorldRayDirectionEXT), 0.0, 1.0);
+#            else
+    float cosTheta1 = 1.0;
+#            endif
+    vec3 reflectance = RayHitReflectance(hit, material, cosTheta1, emission, f0Roughness);
 #            ifdef NATIVE_GLOSSY_CACHE
-    if ((hitPayload.skipNormalMap & (kGlossyDirectCone | kGlossySampledRough)) == kGlossyDirectCone)
+    if ((hitPayload.skipNormalMap & (kGlossyDirectCone | kGlossySampledRough | kGlossyMirrorEndpoint)) == kGlossyDirectCone)
     {
-        return any(greaterThan(f0Roughness.rgb, vec3(0))) ? SampledHitLights(hit, normal, seed, true, vec3(0), f0Roughness)
-                                                          : vec3(0);
+        return any(greaterThan(f0Roughness.rgb, vec3(0)))
+                 ? SampledHitLights(hit, normal, seed, true, vec3(0), f0Roughness, vec3(0))
+                 : vec3(0);
     }
 #            endif
 #        endif
@@ -369,32 +377,73 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
 #        if defined(NATIVE_WORLD_CACHE)
 #            if defined(NATIVE_GLOSSY_CACHE)
     bool mirror = (hitPayload.skipNormalMap & kGlossyMirrorEndpoint) != 0u;
+#            endif
+    bool worldFound, worldUsable;
+#            ifdef NATIVE_WORLD_CACHE_PIXEL
+    diffuse                   = WorldLookup(hit.position, hit.normal, cacheNormal.xyz, worldFound, worldUsable) * cacheNormal.w;
+    hitPayload.skipNormalMap |= worldUsable ? HYBRID_HIT_HAS_WORLD_ESTIMATE : 0u;
+    if (!worldUsable)
+    {
+        diffuse = WorldMissDiffuse(hit, normal, seed);
+    }
+    if ((hitPayload.skipNormalMap & 7u) == 3u)
+    {
+        WorldCountProbe(seed, hit.position, hit.normal, worldFound, worldUsable);
+    }
+#            elif defined(NATIVE_GLOSSY_CACHE)
+    vec3 glossyIrradiance = vec3(0), directIrradiance = vec3(0);
     if (!mirror)
     {
-#            endif
-        bool worldFound, worldUsable;
-#            ifdef NATIVE_WORLD_CACHE_PIXEL
-        diffuse = WorldLookup(hit.position, hit.normal, cacheNormal.xyz, worldFound, worldUsable) * cacheNormal.w;
-        hitPayload.skipNormalMap |= worldUsable ? HYBRID_HIT_HAS_WORLD_ESTIMATE : 0u;
-#            else
-    diffuse = WorldLookup(hit.position, hit.normal, normal, (hitPayload.skipNormalMap & 16u) != 0u,
-                          WorldFeedbackSelection(seed), worldFound, worldUsable);
-#            endif
-#            if defined(NATIVE_CACHE_MISS_TRANSPORT) || defined(NATIVE_WORLD_CACHE_PIXEL) || defined(NATIVE_GLOSSY_CACHE)
-        if (!worldUsable)
+        bool separateDirect = (hitPayload.skipNormalMap & (kGlossySampleLocalLights | kGlossyDirectCone)) != 0u;
+        bool localResponse  = separateDirect && worldCache.lightCount.x != 0u && any(greaterThan(f0Roughness.rgb, vec3(0)));
+        bool includeDirect  = !separateDirect || localResponse || any(greaterThan(reflectance, vec3(0)));
+        uint worldSampledSlot;
+        glossyIrradiance = WorldLookup(hit.position, hit.normal, normal, (hitPayload.skipNormalMap & 16u) != 0u,
+                                       WorldFeedbackSelection(seed), includeDirect, worldFound, worldUsable, worldSampledSlot);
+        if (includeDirect)
         {
-            diffuse = WorldMissDiffuse(hit, normal, seed);
+            diffuse = worldUsable ? glossyIrradiance : WorldMissDiffuse(hit, normal, seed);
+            bool found;
+            glossyIrradiance = separateDirect ? WorldEvaluate(worldSampledSlot, hit.normal, normal, false, found) : diffuse;
+            if (localResponse)
+            {
+                directIrradiance = diffuse;
+                if (worldUsable)
+                {
+                    directIrradiance = WorldEvaluateRecords(worldSampledSlot, hit.normal, normal, WORLD_DIRECT_RECORD,
+                                                            WORLD_DIRECT_RECORD, found);
+                    if (!found)
+                    {
+                        directIrradiance = WorldMissDiffuse(hit, normal, seed);
+                    }
+                }
+            }
         }
-#            endif
         if ((hitPayload.skipNormalMap & 7u) == 3u)
         {
             WorldCountProbe(seed, hit.position, hit.normal, worldFound, worldUsable);
         }
-#            if defined(NATIVE_GLOSSY_CACHE)
     }
-    bool returnLobe           = (hitPayload.skipNormalMap & kGlossyReturnLobe) != 0u && hitPayload.continuation == 0u;
-    hitPayload.reflectedLobe  = uvec2(0);
-    radiance += GlossyHitLighting(hit, normal, seed, mirror ? reflectance : vec3(0), f0Roughness, returnLobe, diffuse);
+#            else
+    diffuse = WorldLookup(hit.position, hit.normal, normal, (hitPayload.skipNormalMap & 16u) != 0u,
+                          WorldFeedbackSelection(seed), worldFound, worldUsable);
+#                if defined(NATIVE_CACHE_MISS_TRANSPORT)
+    if (!worldUsable)
+    {
+        diffuse = WorldMissDiffuse(hit, normal, seed);
+    }
+#                endif
+    if ((hitPayload.skipNormalMap & 7u) == 3u)
+    {
+        WorldCountProbe(seed, hit.position, hit.normal, worldFound, worldUsable);
+    }
+#            endif
+#            if defined(NATIVE_GLOSSY_CACHE)
+    bool returnLobe          = (hitPayload.skipNormalMap & kGlossyReturnLobe) != 0u && material.surfaceProperties.y != 2.0
+                            && hitPayload.continuation == 0u;
+    hitPayload.reflectedLobe = uvec2(0);
+    radiance += GlossyHitLighting(hit, normal, seed, mirror ? reflectance : vec3(0), f0Roughness, returnLobe, glossyIrradiance,
+                                  directIrradiance);
 #            endif
 #        else
     diffuse = SampledHitDiffuse(hit, normal, seed, true);
@@ -406,7 +455,7 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
         HybridRayResult backHit = hit;
         backHit.normal          = -hit.normal;
 #        ifdef NATIVE_GLOSSY_CACHE
-        vec3 backDiffuse = mirror ? GlossyHitLighting(backHit, -normal, seed, vec3(1), vec4(0), false, vec3(0))
+        vec3 backDiffuse = mirror ? GlossyHitLighting(backHit, -normal, seed, vec3(1), vec4(0), false, vec3(0), vec3(0))
                                   : SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true);
 #        else
         vec3 backDiffuse = SampledHitDiffuse(backHit, -normal, seed ^ 0x51a7c3u, true);

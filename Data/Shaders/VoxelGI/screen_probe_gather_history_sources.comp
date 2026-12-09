@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define SCREEN_PROBE_GATHER_SOURCES
+#define SCREEN_PROBE_REFLECTION_HISTORY
+#include "screen_probe_gather.glsl"

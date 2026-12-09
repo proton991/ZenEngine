@@ -7,7 +7,8 @@
 layout(location = 0) in vec2 vTexCoords;
 layout(location = 0) out vec2 fColor;
 
-const float PI           = 3.14159265359;
+const float M_PI = 3.14159265359;
+#include "../Common/gltf_brdf.glsl"
 const uint  SAMPLE_COUNT = 2048u;
 // ----------------------------------------------------------------------------
 // http://holger.dammertz.org/stuff/notes_HammersleyOnHemisphere.html
@@ -31,7 +32,7 @@ vec3 ImportanceSampleGGX(vec2 Xi, vec3 N, float roughness)
 {
     float a        = roughness * roughness;
 
-    float phi      = 2.0 * PI * Xi.x;
+    float phi      = 2.0 * M_PI * Xi.x;
     float cosTheta = sqrt((1.0 - Xi.y) / (1.0 + (a * a - 1.0) * Xi.y));
     float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
 
@@ -48,28 +49,6 @@ vec3 ImportanceSampleGGX(vec2 Xi, vec3 N, float roughness)
 
     vec3 sampleVec = tangent * H.x + bitangent * H.y + N * H.z;
     return normalize(sampleVec);
-}
-// ----------------------------------------------------------------------------
-float GeometrySchlickGGX(float NdotV, float roughness)
-{
-    // note that we use a different k for IBL
-    float a     = roughness;
-    float k     = (a * a) / 2.0;
-
-    float nom   = NdotV;
-    float denom = NdotV * (1.0 - k) + k;
-
-    return nom / denom;
-}
-// ----------------------------------------------------------------------------
-float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
-{
-    float NdotV = max(dot(N, V), 0.0);
-    float NdotL = max(dot(N, L), 0.0);
-    float ggx2  = GeometrySchlickGGX(NdotV, roughness);
-    float ggx1  = GeometrySchlickGGX(NdotL, roughness);
-
-    return ggx1 * ggx2;
 }
 // ----------------------------------------------------------------------------
 vec2 IntegrateBRDF(float NdotV, float roughness)
@@ -98,8 +77,8 @@ vec2 IntegrateBRDF(float NdotV, float roughness)
 
         if (NdotL > 0.0)
         {
-            float G      = GeometrySmith(N, V, L, roughness);
-            float G_Vis  = (G * VdotH) / (NdotH * NdotV);
+            // Integrate the same height-correlated GGX visibility used for punctual lights.
+            float G_Vis   = 4.0 * NdotL * V_GGX(NdotL, NdotV, roughness * roughness) * VdotH / NdotH;
             float Fc     = pow(1.0 - VdotH, 5.0);
 
             A           += (1.0 - Fc) * G_Vis;
