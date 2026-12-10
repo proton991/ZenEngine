@@ -68,30 +68,33 @@ public:
     }
 
 private:
-    static constexpr uint32_t kPixelGuideBytes      = 3u * sizeof(uint32_t);
+    static constexpr uint32_t kPixelGuideBytes      = 4u * sizeof(uint32_t);
     static constexpr uint32_t kPixelReflectionBytes = 4u * sizeof(uint32_t);
     static_assert(ZEN_SCREEN_PROBE_HISTORY_FRAMES % 2u == 0u);
     // Both history sides, including directional radiance when reflections are enabled.
     uint64_t GetPixelHistoryBytes() const
     {
         const uint64_t perPixel =
-            2u * 8u + kPixelGuideBytes + (m_pixelHistory[0].reflection != nullptr ? kPixelReflectionBytes : 0u);
+            2u * 8u + kPixelGuideBytes + (m_pixelHistory[0].reflectionColor != nullptr ? kPixelReflectionBytes : 0u);
         return m_pixelHistory[0].guide != nullptr ? uint64_t(m_extent.x) * m_extent.y * 2u * perPixel : 0u;
     }
     struct PixelHistorySide
     {
         RHITexture* diffuse[2]{};
-        RHIBuffer*  guide{nullptr};
-        RHIBuffer*  reflection{nullptr};
+        RHITexture* guide{nullptr};
+        RHITexture* reflectionColor{nullptr};
+        RHITexture* reflectionMeta{nullptr};
     };
-    bool AllocatePixelHistory(glm::uvec2 extent, uint32_t guideBytes, bool useSpecular);
+    bool AllocatePixelHistory(glm::uvec2 extent, bool useSpecular);
     void DestroyPixelHistory();
     void RecordPixelHistory(VoxelGIRenderer&           voxelGI,
                             RenderScene&               scene,
                             const HybridGIUniformData& receiver,
                             RHISampler*                sampler,
-                            RDGBuffer                  filtered,
-                            bool                       reset);
+                            bool                       reset,
+                            RDGBuffer                  specTileArgs,
+                            RDGBuffer                  specRoughTiles,
+                            RDGBuffer                  specGlossyTiles);
     void RecordClear(RenderGraph& graph) const;
     // probes is the content guarantee of this frame's probe records, for a pass that writes all of them.
     void               Bind(RDGPassDescBase&           pass,
@@ -109,31 +112,42 @@ private:
                                  RenderScene&               scene,
                                  const WorldRadianceCache&  cache,
                                  const HybridGIUniformData& receiver,
-                                 RHISampler*                sampler) const;
+                                 RHISampler*                sampler,
+                                 bool                       occluders    = false,
+                                 bool                       bindConeEnv  = true) const;
     void               AddTracePass(RDGRayTracingPassDesc&& pass, uint32_t width, uint32_t height) const;
-    void               RecordSources(RDGComputePassDesc&        gather,
-                                     VoxelGIRenderer&           voxelGI,
+    void               RecordSources(VoxelGIRenderer&           voxelGI,
                                      RenderScene&               scene,
                                      const HybridGIUniformData& receiver,
-                                     RHISampler*                sampler,
-                                     bool                       bindGather);
-    RDGComputePassDesc BeginGather(VoxelGIRenderer&           voxelGI,
-                                   RenderScene&               scene,
-                                   const HybridGIUniformData& receiver,
-                                   RHISampler*                sampler);
-    void               FinishGather(RDGComputePassDesc&& gather);
+                                     RHISampler*                sampler);
+    void               RecordDiffuseGather(VoxelGIRenderer&           voxelGI,
+                                           RenderScene&               scene,
+                                           const HybridGIUniformData& receiver,
+                                           RHISampler*                sampler,
+                                           RDGBuffer                  filtered);
+    void               RecordSpecularGather(VoxelGIRenderer&           voxelGI,
+                                            RenderScene&               scene,
+                                            const HybridGIUniformData& receiver,
+                                            RHISampler*                sampler,
+                                            RDGBuffer                  filteredSpecular,
+                                            RDGBuffer                  specTileArgs,
+                                            RDGBuffer                  specRoughTiles,
+                                            RDGBuffer                  specGlossyTiles);
     RDGTexture         CreateSignalImage(RDGResourceManager& resources, const char* name) const;
     RenderDevice*      m_device;
     GlossyReflections  m_glossy;
+    RHISampler*        m_linearSampler{nullptr};
     bool               m_useSpecular = false;
     RHIBuffer*         m_probes[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     RHIBuffer*         m_lighting[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     RHIBuffer*         m_specular[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     RHIBuffer*         m_cdf[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
+    RHIBuffer*         m_activeProbeReset{nullptr};
     Vec4 m_environmentHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{}, m_orientationHistory[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     Mat4 m_projectionViews[ZEN_SCREEN_PROBE_HISTORY_FRAMES]{};
     PixelHistorySide m_pixelHistory[2];
     RDGTexture       m_gatheredDiffuse[2];
+    RDGTexture       m_gatheredNoise;
     RDGTexture       m_output[3];
     glm::uvec2       m_extent{0};
     uint32_t         m_current{0};

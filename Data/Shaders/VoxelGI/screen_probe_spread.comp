@@ -38,7 +38,7 @@ void main()
                 for (int x = -kProbeSpreadReach; x <= kProbeSpreadReach; ++x)
                 {
                     uint other = x != 0 || y != 0 ? ProbeSpreadNeighbor(index, ivec2(x, y)) : 0xffffffffu;
-                    if (other != 0xffffffffu)
+                    if (other != 0xffffffffu && probes[other].position.w != 0.0)
                     {
                         float outgoing = clippedProbeLighting[other * (stride + 1u) + stride].x;
                         if (outgoing > 0.0)
@@ -58,6 +58,8 @@ void main()
             }
             if (receiving)
             {
+                received[3].w = 0.0;
+                received[7].w = 0.0;
                 for (uint item = 0u; item < stride; ++item)
                 {
                     filteredProbeLighting[index * stride + item] += received[item];
@@ -75,7 +77,10 @@ void main()
                     }
                     receivedLuma[signal] = HybridLuminance(abs(irradiance));
                 }
-                filteredProbeLighting[ProbeGatherStatisticsAddress(index)].xy += receivedLuma * receivedLuma;
+                vec2 oldStd = unpackHalf2x16(floatBitsToUint(filteredProbeLighting[index * stride + 3u].w));
+                vec2 newStd = sqrt(oldStd * oldStd + receivedLuma * receivedLuma);
+                filteredProbeLighting[index * stride + 3u].w =
+                    uintBitsToFloat(packHalf2x16(min(newStd, vec2(65504.0))));
             }
         }
     }

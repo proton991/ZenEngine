@@ -10,10 +10,15 @@ struct PackedProbeHistoryGuide
     uint normals;
     uint identity;
 };
-layout(std430, set = 1, binding = 140) readonly buffer PreviousScreenProbeHistoryGuide
+// Stored as a single 2D block-linear RGBA32UI texture (x=depthBits, y=packedNormals, z=identity)
+// so 12-tap cubic reprojection issues 1 hardware-tiled texture fetch per tap instead of 2.
+layout(set = 1, binding = 140) uniform usampler2D previousGuide;
+
+PackedProbeHistoryGuide LoadPreviousHistoryGuide(ivec2 p)
 {
-    PackedProbeHistoryGuide previousGuides[];
-};
+    uvec3 g = texelFetch(previousGuide, p, 0).xyz;
+    return PackedProbeHistoryGuide(g.x, g.y, g.z);
+}
 
 // Verify the motion vector as well as the camera projection so sliding objects reject stale lighting.
 bool ReprojectProbePixel(ivec2 pixel, vec3 position, ivec2 extent, out vec2 previousPixel)

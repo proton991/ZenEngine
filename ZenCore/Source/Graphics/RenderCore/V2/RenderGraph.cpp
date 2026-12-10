@@ -3210,8 +3210,8 @@ bool RenderGraph::DeclareBufferAccessForPass(const RDGPassNode*                 
                                              RDGResource                           value)
 {
     bool result{};
-    if (Check(resource != nullptr && resource->type == RDGResourceType::eBuffer, RDGErrorCode::eBinding,
-              "Invalid buffer access"))
+    if (CheckFormat(resource != nullptr && resource->type == RDGResourceType::eBuffer, RDGErrorCode::eBinding,
+                    "Pass '{}' declares an invalid buffer access", node->tag.CStr()))
     {
         const uint32_t required = uint32_t(int64_t(usage));
         if (Check(required != 0 && (required & ~kRHIBufferAccessUsageMask) == 0, RDGErrorCode::eBinding,
@@ -4474,13 +4474,14 @@ void RenderGraph::OrderNodesForQueues(const HeapVector<HeapVector<uint32_t>>& ad
 {
     struct QueuePath
     {
-        bool compute{false};
-        bool feedsCompute{false};
-        bool afterCompute{false};
+        bool     compute{false};
+        bool     feedsCompute{false};
+        bool     afterCompute{false};
+        uint32_t earliestJoin{UINT32_MAX};
 
         uint32_t Category() const
         {
-            return (feedsCompute && !afterCompute ? 0u : 4u) | (compute ? 2u : 0u) | (afterCompute ? 1u : 0u);
+            return compute ? 2u : ((feedsCompute && !afterCompute ? 0u : 4u) | (afterCompute ? 1u : 0u));
         }
     };
 
@@ -4502,6 +4503,13 @@ void RenderGraph::OrderNodesForQueues(const HeapVector<HeapVector<uint32_t>>& ad
 
     if (computeCount != 0 && computeCount != m_nodeCount)
     {
+        HeapVector<uint32_t> initialOrder(m_nodeCount, 0u);
+
+        for (uint32_t order = 0; order < m_sortedNodes.size(); ++order)
+        {
+            initialOrder[m_sortedNodes[order]] = order;
+        }
+
         // A fork starts before the first compute ancestor. A graphics pass between two
         // compute chains is already a join, so it must not outrank independent graphics.
         for (RDG_ID id : m_sortedNodes)
@@ -4522,12 +4530,21 @@ void RenderGraph::OrderNodesForQueues(const HeapVector<HeapVector<uint32_t>>& ad
 
             for (uint32_t edge : adjacency[id])
             {
-                paths[id].feedsCompute |= paths[m_dependencies[edge].destination].feedsCompute;
+                const RDG_ID next = m_dependencies[edge].destination;
+
+                paths[id].feedsCompute |= paths[next].feedsCompute;
+
+                const uint32_t nextJoin = paths[next].compute ? paths[next].earliestJoin : initialOrder[next];
+
+                if (nextJoin < paths[id].earliestJoin)
+                {
+                    paths[id].earliestJoin = nextJoin;
+                }
             }
         }
 
-        // Static path categories use FIFO-ready heaps. Only the preference for the open
-        // queue changes, so selecting among eight heads avoids rescanning ready passes.
+        // Static path categories use priority heaps. Compute chains are ordered by their earliest
+        // graphics join so async compute retires earlier join dependencies before late-frame work.
         SmallVector<ReadyQueue, 8> ready(8);
 
         uint32_t readyOrder = 0;
@@ -4536,7 +4553,10 @@ void RenderGraph::OrderNodesForQueues(const HeapVector<HeapVector<uint32_t>>& ad
         {
             if (m_inDegrees[node->id] == 0)
             {
-                ready[paths[node->id].Category()].Push(ReadyQueue::MakeKey(readyOrder++, uint32_t(node->id)));
+                const uint32_t order    = readyOrder++;
+                const uint32_t joinRank = paths[node->id].earliestJoin < 0xffffu ? paths[node->id].earliestJoin : 0xffffu;
+                const uint32_t priority = paths[node->id].compute ? ((joinRank << 16u) | (order & 0xffffu)) : order;
+                ready[paths[node->id].Category()].Push(ReadyQueue::MakeKey(priority, uint32_t(node->id)));
             }
         }
 
@@ -4573,7 +4593,10 @@ void RenderGraph::OrderNodesForQueues(const HeapVector<HeapVector<uint32_t>>& ad
 
                 if (--m_inDegrees[next] == 0)
                 {
-                    ready[paths[next].Category()].Push(ReadyQueue::MakeKey(readyOrder++, uint32_t(next)));
+                    const uint32_t order    = readyOrder++;
+                    const uint32_t joinRank = paths[next].earliestJoin < 0xffffu ? paths[next].earliestJoin : 0xffffu;
+                    const uint32_t priority = paths[next].compute ? ((joinRank << 16u) | (order & 0xffffu)) : order;
+                    ready[paths[next].Category()].Push(ReadyQueue::MakeKey(priority, uint32_t(next)));
                 }
             }
         }

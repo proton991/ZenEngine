@@ -127,12 +127,6 @@ MaterialSurface ReadMaterialSurface(Material material)
     return s;
 }
 
-vec3 MultiscatterToSingleScatter(vec3 color)
-{
-    vec3 transformed = 4.09712 + 4.20863 * color - sqrt(9.59217 + 41.6808 * color + 17.7126 * color * color);
-    return clamp(vec3(1.0) - transformed * transformed, 0.0, 1.0);
-}
-
 vec3 SurfaceFresnel(MaterialSurface s, float cosine)
 {
     vec3 fresnel = F_Schlick(s.f0, s.f90, cosine);
@@ -215,6 +209,32 @@ float GGXSlopeEdge(vec2 start, vec2 edge, float alphaSquared)
     float radius     = sqrt(alphaSquared + distance * distance);
     float t          = dot(start, tangent);
     return (distance / radius) * atan(radius * lengthEdge, radius * radius + t * (t + lengthEdge));
+}
+
+float PixelGGXDistribution(vec3 N, vec3 T, vec3 B, vec3 H, vec3 dHdx, vec3 dHdy, vec3 dNdx, vec3 dNdy, float alpha)
+{
+    float nh            = dot(N, H);
+    vec3  projected     = H - N * nh;
+    float radiusSquared = alpha * alpha * nh * nh;
+    float denominator   = dot(projected, projected) + radiusSquared;
+    float distribution  = alpha * alpha / (M_PI * max(denominator * denominator, 1e-30));
+    // T and B are orthogonal to N, so the -N * d(nh) component of d(H - N*nh) vanishes under dot(T/B, .).
+    vec3  worldDx   = dHdx - dNdx * nh;
+    vec3  worldDy   = dHdy - dNdy * nh;
+    vec2  dx        = vec2(dot(T, worldDx), dot(B, worldDx));
+    vec2  dy        = vec2(dot(T, worldDy), dot(B, worldDy));
+    float area      = dx.x * dy.y - dx.y * dy.x;
+    float footprint = max(dot(dx, dx), dot(dy, dy));
+    // Across a narrow peak cos(theta) is constant to first order. The pixel then
+    // integrates a GGX density in the projected half-vector plane, with radius alpha*cos(theta).
+    if (nh > 0.0 && abs(area) > 1e-5 * footprint && footprint > 0.01 * denominator)
+    {
+        vec2  p      = vec2(dot(T, projected), dot(B, projected)) - 0.5 * (dx + dy);
+        float flux   = GGXSlopeEdge(p, dx, radiusSquared) + GGXSlopeEdge(p + dx, dy, radiusSquared)
+                     + GGXSlopeEdge(p + dx + dy, -dx, radiusSquared) + GGXSlopeEdge(p + dy, -dy, radiusSquared);
+        distribution = max(flux / (2.0 * M_PI * area), 0.0) / (nh * nh);
+    }
+    return distribution;
 }
 
 float PixelGGXDistribution(vec3 N, vec3 T, vec3 B, vec3 H, float alpha)

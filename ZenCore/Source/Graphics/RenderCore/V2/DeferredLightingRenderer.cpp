@@ -623,7 +623,8 @@ void RecordForwardDraws(RDGPassCmdEncoder&               encoder,
     for (const SceneMeshDraw& draw : draws)
     {
         const ForwardPushConstants constants{draw.nodeIndex, draw.materialIndex,
-                                             static_cast<uint32_t>(draw.topology) | (displayLinear ? 4u : 0u)};
+                                             static_cast<uint32_t>(draw.topology) | (displayLinear ? 4u : 0u)
+                                                 | (draw.restingDecal ? 8u : 0u)};
 
         SetForwardConstants(encoder, constants, captureExtent);
         encoder.DrawIndexed(draw.indexCount, 1, draw.firstIndex, 0, 0);
@@ -1097,48 +1098,92 @@ RDGTexture DeferredLightingRenderer::BuildLightVisibility(const RenderView& view
         candidates.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
         blockers = graph->GetResourceManager()->CreateBuffer(candidates);
     }
-    for (uint32_t stage = reuse ? 0u : 1u; stage < 2u; ++stage)
+    if (reuse)
+    {
+        if (m_pRenderDevice->GetGPUInfo().rayQuery.IsUsable())
+        {
+            RDGComputePassDesc coarse;
+            coarse.SetShaderProgramName("ReceiverVisibilityCoarseComputeSP");
+            coarse.SetPassTag("ReceiverVisibilityCoarse");
+            coarse.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
+            coarse.BindValue("uSceneData", m_pScene->GetSceneUniformData(), sizeof(SceneUniformData));
+            coarse.BindSampledTexture("receiverPosition", m_pDepthSampler, "offscreen_position");
+            coarse.BindSampledTexture("receiverDepth", m_pDepthSampler, "offscreen_depth");
+            coarse.BindSampledTexture("receiverSurface", m_pDepthSampler, "offscreen_receiver");
+            coarse.BindStorageBuffer("ReceiverBlockers", blockers, RDGContentGuarantee::eFullWrite);
+            voxelGI.BindHardwareRayInputs(coarse, false, false);
+            const glm::uvec3 coarseGroups((tiles.x + 7u) / 8u, (tiles.y + 7u) / 8u, lightSlots);
+            graph->AddComputePass(std::move(coarse)).RecordPassCommands([coarseGroups](RDGPassCmdEncoder& encoder) {
+                encoder.Dispatch(coarseGroups.x, coarseGroups.y, coarseGroups.z);
+            });
+        }
+        else
+        {
+            RDGRayTracingPassDesc pass;
+            pass.SetShaderProgramName("ReceiverVisibilityCoarseSP");
+            pass.SetPassTag("ReceiverVisibilityCoarse");
+            pass.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
+            pass.SetShaderGroups({{RHIRayTracingShaderGroupType::eRayGeneration, 0},
+                                  {RHIRayTracingShaderGroupType::eMiss, 1},
+                                  {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, 2u, 3u}});
+            pass.BindValue("uSceneData", m_pScene->GetSceneUniformData(), sizeof(SceneUniformData));
+            pass.BindSampledTexture("receiverPosition", m_pDepthSampler, "offscreen_position");
+            pass.BindSampledTexture("receiverDepth", m_pDepthSampler, "offscreen_depth");
+            pass.BindSampledTexture("receiverSurface", m_pDepthSampler, "offscreen_receiver");
+            pass.BindStorageBuffer("ReceiverBlockers", blockers, RDGContentGuarantee::eFullWrite);
+            voxelGI.BindHardwareRayInputs(pass, false, false);
+            const glm::uvec3 extent(tiles, lightSlots);
+            graph->AddRayTracingPass(std::move(pass)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
+                encoder.TraceRays(extent.x, extent.y, extent.z);
+            });
+        }
+    }
+    if (counts)
     {
         RDGRayTracingPassDesc pass;
-        pass.SetShaderProgramName(wide ? (counts ? "ReceiverVisibilityWideCountsSP" : "ReceiverVisibilityWideSP")
-                                       : (counts ? "ReceiverVisibilityCountsSP" : "ReceiverVisibilitySP"));
-        if (reuse)
-        {
-            pass.SetShaderProgramName(stage == 0u ? "ReceiverVisibilityCoarseSP"
-                                                  : (wide ? "ReceiverVisibilityRefineWideSP" : "ReceiverVisibilityRefineSP"));
-        }
-        pass.SetPassTag(stage == 0u ? "ReceiverVisibilityCoarse" : "ReceiverVisibility");
+        pass.SetShaderProgramName(wide ? "ReceiverVisibilityWideCountsSP" : "ReceiverVisibilityCountsSP");
+        pass.SetPassTag("ReceiverVisibility");
         pass.SetShaderGroups({{RHIRayTracingShaderGroupType::eRayGeneration, 0},
                               {RHIRayTracingShaderGroupType::eMiss, 1},
-                              {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader,
-                               stage == 0u ? 2u : kUnusedRayTracingShader, stage == 0u ? 3u : 2u}});
+                              {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, kUnusedRayTracingShader, 2u}});
         pass.BindValue("uSceneData", m_pScene->GetSceneUniformData(), sizeof(SceneUniformData));
         pass.BindSampledTexture("receiverPosition", m_pDepthSampler, "offscreen_position");
         pass.BindSampledTexture("receiverDepth", m_pDepthSampler, "offscreen_depth");
         pass.BindSampledTexture("receiverSurface", m_pDepthSampler, "offscreen_receiver");
-        if (stage == 0u)
-        {
-            pass.BindStorageBuffer("ReceiverBlockers", blockers, RDGContentGuarantee::eFullWrite);
-        }
-        else
-        {
-            pass.BindSampledTexture("receiverNormal", m_pDepthSampler, "offscreen_normal");
-            pass.BindSampledTexture("receiverAlbedo", m_pDepthSampler, "offscreen_albedo");
-            pass.BindStorageImage("receiverVisibility", visibility, RDGContentGuarantee::eFullWrite);
-            if (reuse)
-            {
-                pass.BindStorageBuffer("ReceiverBlockers", blockers);
-            }
-        }
-        voxelGI.BindHardwareRayInputs(pass, false, stage != 0u);
-        if (counts)
-        {
-            voxelGI.BindRayTotals(pass);
-        }
-        const glm::uvec3 extent =
-            stage == 0u ? glm::uvec3(tiles, lightSlots) : glm::uvec3(view.GetWidth(), view.GetHeight(), 1u);
+        pass.BindSampledTexture("receiverNormal", m_pDepthSampler, "offscreen_normal");
+        pass.BindSampledTexture("receiverAlbedo", m_pDepthSampler, "offscreen_albedo");
+        pass.BindStorageImage("receiverVisibility", visibility, RDGContentGuarantee::eFullWrite);
+        voxelGI.BindHardwareRayInputs(pass, false, true);
+        voxelGI.BindRayTotals(pass);
+        const glm::uvec3 extent(view.GetWidth(), view.GetHeight(), 1u);
         graph->AddRayTracingPass(std::move(pass)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
             encoder.TraceRays(extent.x, extent.y, extent.z);
+        });
+    }
+    else
+    {
+        const bool        opaqueCasters = !voxelGI.GetSceneRayQuery().HasNonOpaqueShadowCasters();
+        const char* const modeSuffix =
+            opaqueCasters ? "Opaque" : RayTransmissionShaderSuffix(m_pScene->GetRayTransmissionMode());
+        RDGComputePassDesc pass;
+        pass.SetShaderProgramName(NameID(
+            fmt::format("ReceiverVisibilityCompute{}{}{}SP", reuse ? "Refine" : "", wide ? "Wide" : "", modeSuffix)));
+        pass.SetPassTag("ReceiverVisibility");
+        pass.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
+        pass.BindValue("uSceneData", m_pScene->GetSceneUniformData(), sizeof(SceneUniformData));
+        pass.BindSampledTexture("receiverPosition", m_pDepthSampler, "offscreen_position");
+        pass.BindSampledTexture("receiverDepth", m_pDepthSampler, "offscreen_depth");
+        pass.BindSampledTexture("receiverSurface", m_pDepthSampler, "offscreen_receiver");
+        pass.BindSampledTexture("receiverNormal", m_pDepthSampler, "offscreen_normal");
+        pass.BindSampledTexture("receiverAlbedo", m_pDepthSampler, "offscreen_albedo");
+        pass.BindStorageImage("receiverVisibility", visibility, RDGContentGuarantee::eFullWrite);
+        if (reuse)
+        {
+            pass.BindStorageBuffer("ReceiverBlockers", blockers);
+        }
+        voxelGI.BindHardwareRayInputs(pass, false, true);
+        graph->AddComputePass(std::move(pass)).RecordPassCommands([tiles](RDGPassCmdEncoder& encoder) {
+            encoder.Dispatch(tiles.x, tiles.y, 1u);
         });
     }
     return visibility;
@@ -1197,7 +1242,9 @@ void DeferredLightingRenderer::AddLightingPass(const RenderView&    view,
     if (pipelineShadows)
     {
         VERIFY_EXPR(lightVisibility != nullptr);
-        lighting.SetShaderProgramName(capture ? "DeferredPipelineShadowsCaptureSP" : "DeferredPipelineShadowsSP");
+        const char* const transmission = RayTransmissionShaderSuffix(m_pScene->GetRayTransmissionMode());
+        lighting.SetShaderProgramName(
+            NameID(fmt::format("DeferredPipelineShadows{}{}SP", capture ? "Capture" : "", transmission)));
         lighting.BindSampledTexture("shadowReceiverPosition", m_pDepthSampler, "offscreen_position");
         lighting.BindSampledTexture("receiverLightVisibility", m_pDepthSampler, *lightVisibility);
     }
@@ -1826,10 +1873,12 @@ void DeferredLightingRenderer::BuildForwardGraph(const RenderView&    view,
                     WorldRadianceCache::BindForwardLookup(forward, hybrid ? &m_hybrid->GetWorldCache() : nullptr,
                                                           m_pScene->GetNodesDataSSBO());
                 }
-                forward.SetShaderProgramName(
-                    capture  ? (basicPBR ? "ForwardHardwareShadowsCaptureBasicSP" : "ForwardHardwareShadowsCaptureSP")
-                    : counts ? (basicPBR ? "ForwardHardwareShadowsCountsBasicSP" : "ForwardHardwareShadowsCountsSP")
-                             : (basicPBR ? "ForwardHardwareShadowsBasicSP" : "ForwardHardwareShadowsSP"));
+                const char* const transmission = RayTransmissionShaderSuffix(m_pScene->GetRayTransmissionMode());
+                forward.SetShaderProgramName(NameID(fmt::format("ForwardHardwareShadows{}{}{}SP",
+                                                                capture  ? "Capture"
+                                                                : counts ? "Counts"
+                                                                         : "",
+                                                                transmission, basicPBR ? "Basic" : "")));
                 if (counts)
                 {
                     voxelGI->BindRayTotals(forward);

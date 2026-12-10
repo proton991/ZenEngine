@@ -2596,9 +2596,11 @@ RHITexture* RenderDevice::LoadTexture2D(const std::string& file, bool requireMip
     return m_pTextureManager->LoadTexture2D(file, requireMipmap);
 }
 
-void RenderDevice::LoadSceneTextures(const sg::Scene* pScene, HeapVector<RHITextureView*>& outTextures)
+void RenderDevice::LoadSceneTextures(const sg::Scene*             pScene,
+                                     HeapVector<RHITextureView*>& outTextures,
+                                     const SceneTextureVisitor&   visitTexture)
 {
-    m_pTextureManager->LoadSceneTextures(pScene, outTextures);
+    m_pTextureManager->LoadSceneTextures(pScene, outTextures, visitTexture);
 }
 
 bool RenderDevice::LoadTextureEnv(const std::string& file, EnvTexture* pTexture, bool fallbackToBlack)

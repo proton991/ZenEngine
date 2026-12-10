@@ -33,10 +33,31 @@ vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, out vec3 directi
     for (int i = 0; gi.lighting.x != 0.0 && i <= int(sceneUbo.lightInfo.x); ++i)
     {
         SceneLight light = i == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[i];
+        if (light.colorIntensity.w <= 0.0)
+        {
+            continue;
+        }
+        if (int(light.directionType.w) != 0)
+        {
+            vec3 toLight = light.positionRange.xyz - position;
+            if (dot(geometric, toLight) <= 0.0)
+            {
+                continue;
+            }
+            float range = light.positionRange.w;
+            if (range > 0.0 && dot(toLight, toLight) >= range * range)
+            {
+                continue;
+            }
+        }
+        else if (dot(geometric, -light.directionType.xyz) <= 0.0)
+        {
+            continue;
+        }
         vec3       axis;
         float      distance;
         vec3       power  = EvaluateLight(light, position, axis, distance);
-        float      w      = dot(geometric, axis) > 0.0 ? HybridLuminance(power) : 0.0;
+        float      w      = HybridLuminance(power);
         sum              += w;
         if (w > 0.0 && float(HybridHash(seed ^ uint(i)) >> 8u) / 16777216.0 * sum < w)
         {
@@ -62,9 +83,12 @@ vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, out vec3 directi
         if (any(greaterThan(visibility, vec3(0.0))) && light.directionType.w > .5)
         {
             float distance = length(light.positionRange.xyz - position);
-            uint  word     = (floatBitsToUint(distance) & 0xffff0000u)
-                           | (packUnorm4x8(vec4(EncodeGBufferNormal(-direction), 0, 0)) & 0xffffu);
-            atomicMin(nextLightFootprint[chosen / 4][chosen % 4], word);
+            uint word = (floatBitsToUint(distance) & 0xffff0000u)
+                      | (packUnorm4x8(vec4(EncodeGBufferNormal(-direction), 0, 0)) & 0xffffu);
+            if (word < nextLightFootprint[chosen / 4][chosen % 4])
+            {
+                atomicMin(nextLightFootprint[chosen / 4][chosen % 4], word);
+            }
         }
     }
     return radiance;
@@ -79,7 +103,7 @@ vec3 WorldHitReflectance(HybridRayResult hit, vec3 view, out vec3 normal, out ve
 {
     bool flipped;
     normal = RayHitVertexNormal(hit, vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics), flipped);
-    return RayHitBounceReflectance(hit, LoadRayHitMaterial(hit.triangle.z), normal, view, emission, cacheNormal);
+    return RayHitBounceReflectance(hit, normal, view, emission, cacheNormal);
 }
 // One continuation supplies the missing reflected and escaped radiance at an uncached vertex.
 vec3 WorldMissIndirect(HybridRayResult surface, vec4 cacheNormal, uint seed)
@@ -93,7 +117,10 @@ vec3 WorldMissIndirect(HybridRayResult surface, vec4 cacheNormal, uint seed)
         vec3           origin     = HybridTraceOrigin(surface.position, surface.normal, 0.0);
         vec3           throughput = vec3(1.0);
         RayMediumState media;
-        BeginRayMedia(media);
+        if (kTraceSolidMedia)
+        {
+            BeginRayMedia(media);
+        }
         bool dispersive = false;
         for (uint layer = 0u; layer <= kRayContinuationLimit; ++layer)
         {
@@ -106,16 +133,18 @@ vec3 WorldMissIndirect(HybridRayResult surface, vec4 cacheNormal, uint seed)
                 }
                 break;
             }
-            float distance  = length(hit.position - origin);
-            throughput     *= RayMediumAttenuation(media.materials[media.depth], distance);
-            vec3     normal, emission;
-            vec4     nextNormal;
-            Material material    = LoadRayHitMaterial(hit.triangle.z);
-            vec3     reflectance = WorldHitReflectance(hit, -direction, normal, emission, nextNormal);
-            float    coverage;
-            vec3     transmission;
-            bool continues  = RayLayerContinuation(hit.triangle, hit.barycentrics, material, direction, coverage, transmission);
-            vec3 irradiance = vec3(0);
+            float distance = length(hit.position - origin);
+            if (kTraceSolidMedia)
+            {
+                throughput *= RayMediumAttenuation(media.materials[media.depth], distance);
+            }
+            vec3  normal, emission;
+            vec4  nextNormal;
+            vec3  reflectance = WorldHitReflectance(hit, -direction, normal, emission, nextNormal);
+            float coverage;
+            vec3  transmission;
+            bool  continues  = RayLayerContinuation(hit.triangle, hit.barycentrics, direction, coverage, transmission);
+            vec3  irradiance = vec3(0);
             if (any(greaterThan(reflectance, vec3(0))))
             {
                 bool exact, usable;
@@ -132,7 +161,7 @@ vec3 WorldMissIndirect(HybridRayResult surface, vec4 cacheNormal, uint seed)
             {
                 break;
             }
-            uint crossing  = RayLayerCrossing(continues, coverage, material, hit.triangle, direction);
+            uint crossing  = RayLayerCrossing(continues, coverage, hit.triangle, direction);
             vec3 optical   = crossing >= kRadianceEnter ? RayInterfaceNormal(hit, direction) : hit.normal;
             bool reflected = AdvanceRayInterface(crossing, hit.triangle.z, optical, hit.normal, transmission,
                                                  layer == 0u ? distance : 0.0, 1, media, direction, throughput, dispersive);
@@ -243,15 +272,17 @@ void main()
 #ifndef HYBRID_FIELD_TRAVERSAL
         vec3           direction = path.ray.xyz;
         RayMediumState media;
-        BeginRayMedia(media);
+        if (kTraceSolidMedia)
+        {
+            BeginRayMedia(media);
+        }
         bool dispersive = false;
         // Continue past transmissive and partial-alpha-blend layers without polluting opaque world-cache cells.
         for (uint layer = 0u; kTraceMaterialLayers && layer <= kRayContinuationLimit && hit.hit && hit.valid; ++layer)
         {
-            Material mat = LoadRayHitMaterial(hit.triangle.z);
-            float    layerCoverage;
-            vec3     layerTrans;
-            bool continues = RayLayerContinuation(hit.triangle, hit.barycentrics, mat, direction, layerCoverage, layerTrans);
+            float layerCoverage;
+            vec3  layerTrans;
+            bool  continues = RayLayerContinuation(hit.triangle, hit.barycentrics, direction, layerCoverage, layerTrans);
             if (!continues)
             {
                 break;
@@ -283,7 +314,7 @@ void main()
                 extend    = false;
                 break;
             }
-            uint crossing  = RayLayerCrossing(continues, layerCoverage, mat, hit.triangle, direction);
+            uint crossing  = RayLayerCrossing(continues, layerCoverage, hit.triangle, direction);
             vec3 optical   = crossing >= kRadianceEnter ? RayInterfaceNormal(hit, direction) : hit.normal;
             bool reflected = AdvanceRayInterface(crossing, hit.triangle.z, optical, hit.normal, layerTrans,
                                                  layer == 0u ? length(hit.position - path.origin.xyz) : 0.0, 1, media,
@@ -296,7 +327,7 @@ void main()
             }
             HardwareRayHit next = HardwareQuery(HybridTraceOrigin(hit.position, reflected ? hit.normal : -hit.normal, 0.0),
                                                 direction, 1e20, true);
-            if (next.ray.hit)
+            if (kTraceSolidMedia && next.ray.hit)
             {
                 throughput *= RayMediumAttenuation(media.materials[media.depth], length(next.ray.position - hit.position));
             }
@@ -319,8 +350,7 @@ void main()
 #ifdef HYBRID_FIELD_TRAVERSAL
             extend = NativeFieldMaterial(hit, reflectance, emission) && extend;
 #else
-            Material hitMaterial = LoadRayHitMaterial(hit.triangle.z);
-            reflectance          = WorldHitReflectance(hit, -direction, normal, emission, cacheNormal);
+            reflectance = WorldHitReflectance(hit, -direction, normal, emission, cacheNormal);
 #endif
             bool claimsCell = extend && prevState != kSuffixContinue;
             backprop        = extend && giCache.grid.z > 0.0;
@@ -366,11 +396,13 @@ void main()
             }
             vec3 diffTrans = vec3(0.0);
 #ifndef HYBRID_FIELD_TRAVERSAL
-            vec3 diffTransFactor = kTraceMaterialLayers ? RayHitDiffuseTransmissionFactor(hit, hitMaterial) : vec3(0);
+            float slabDepth;
+            vec3 diffTransFactor = kTraceMaterialLayers ? RayHitDiffuseTransmissionFactor(hit, slabDepth) : vec3(0);
             if (any(greaterThan(diffTransFactor, vec3(0.0))))
             {
                 vec3 backAxis;
-                vec3 backPower = WorldSampleLight(hit.position, -hit.normal, seed ^ 0x51a7c3u, backAxis);
+                HybridRayResult backHit = RayDiffuseBackHit(hit, slabDepth);
+                vec3 backPower = WorldSampleLight(backHit.position, backHit.normal, seed ^ 0x51a7c3u, backAxis);
                 diffTrans      = diffTransFactor * backPower * max(dot(-normal, backAxis), 0.0);
             }
 #endif

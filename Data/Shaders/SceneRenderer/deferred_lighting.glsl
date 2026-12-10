@@ -114,17 +114,21 @@ void main()
     {
         discard;
     }
+#if (defined(HARDWARE_SHADOWS) || defined(PIPELINE_SHADOWS)) && defined(HYBRID_GI)
+    vec3 worldPos = texelFetch(shadowReceiverPosition, ivec2(gl_FragCoord.xy), 0).xyz;
+#else
     vec3 relativePosition =
         ReconstructGBufferPosition(gl_FragCoord.xy, textureSize(depthMap, 0), depth, gbuffer.inverseViewProjection);
     vec3 worldPos = relativePosition + gbuffer.worldOrigin.xyz;
-#if defined(HARDWARE_SHADOWS) || defined(PIPELINE_SHADOWS)
+#    if defined(HARDWARE_SHADOWS) || defined(PIPELINE_SHADOWS)
     worldPos = texelFetch(shadowReceiverPosition, ivec2(gl_FragCoord.xy), 0).xyz;
+#    endif
 #endif
     vec3 N = DecodeGBufferNormal(SURFACE_SAMPLE(normalMap).rg);
 #if defined(VOXEL_GI) || defined(SCENE_SHADOW_MAPS)
-#    ifdef HYBRID_GI
+#    if defined(HYBRID_GI) && !defined(PIPELINE_SHADOWS)
     vec3 surfaceNormal = DecodeGBufferNormal(unpackUnorm2x16(texelFetch(hybridSurface, ivec2(gl_FragCoord.xy), 0).r));
-#    else
+#    elif !defined(HYBRID_GI)
     vec3  surfaceNormal = cross(dFdx(relativePosition), dFdy(relativePosition));
     float normalLength  = length(surfaceNormal);
     surfaceNormal       = normalLength > 1e-8 ? surfaceNormal / normalLength : N;
@@ -148,15 +152,10 @@ void main()
     float roughness    = clamp(mr.g, 0.02, 1.0);
     float envRoughness = clamp(mr.g, 0.001, 1.0);
 
-    vec4  emissiveOccl = SURFACE_SAMPLE(emissiveOcclusionMap);
-    vec3  emissive     = emissiveOccl.rgb;
-    float ao           = clamp(emissiveOccl.a, 0.0, 1.0);
-
     vec3 V =
         sceneUbo.viewPosition.w < 0.5 ? normalize(sceneUbo.lightInfo.yzw) : normalize(sceneUbo.viewPosition.xyz - worldPos);
     float NdotV          = max(dot(N, V), 0.001);
     vec3  F0             = mix(vec3(0.04), albedo, metallic);
-    vec2  brdf           = texture(lutBRDFMap, vec2(NdotV, roughness)).rg;
     float singleEss      = SmithGGXDirectionalAlbedo(NdotV, roughness);
     vec3  specEnergyComp = vec3(1.0) + F0 * ((1.0 - singleEss) / singleEss);
 
@@ -168,30 +167,66 @@ void main()
 #ifdef RECEIVER_LIGHT_VISIBILITY
     uvec2 lightVisibility = uvec2(0);
 #endif
-    for (int i = 0; i <= int(sceneUbo.lightInfo.x); ++i)
+    int lightCount = int(sceneUbo.lightInfo.x);
+#ifdef PIPELINE_SHADOWS
+    // ReceiverVisibility marks both contributing binary and fractional lights in visibility.y.
+    // Walk the set bits in scene order, followed by the separate wide camera-light slot.
+    uvec4 receiverVisibility = texelFetch(receiverLightVisibility, ivec2(gl_FragCoord.xy), 0);
+    uint  visibleLights      = receiverVisibility.y;
+    bool  visibleWideCamera  = lightCount == MAX_SCENE_LIGHTS && receiverVisibility.z != 0u;
+    while (visibleLights != 0u || visibleWideCamera)
     {
-        vec3  L;
-        float distanceToLight;
-        vec3  radiance = EvaluateLight(i == int(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[i], worldPos, L,
-                                       distanceToLight);
-        float NdotL    = max(dot(N, L), 0.0);
+        int lightIndex = MAX_SCENE_LIGHTS;
+        if (visibleLights != 0u)
+        {
+            int bit        = findLSB(visibleLights);
+            visibleLights &= visibleLights - 1u;
+            lightIndex     = bit == MAX_SCENE_LIGHTS - 1 && lightCount < MAX_SCENE_LIGHTS ? MAX_SCENE_LIGHTS : bit;
+        }
+        else
+        {
+            visibleWideCamera = false;
+        }
+#else
+    for (int i = 0; i <= lightCount; ++i)
+    {
+        int lightIndex = i == lightCount ? MAX_SCENE_LIGHTS : i;
+#endif
+        SceneLight light = lightIndex == MAX_SCENE_LIGHTS ? sceneUbo.cameraLight : sceneUbo.lights[lightIndex];
+        vec3       L;
+        float      distanceToLight;
+        vec3       radiance = EvaluateLight(light, worldPos, L, distanceToLight);
+        float      NdotL    = max(dot(N, L), 0.0);
         if (NdotL <= 0.0 || !any(greaterThan(radiance, vec3(0.0))))
         {
             continue;
         }
 
         vec3 visibility = vec3(1.0);
-#if defined(VOXEL_GI) || defined(SCENE_SHADOW_MAPS)
-        visibility = SceneLightVisibility(i == int(sceneUbo.lightInfo.x) ? MAX_SCENE_LIGHTS : i, worldPos, surfaceNormal);
+#if defined(PIPELINE_SHADOWS) && defined(HYBRID_GI)
+        bool wideCamera = lightIndex == MAX_SCENE_LIGHTS && lightCount == MAX_SCENE_LIGHTS;
+        uint bit        = uint(min(lightIndex, MAX_SCENE_LIGHTS - 1));
+        bool exact      = wideCamera ? receiverVisibility.z == 1u : ((receiverVisibility.x >> bit) & 1u) != 0u;
+        if (!exact && kTraceMaterialLayers)
+        {
+            vec3 surfaceNormal = DecodeGBufferNormal(unpackUnorm2x16(texelFetch(hybridSurface, ivec2(gl_FragCoord.xy), 0).r));
+            visibility = CachedLightOccluded(lightIndex, worldPos, surfaceNormal, light)
+                           ? vec3(0.0)
+                           : HardwareLightTransmittance(worldPos, surfaceNormal, light);
+        }
+#elif defined(PIPELINE_SHADOWS)
+        visibility = PipelineLightVisibility(receiverVisibility, lightIndex, worldPos, surfaceNormal, light);
+#elif defined(VOXEL_GI) || defined(SCENE_SHADOW_MAPS)
+        visibility = SceneLightVisibility(lightIndex, worldPos, surfaceNormal);
 #endif
 #ifdef RECEIVER_LIGHT_VISIBILITY
         // The camera light is not recorded. Only exact binary 0/1 results are reused by resting decals.
-        if (i < int(sceneUbo.lightInfo.x))
+        if (lightIndex != MAX_SCENE_LIGHTS)
         {
             bool exactZero   = all(lessThanEqual(visibility, vec3(0.0)));
             bool exactOne    = all(greaterThanEqual(visibility, vec3(1.0)));
             bool exact       = exactZero || exactOne;
-            lightVisibility |= uvec2(exact ? 1u : 0u, exactOne ? 1u : 0u) << uint(i);
+            lightVisibility  |= uvec2(exact ? 1u : 0u, exactOne ? 1u : 0u) << uint(lightIndex);
         }
 #endif
         // Occluded lights have no material response. Retain their exact visibility above for forward reuse.
@@ -219,32 +254,37 @@ void main()
 #endif
 
     // ---------- IBL ----------
-    vec3 irradiance = texture(envIrradianceMap, EnvironmentDirection(N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
-    vec3 R                = reflect(-V, N);
-    vec3 prefilteredColor = SamplePrefiltered(R, envRoughness);
-    vec3 kD               = vec3((1.0 - 0.04) * (1.0 - DiffuseSchlickWeight(NdotV)) * (1.0 - metallic));
-#if defined(VOXEL_GI)
-#    ifdef HYBRID_GI
+    vec4  emissiveOccl = SURFACE_SAMPLE(emissiveOcclusionMap);
+    vec3  emissive     = emissiveOccl.rgb;
+    float ao           = clamp(emissiveOccl.a, 0.0, 1.0);
+    vec2 brdf = texture(lutBRDFMap, vec2(NdotV, roughness)).rg;
+    vec3 R    = reflect(-V, N);
+    vec3 kD   = vec3((1.0 - 0.04) * (1.0 - DiffuseSchlickWeight(NdotV)) * (1.0 - metallic));
+#if defined(VOXEL_GI) && defined(HYBRID_GI)
     // Indirect diffuse off (GI tracing panel) keeps the unoccluded environment, as without GI.
-    vec3 sky    = irradiance;
+    vec3 sky    = vec3(0);
     vec3 bounce = vec3(0);
     if (gi.indirect.x > 0.5)
     {
         sky    = HybridSky(ivec2(gl_FragCoord.xy));
         bounce = texelFetch(hybridBounce, ivec2(gl_FragCoord.xy), 0).rgb;
     }
-    vec3 diffuseIBL  = (bounce + sky) * albedo;
-    vec4 reflected   = texelFetch(hybridSpecular, ivec2(gl_FragCoord.xy), 0);
-    prefilteredColor = max(prefilteredColor * reflected.a + reflected.rgb, vec3(0));
-#        ifdef LIGHTING_CAPTURE
+    else
+    {
+        sky = texture(envIrradianceMap, EnvironmentDirection(N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
+    }
+    vec3 diffuseIBL       = (bounce + sky) * albedo;
+    vec4 reflected        = texelFetch(hybridSpecular, ivec2(gl_FragCoord.xy), 0);
+    vec3 prefilteredColor = reflected.a > 0.0 ? SamplePrefiltered(R, envRoughness) * reflected.a : vec3(0.0);
+    prefilteredColor      = max(prefilteredColor + reflected.rgb, vec3(0));
+#    ifdef LIGHTING_CAPTURE
     captureDiffuseEscaped = sky;
     captureDiffuseBounced = bounce;
-#        endif
-#    else
-    vec3 diffuseIBL = irradiance * albedo;
 #    endif
 #else
-    vec3 diffuseIBL = irradiance * albedo;
+    vec3 irradiance       = texture(envIrradianceMap, EnvironmentDirection(N)).rgb * sceneUbo.environment.x * sceneUbo.environment.z;
+    vec3 prefilteredColor = SamplePrefiltered(R, envRoughness);
+    vec3 diffuseIBL       = irradiance * albedo;
 #endif
     vec3 specularIBL = prefilteredColor * IBLSpecularResponse(F0, brdf);
     vec3 ambient     = (kD * diffuseIBL * ao) + (specularIBL * ao);

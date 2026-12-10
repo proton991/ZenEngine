@@ -175,7 +175,16 @@ bool EditorViewport::SetEnvironmentLighting(float intensity, float rotationDegre
 
 bool EditorViewport::PrepareScene(LoadedScene& candidate, std::string& error)
 {
-    return m_sceneRendering.PrepareScene(candidate, m_camera.GetCamera(), error);
+    m_pendingPreviews.clear();
+    const rc::SceneTextureVisitor preparePreview = [this](const sg::Texture& source, const sg::Texture& resident) {
+        MakeTexturePreview(resident, 128, m_pendingPreviews[&source]);
+    };
+    const bool valid = m_sceneRendering.PrepareScene(candidate, m_camera.GetCamera(), error, preparePreview);
+    if (!valid)
+    {
+        m_pendingPreviews.clear();
+    }
+    return valid;
 }
 
 bool EditorViewport::CommitScene(std::string& error)
@@ -191,6 +200,7 @@ bool EditorViewport::CommitScene(std::string& error)
 void EditorViewport::DiscardScene()
 {
     m_sceneRendering.DiscardScene();
+    m_pendingPreviews.clear();
 }
 
 void EditorViewport::RefreshSceneResources()
@@ -231,7 +241,17 @@ void EditorViewport::CreatePreviews()
         {
             RHITexture* texture = nullptr;
 
-            if (MakeTexturePreview(*source, 128, preview))
+            const HashMap<const sg::Texture*, TexturePreview>::iterator prepared = m_pendingPreviews.find(source);
+            if (prepared != m_pendingPreviews.end())
+            {
+                preview = std::move(prepared->second);
+            }
+            else
+            {
+                // Asset-only scenes do not go through render-scene texture upload.
+                MakeTexturePreview(*source, 128, preview);
+            }
+            if (!preview.pixels.empty())
             {
                 rc::TextureFormat format;
 
@@ -264,6 +284,7 @@ void EditorViewport::CreatePreviews()
             m_previews[item.id.index] = texture;
         }
     }
+    m_pendingPreviews.clear();
 }
 
 RHITexture* EditorViewport::GetAssetPreview(SceneAssetId id) const

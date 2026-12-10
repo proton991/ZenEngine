@@ -17,7 +17,7 @@ void main()
     {
         return;
     }
-    bool  stationary    = (glossy.extent.z & 3u) == 1u && hybrid.resolution.w != 0u;
+    bool  stationary    = (glossy.extent.z & 3u) == 1u && GlossyViewDirectionsUnchanged();
     float planeLimit    = DenoisePlaneLimit(guide.position);
     vec3  centerLobe    = reflect(-DenoiseView(guide.position), guide.normal);
     vec4  lo            = glossyCurrent[i].fast;

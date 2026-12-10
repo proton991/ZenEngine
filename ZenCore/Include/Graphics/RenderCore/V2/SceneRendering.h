@@ -14,7 +14,10 @@ public:
     void InitializeEnvironment(std::string defaultTexture, const EnvironmentSettings& environment);
     void Destroy();
     // Consumes candidate CPU geometry; failure discards the candidate GPU scene and preserves the active scene.
-    bool PrepareScene(asset::LoadedScene& candidate, sg::Camera& camera, std::string& error);
+    bool PrepareScene(asset::LoadedScene&        candidate,
+                      sg::Camera&                camera,
+                      std::string&               error,
+                      const SceneTextureVisitor& visitTexture = {});
     bool CommitScene(std::string& error);
     void DiscardScene();
     bool SetEnvironmentTexture(const std::string& path, std::string& error);

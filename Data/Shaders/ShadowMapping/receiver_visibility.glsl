@@ -38,10 +38,9 @@ void main()
         vec3 surfaceNormal = DecodeGBufferNormal(unpackUnorm2x16(texelFetch(receiverSurface, p, 0).r));
         uint lightCount    = uint(sceneUbo.lightInfo.x);
 #ifdef RECEIVER_VISIBILITY_REFINE
-        uint rowTiles =
-            (uint(textureSize(receiverDepth, 0).x) + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE;
-        uvec2 tile = uvec2(p) / ZEN_RECEIVER_VISIBILITY_STRIDE;
-        uint  base = (tile.y * rowTiles + tile.x) * (lightCount + 1u);
+        uvec2 tiles = (gl_LaunchSizeEXT.xy + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE;
+        uvec2 tile  = uvec2(p) / ZEN_RECEIVER_VISIBILITY_STRIDE;
+        uint  base  = tile.y * tiles.x + tile.x;
 #endif
         for (uint slot = 0u; slot <= lightCount; ++slot)
         {
@@ -56,30 +55,28 @@ void main()
                 bool visible     = true;
                 if (gi.limits.z > 0.5 && (index == MAX_SCENE_LIGHTS || light.coneShadow.z > 0.0))
                 {
-                    bool blocked = CachedLightOccluded(index, position, surfaceNormal, light);
-#ifdef RECEIVER_VISIBILITY_REFINE
-                    if (!blocked)
+                    vec3 transmittance = vec3(0);
+                    if (!CachedLightOccluded(index, position, surfaceNormal, light))
                     {
-                        uvec2 triangle = tileBlockers[base + slot];
-                        if (triangle.x != 0xffffffffu)
+                        transmittance = vec3(1);
+                        vec3  origin  = HardwareLightRayOrigin(position, surfaceNormal, light, direction, distanceToLight);
+                        float end;
+                        if (distanceToLight > 0.0 && HardwareRayInterval(origin, direction, distanceToLight, end))
                         {
-                            vec3  rayDirection  = direction;
-                            float lengthToLight = distanceToLight;
-                            vec3  origin = HardwareLightRayOrigin(position, surfaceNormal, light, rayDirection, lengthToLight);
-                            float end;
-                            if (HardwareRayInterval(origin, rayDirection, lengthToLight, end))
-                            {
-                                blocked = SegmentHitsOccluder(LightOccluderTriangle(uvec4(triangle, 0, 0)), origin,
-                                                              rayDirection * end);
-                            }
+                            bool blocked = false;
+#ifdef RECEIVER_VISIBILITY_REFINE
+                            uvec2 triangle = tileBlockers[slot * (tiles.x * tiles.y) + base];
+                            blocked =
+                                triangle.x != 0xffffffffu
+                                && SegmentHitsOccluder(LightOccluderTriangle(uvec4(triangle, 0, 0)), origin, direction * end);
+#endif
+                            transmittance = blocked ? vec3(0) : TraceHardwareRayTransmittance(origin, direction, end);
                         }
                     }
-#endif
-                    vec3 transmittance = blocked ? vec3(0) : HardwareLightTransmittance(position, surfaceNormal, light);
-                    bool exactZero     = all(lessThanEqual(transmittance, vec3(0)));
-                    bool exactOne      = all(greaterThanEqual(transmittance, vec3(1)));
-                    exactBinary        = exactZero || exactOne;
-                    visible            = exactOne || !exactBinary;
+                    bool exactZero = all(lessThanEqual(transmittance, vec3(0)));
+                    bool exactOne  = all(greaterThanEqual(transmittance, vec3(1)));
+                    exactBinary    = exactZero || exactOne;
+                    visible        = exactOne || !exactBinary;
                 }
                 if (index == MAX_SCENE_LIGHTS)
                 {

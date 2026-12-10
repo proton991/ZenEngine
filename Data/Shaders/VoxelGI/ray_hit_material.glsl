@@ -37,89 +37,129 @@ layout(std430, set = 6, binding = 8) readonly buffer RayHitMaterials
     RayHitMaterial rayHitMaterials[];
 };
 
-// Present the existing shading fields without changing its arithmetic. The non-stream
-// program reads the original records directly; the stream program expands all scalar/vector
-// extension fields and falls back to MaterialBuffer only when AO or extra feature textures exist.
-Vertex LoadRayHitVertex(uint index)
+// Field-level readers avoid copying 1,632-byte Material or 64-byte Vertex structs onto the local stack.
+vec4 LoadRayHitVertexNormal(uint index)
 {
-    Vertex result;
 #ifdef HYBRID_HIT_STREAM
-    RayHitVertex source = rayHitVertices[index];
-    result.position     = vertices[index].position;
-    result.normal       = source.normal;
-    result.tangent      = source.tangent;
-    result.color        = source.color;
+    return rayHitVertices[index].normal;
 #else
-    result = vertices[index];
+    return vertices[index].normal;
 #endif
-    return result;
 }
 
-Material LoadRayHitMaterial(uint index)
+vec4 LoadRayHitVertexTangent(uint index)
 {
-    Material result;
 #ifdef HYBRID_HIT_STREAM
-    RayHitMaterial source = rayHitMaterials[index];
-    if (source.factors.z > 0.5)
-    {
-        result = materialData[index];
-    }
-    else
-    {
-        result.baseColorFactor                   = source.baseColorFactor;
-        result.diffuseFactor                     = source.baseColorFactor;
-        result.emissiveFactor                    = source.emissiveFactor;
-        result.surfaceProperties                 = source.surfaceProperties;
-        result.materialProperties                = source.materialProperties;
-        result.specularColorIor                  = source.specularColorIor;
-        result.specularGlossiness                = source.specularFactor;
-        result.clearcoatSheenSpecular            = source.clearcoatSheenSpecular;
-        result.sheenColorTransmission            = source.sheenColorTransmission;
-        result.volumeIridescence                 = source.volumeIridescence;
-        result.attenuationColorDispersion        = source.attenuationColorDispersion;
-        result.iridescenceAnisotropy             = source.iridescenceAnisotropy;
-        result.diffuseTransmissionColorFactor    = source.diffuseTransmissionColorFactor;
-        result.volumeScatterColorRetroreflection = source.volumeScatterColorRetroreflection;
-        result.normalEncoding                    = source.normalEncoding;
-        result.textureSampling                   = source.textureSampling;
-        result.metallicFactor                    = source.factors.x;
-        result.roughnessFactor                   = source.factors.y;
-        result.bcTexIndex                        = int(source.textures[0].properties.x);
-        result.bcTexSet                          = int(source.textures[0].properties.y);
-        result.mrTexIndex                        = int(source.textures[1].properties.x);
-        result.mrTexSet                          = int(source.textures[1].properties.y);
-        result.normalTexIndex                    = int(source.textures[2].properties.x);
-        result.normalTexSet                      = int(source.textures[2].properties.y);
-        result.occlusionTexIndex                 = -1;
-        result.aoTexSet                          = 0;
-        result.emissiveTexIndex                  = int(source.textures[3].properties.x);
-        result.emissiveTexSet                    = int(source.textures[3].properties.y);
-        result.textureTransforms[0]              = source.textures[0].transform;
-        result.textureTransforms[1]              = source.textures[1].transform;
-        result.textureTransforms[2]              = source.textures[2].transform;
-        result.textureTransforms[4]              = source.textures[3].transform;
-        for (int slot = 0; slot < 17; ++slot)
-        {
-            result.featureTextures[slot].properties = vec4(-1.0, 0.0, 1.0, 0.0);
-        }
-        result.featureTextures[2] = source.textures[0];
-        result.featureTextures[3] = source.textures[1];
-    }
+    return rayHitVertices[index].tangent;
 #else
-    result = materialData[index];
+    return vertices[index].tangent;
 #endif
-    return result;
 }
+
+vec4 LoadRayHitVertexColor(uint index)
+{
+#ifdef HYBRID_HIT_STREAM
+    return rayHitVertices[index].color;
+#else
+    return vertices[index].color;
+#endif
+}
+
+#ifdef HYBRID_HIT_STREAM
+#    define HIT_MAT_FIELD(idx, field) rayHitMaterials[idx].field
+#else
+#    define HIT_MAT_FIELD(idx, field) materialData[idx].field
+#endif
+
+vec4 LoadRayHitBaseColorFactor(uint index, bool specular)
+{
+#ifdef HYBRID_HIT_STREAM
+    return rayHitMaterials[index].baseColorFactor;
+#else
+    return specular ? materialData[index].diffuseFactor : materialData[index].baseColorFactor;
+#endif
+}
+
+vec4 LoadRayHitSpecularGlossiness(uint index)
+{
+#ifdef HYBRID_HIT_STREAM
+    return rayHitMaterials[index].specularFactor;
+#else
+    return materialData[index].specularGlossiness;
+#endif
+}
+
+vec2 LoadRayHitMetallicRoughnessFactors(uint index)
+{
+#ifdef HYBRID_HIT_STREAM
+    return rayHitMaterials[index].factors.xy;
+#else
+    return vec2(materialData[index].metallicFactor, materialData[index].roughnessFactor);
+#endif
+}
+
+bool RayHitHasExtraTextures(uint index)
+{
+#ifdef HYBRID_HIT_STREAM
+    return rayHitMaterials[index].factors.z > 0.5;
+#else
+    return true;
+#endif
+}
+
+int LoadRayHitNormalTexIndex(uint index)
+{
+#ifdef HYBRID_HIT_STREAM
+    return int(rayHitMaterials[index].textures[2].properties.x);
+#else
+    return materialData[index].normalTexIndex;
+#endif
+}
+
+MaterialTextureData LoadRayHitMaterialTexture(uint index, uint compactSlot)
+{
+#ifdef HYBRID_HIT_STREAM
+    return rayHitMaterials[index].textures[compactSlot];
+#else
+    if (compactSlot == 0u)
+    {
+        if (materialData[index].surfaceProperties.w > 0.5)
+        {
+            return materialData[index].featureTextures[2];
+        }
+        return MaterialTextureData(vec4(materialData[index].bcTexIndex, materialData[index].bcTexSet, 0, 0),
+                                   materialData[index].textureTransforms[0]);
+    }
+    if (compactSlot == 1u)
+    {
+        if (materialData[index].surfaceProperties.w > 0.5)
+        {
+            return materialData[index].featureTextures[3];
+        }
+        return MaterialTextureData(vec4(materialData[index].mrTexIndex, materialData[index].mrTexSet, 0, 0),
+                                   materialData[index].textureTransforms[1]);
+    }
+    if (compactSlot == 2u)
+    {
+        return MaterialTextureData(vec4(materialData[index].normalTexIndex, materialData[index].normalTexSet, 0, 0),
+                                   materialData[index].textureTransforms[2]);
+    }
+    return MaterialTextureData(vec4(materialData[index].emissiveTexIndex, materialData[index].emissiveTexSet, 0, 0),
+                               materialData[index].textureTransforms[4]);
+#endif
+}
+
 // The interpolated vertex normal on the side of the geometric hit normal.
 vec3 RayHitVertexNormal(HybridRayResult hit, vec3 weights, out bool flipped)
 {
-    Vertex   a    = LoadRayHitVertex(indices[hit.triangle.x]);
-    Vertex   b    = LoadRayHitVertex(indices[hit.triangle.x + 1u]);
-    Vertex   c    = LoadRayHitVertex(indices[hit.triangle.x + 2u]);
-    NodeData node = nodesData[hit.triangle.y];
-    vec3 normal   = mat3(node.normalMatrix) * (a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z);
-    normal        = dot(normal, normal) > 1e-12 ? normalize(normal) : hit.normal;
-    flipped       = dot(normal, hit.normal) < 0.0;
+    uvec3    v      = RayVertexIndices(hit.triangle);
+    vec3     nA     = LoadRayHitVertexNormal(v.x).xyz;
+    vec3     nB     = LoadRayHitVertexNormal(v.y).xyz;
+    vec3     nC     = LoadRayHitVertexNormal(v.z).xyz;
+    mat3     mNorm  = mat3(nodesData[hit.triangle.y].normalMatrix);
+    vec3     normal = mNorm * (nA * weights.x + nB * weights.y + nC * weights.z);
+    normal          = dot(normal, normal) > 1e-12 ? normalize(normal) : hit.normal;
+    flipped         = dot(normal, hit.normal) < 0.0;
     return flipped ? -normal : normal;
 }
 vec3 RayInterfaceNormal(HybridRayResult hit, vec3 direction)

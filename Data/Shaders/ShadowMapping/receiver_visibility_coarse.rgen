@@ -24,26 +24,29 @@ void main()
     uvec2 tile       = gl_LaunchIDEXT.xy;
     uint  lightCount = uint(sceneUbo.lightInfo.x);
     uint  slot       = gl_LaunchIDEXT.z;
-    uint  address    = (tile.y * gl_LaunchSizeEXT.x + tile.x) * (lightCount + 1u) + slot;
+    uint  address    = (slot * gl_LaunchSizeEXT.y + tile.y) * gl_LaunchSizeEXT.x + tile.x;
     ivec2 p          = min(ivec2(tile) * ZEN_RECEIVER_VISIBILITY_STRIDE + ZEN_RECEIVER_VISIBILITY_STRIDE / 2,
                            textureSize(receiverDepth, 0) - 1);
     blocker          = uvec4(0xffffffffu);
     SceneLight light = slot == lightCount ? sceneUbo.cameraLight : sceneUbo.lights[slot];
-    if ((slot == lightCount || light.coneShadow.z > 0.0) && texelFetch(receiverDepth, p, 0).r < 1.0)
+    if (light.colorIntensity.w > 0.0 && (slot == lightCount || light.coneShadow.z > 0.0) && texelFetch(receiverDepth, p, 0).r < 1.0)
     {
         vec3  receiver = texelFetch(receiverPosition, p, 0).xyz;
         vec3  direction;
         float distance;
         vec3  power     = EvaluateLight(light, receiver, direction, distance);
         vec3  geometric = DecodeGBufferNormal(unpackUnorm2x16(texelFetch(receiverSurface, p, 0).r));
-        vec3  origin    = HardwareLightRayOrigin(receiver, geometric, light, direction, distance);
-        float end;
-        if (any(greaterThan(power, vec3(0))) && HardwareRayInterval(origin, direction, distance, end))
+        if (dot(geometric, direction) > -0.25 && any(greaterThan(power, vec3(0))))
         {
-            ZenTraceRay(sceneAccelerationStructure, 0u, ZEN_RAY_MASK_SHADOW_CASTER, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
-            if (blocker.x != 0xffffffffu && !RayCandidateHardOpaque(blocker))
+            vec3  origin = HardwareLightRayOrigin(receiver, geometric, light, direction, distance);
+            float end;
+            if (HardwareRayInterval(origin, direction, distance, end))
             {
-                blocker = uvec4(0xffffffffu);
+                ZenTraceRay(sceneAccelerationStructure, 0u, ZEN_RAY_MASK_SHADOW_CASTER, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
+                if (blocker.x != 0xffffffffu && !RayCandidateHardOpaque(blocker))
+                {
+                    blocker = uvec4(0xffffffffu);
+                }
             }
         }
     }

@@ -18,14 +18,19 @@ vec3 SafeNormalize(vec3 value, vec3 fallback)
     return dot(value, value) > 1e-12 ? normalize(value) : fallback;
 }
 
-vec3 GeometricNormal(Material material)
+vec3 GeometricNormal(bool doubleSided)
 {
     vec3 normal = SafeNormalize(inNormal, SafeNormalize(cross(dFdx(inWorldPos), dFdy(inWorldPos)), vec3(0, 0, 1)));
-    if (material.materialProperties.z > 0.5 && !(gl_FrontFacing == (inOrientation >= 0.0)))
+    if (doubleSided && !(gl_FrontFacing == (inOrientation >= 0.0)))
     {
         normal = -normal;
     }
     return normal;
+}
+
+vec3 GeometricNormal(Material material)
+{
+    return GeometricNormal(material.materialProperties.z > 0.5);
 }
 
 // Ray origins need the triangle plane, independent of interpolated or mapped normals.
@@ -70,21 +75,35 @@ mat3 SurfaceBasis(vec3 normal, vec2 uv, bool useAuthoredTangent, bool flipTangen
     return mat3(T, cross(normal, T) * (handedness < 0.0 ? -1.0 : 1.0), normal);
 }
 
-vec3 SurfaceNormal(Material material)
+vec3 MappedSurfaceNormal(vec3             geomN,
+                         int              normalTexIndex,
+                         int              normalTexSet,
+                         TextureTransform normalTransform,
+                         vec2             sampling,
+                         uint             encoding,
+                         float            scale,
+                         bool             doubleSided)
 {
-    vec3 N        = GeometricNormal(material);
-    vec2 uv       = MaterialTransformedUV(material, 2, material.normalTexSet, inUV, inUV1);
-    bool backface = material.materialProperties.z > 0.5 && !(gl_FrontFacing == (inOrientation >= 0.0));
-    // Explicit TANGENT is the authored tangent space. Texture coordinates only
-    // derive the frame when that attribute is absent.
-    mat3 basis = SurfaceBasis(N, uv, true, backface);
-    if (material.normalTexIndex >= 0)
+    vec3 N = geomN;
+    if (normalTexIndex >= 0)
     {
-        vec3 mapped = MaterialNormalVector(MaterialSlotTexture(material, 2, material.normalTexIndex, uv).xyz,
-                                           material.normalEncoding.x, material.surfaceProperties.z);
-        N           = SafeNormalize(basis * mapped, N);
+        vec2 uv       = MaterialTransformedUV(normalTransform, 2, normalTexSet, inUV, inUV1);
+        bool backface = doubleSided && !(gl_FrontFacing == (inOrientation >= 0.0));
+        // Explicit TANGENT is the authored tangent space. Texture coordinates only
+        // derive the frame when that attribute is absent.
+        mat3 basis  = SurfaceBasis(geomN, uv, true, backface);
+        vec3 mapped = MaterialNormalVector(MaterialBindingTexture(normalTexIndex, normalTransform, sampling, uv).xyz, encoding,
+                                           scale);
+        N           = SafeNormalize(basis * mapped, geomN);
     }
     return N;
+}
+
+vec3 SurfaceNormal(Material material)
+{
+    return MappedSurfaceNormal(GeometricNormal(material), material.normalTexIndex, material.normalTexSet,
+                               material.textureTransforms[2], material.textureSampling.xy, material.normalEncoding.x,
+                               material.surfaceProperties.z, material.materialProperties.z > 0.5);
 }
 
 // Schuessler et al. (2017): orient a normal-map microfacet towards the incident

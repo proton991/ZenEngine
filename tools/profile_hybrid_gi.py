@@ -133,7 +133,9 @@ def main():
     parser.add_argument('--backend', choices=('compute', 'hardware'), required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--nsight', type=Path, default=NSIGHT)
-    parser.add_argument('--start-after-ms', type=int, default=60000)
+    trigger = parser.add_mutually_exclusive_group()
+    trigger.add_argument('--start-after-ms', type=int, help='Elapsed-time trigger (default: 60000 ms)')
+    trigger.add_argument('--start-after-frames', type=int, help='Trigger after this many presents on a fixed-step replay')
     parser.add_argument('--frames', type=int, default=30)
     parser.add_argument('--max-duration-ms', type=int, default=9000)
     parser.add_argument('--async-compute', type=int, choices=(0, 1), default=1)
@@ -158,12 +160,17 @@ def main():
     parser.add_argument("--worker-timing", action="store_true", help="Record per-frame RHI CPU categories in the ZenApp profile")
     parser.add_argument("--gi-entry-frame", type=int, help="Request GI after profiling the initial PBR frames")
     args = parser.parse_args()
+    if args.start_after_frames is not None:
+        trigger_option, delay = '--start-after-frames', args.start_after_frames
+    else:
+        args.start_after_ms = 60000 if args.start_after_ms is None else args.start_after_ms
+        trigger_option, delay = '--start-after-ms', args.start_after_ms
     executable = args.exe.resolve(strict=True)
     if executable.stem.casefold() != 'zenapp':
         parser.error('Profiling must launch ZenApp directly; other executables and aliases are not accepted')
     if not 1 <= min(args.width, args.height) <= max(args.width, args.height) <= 8192:
         parser.error('Width and height must be in 1..8192')
-    if args.frames <= 0 or args.start_after_ms < 0 or not 0 < args.max_duration_ms < 10000:
+    if args.frames <= 0 or delay < 0 or not 0 < args.max_duration_ms < 10000:
         parser.error('Frames must be positive, delay nonnegative, and duration in 1..9999 ms')
     renderers = running_renderers()
     if renderers:
@@ -175,7 +182,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     launch_setup = out / 'setup.zenrender'
     launch_setup.write_bytes(source.read_bytes())
-    target_frames = max(30000, args.start_after_ms * 2 + args.frames)
+    target_frames = max(30000, delay * 2 + args.frames)
     application = [str(executable), f'--setup={launch_setup}', f'--backend={args.backend}',
                    f'--fullscreen={int(args.fullscreen)}', f'--width={args.width}', f'--height={args.height}',
                    '--rhi=threaded', f'--async-compute={args.async_compute}', f'--gpu-culling={args.gpu_culling}',
@@ -202,7 +209,7 @@ def main():
     command = [str(args.nsight), '--activity', 'GPU Trace Profiler', '--exe', str(executable),
                '--dir', str(ROOT), '--args', subprocess.list2cmdline(application[1:]),
                '--env', 'DISABLE_RTSS_LAYER=1; VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS;',
-               '--start-after-ms', str(args.start_after_ms), '--limit-to-frames', str(args.frames),
+               trigger_option, str(delay), '--limit-to-frames', str(args.frames),
                '--max-duration-ms', str(args.max_duration_ms), '--set-gpu-clocks', args.clocks,
                '--hes-enabled', str(int(args.hardware_events)),
                '--allocated-hes-buffer-memory-kb', str(args.hardware_events_kb),
@@ -266,7 +273,8 @@ def main():
     report['revisions'] = {name: dict(commit=commit, state=state) for name, commit, state in
                            re.findall(r'ZenApp build: (\w+) (\S+) (clean|dirty|unknown)', log)}
     report.update(application='ZenApp', backend=args.backend, clocks=args.clocks, setup=str(source),
-                  start_after_ms=args.start_after_ms, async_compute=args.async_compute, gpu_culling=args.gpu_culling,
+                  start_after_ms=args.start_after_ms, start_after_frames=args.start_after_frames,
+                  async_compute=args.async_compute, gpu_culling=args.gpu_culling,
                   fullscreen=args.fullscreen,
                   width=args.width, height=args.height, actual=actual, rtss_running=overlay,
                   hardware_events=args.hardware_events,

@@ -65,7 +65,7 @@ vec4 CatmullRomWeights(float t)
 vec3 DenoiseView(vec3 position)
 {
     vec3 direction = sceneUbo.viewPosition.w < 0.5 ? sceneUbo.lightInfo.yzw : sceneUbo.viewPosition.xyz - position;
-    return direction / max(length(direction), 1e-20);
+    return direction * inversesqrt(max(dot(direction, direction), 1e-40));
 }
 
 // Geometric rejection is shared by the pyramid, history fix and spatial filters.
@@ -84,7 +84,14 @@ vec2 DenoiseSurfaceTerms(GIDenoiseGuide center, GIDenoiseGuide sampleGuide)
 float DenoiseSurfaceWeight(GIDenoiseGuide center, GIDenoiseGuide sampleGuide)
 {
     vec2 terms = DenoiseSurfaceTerms(center, sampleGuide);
-    return terms.x > 0.0 ? exp(-terms.y) * pow(terms.x, 16.0) : 0.0;
+    if (terms.x <= 0.0)
+    {
+        return 0.0;
+    }
+    float sq = terms.x * terms.x;
+    float q4 = sq * sq;
+    float q8 = q4 * q4;
+    return exp2(-terms.y * 1.44269504) * (q8 * q8);
 }
 
 vec2 DenoiseLobeExponents(GIDenoiseGuide center, GIDenoiseGuide sampleGuide)

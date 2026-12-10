@@ -29,6 +29,7 @@ struct SceneMeshDraw
     sg::MeshTopology topology{sg::MeshTopology::Triangles};
 
     bool castsShadows{true}; // sg::SubMesh::castsShadows; shadow maps skip light fixtures.
+    bool restingDecal{false};
 };
 
 class HybridGIRenderer;

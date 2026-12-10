@@ -24,6 +24,19 @@ void GlossyPixelGradient(ivec2 p, ivec2 axis, GIDenoiseGuide center, out vec3 po
 // Coverage rays use the same alpha-tested geometry as shading rays.
 uvec2 GlossyCoverageGeometry(vec3 origin, vec3 direction)
 {
+#ifdef GLOSSY_RAY_QUERY
+    rayQueryEXT query;
+    uvec2       geometry = uvec2(~0u);
+    if (HardwareTraverse(query, origin, direction, 1e20, true, ZEN_RAY_MASK_ALL))
+    {
+        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+        {
+            geometry = uvec2(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true),
+                             rayQueryGetIntersectionGeometryIndexEXT(query, true));
+        }
+    }
+    return geometry;
+#else
     float end;
     hitPayload.material = ~0u;
     if (HardwareRayInterval(origin, direction, 1e20, end))
@@ -32,6 +45,7 @@ uvec2 GlossyCoverageGeometry(vec3 origin, vec3 direction)
         ZenTraceRay(sceneAccelerationStructure, 0u, ZEN_RAY_MASK_ALL, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
     }
     return hitPayload.material == ~0u ? uvec2(~0u) : hitPayload.reflectedGeometry;
+#endif
 }
 GIDenoiseGuide GlossySubpixelGuide(GIDenoiseGuide guide, mat2x3 dp, mat2x3 dn, vec2 offset)
 {
@@ -44,7 +58,7 @@ vec4 GlossySubpixelShading(GIDenoiseGuide guide, uint seed, float sky, vec3 cent
     vec3  direction = reflect(-DenoiseView(guide.position), guide.normal);
     float distance;
     uvec2 unused;
-    vec4  value  = GlossyTraceRay(guide, direction, seed, true, false, false, distance, unused);
+    vec4  value  = GlossyTraceRay(guide, direction, seed, true, false, false, distance, unused, 0.0, 0.0);
     value.rgb   += value.a * sky * (MaterialEnvironment(direction, guide.roughness) - centerSky);
     return value;
 }
@@ -63,14 +77,17 @@ vec4 GlossyPixelMirror(ivec2 p, GIDenoiseGuide guide, uint seed)
     ivec2      base            = ivec2(floor(GlossyCoordinate(vec2(p))));
     vec4       coarse[4];
     uvec2      geometries[4];
-    for (uint tap = 0u; tap < 4u; ++tap)
+    if (!curvedReceiver)
     {
-        ivec2 q               = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), ivec2(glossy.extent.xy) - 1);
-        uint  index           = GlossyIndex(q);
-        coarse[tap]           = glossyRaw[index * 2u];
-        GlossyHistory history = glossyCurrent[index];
-        bool          mirror  = history.position.w == guide.identity && unpackUnorm2x16(history.normal.z).x < glossy.control.w;
-        geometries[tap]       = mirror ? floatBitsToUint(glossyRaw[index * 2u + 1u].zw) : uvec2(~0u);
+        for (uint tap = 0u; tap < 4u; ++tap)
+        {
+            ivec2 q               = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), ivec2(glossy.extent.xy) - 1);
+            uint  index           = GlossyIndex(q);
+            coarse[tap]           = glossyRaw[index * 2u];
+            GlossyHistory history = glossyCurrent[index];
+            bool          mirror  = history.position.w == guide.identity && unpackUnorm2x16(history.normal.z).x < glossy.control.w;
+            geometries[tap]       = mirror ? floatBitsToUint(glossyRaw[index * 2u + 1u].zw) : uvec2(~0u);
+        }
     }
     uvec2 unresolved[4];
     vec2  firstOffset[4];
@@ -85,7 +102,7 @@ vec4 GlossyPixelMirror(ivec2 p, GIDenoiseGuide guide, uint seed)
             // Specular occlusion alone uses the material-aware shadow mask and transmittance.
             float distance;
             uvec2 unused;
-            value = GlossyTraceRay(sampleGuide, direction, seed, true, false, false, distance, unused);
+            value = GlossyTraceRay(sampleGuide, direction, seed, true, false, false, distance, unused, 0.0, 0.0);
         }
         else if (dot(sampleGuide.geometric, sampleGuide.geometric) > 0.0)
         {

@@ -129,13 +129,17 @@ vec3 ForwardGlassShadeOpaqueDirect(HardwareRayHit hit,
                                    bool           traceShadow,
                                    out bool       usedShadowRay)
 {
-    usedShadowRay    = false;
-    vec3     color   = vec3(0.0);
-    Material mat     = LoadRayHitMaterial(hit.material);
-    uvec3    vi      = RayVertexIndices(hit.ray.triangle);
-    vec3     weights = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
-    vec4     albedo  = RaySampleBaseAlbedo(mat, vi, hit.barycentrics);
-    if (mat.materialProperties.y > 0.5)
+    usedShadowRay       = false;
+    vec3  color         = vec3(0.0);
+    uint  matIndex      = hit.material;
+    vec4  surfProp      = materialData[matIndex].surfaceProperties;
+    vec4  matProp       = materialData[matIndex].materialProperties;
+    vec2  sampling      = materialData[matIndex].textureSampling.xy;
+    bool  specMode      = surfProp.w > 0.5;
+    uvec3 vi            = RayVertexIndices(hit.ray.triangle);
+    vec3  weights       = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
+    vec4  albedo        = RaySampleBaseAlbedoIndex(matIndex, specMode, vi, hit.barycentrics);
+    if (matProp.y > 0.5)
     {
         color = albedo.rgb;
     }
@@ -150,19 +154,24 @@ vec3 ForwardGlassShadeOpaqueDirect(HardwareRayHit hit,
 #endif
         vec3  hitV  = -rayDir;
         float hitNV = max(dot(hitN, hitV), 1e-4);
-        float metal = RaySampleMetallic(mat, vi, weights);
-        float rough =
-            clamp(mat.roughnessFactor * RaySampleSlotTexture(mat, 1, mat.mrTexIndex, mat.mrTexSet, vi, weights).g, 0.04, 1.0);
-        vec3 dielF0  = RayDielectricFresnel(mat, vi, weights, 1.0);
+        float metal = RaySampleMetallicIndex(matIndex, specMode, vi, weights);
+        float rough = clamp(materialData[matIndex].roughnessFactor
+                                * RaySampleBoundSlot(materialData[matIndex].mrTexIndex, materialData[matIndex].mrTexSet,
+                                                     materialData[matIndex].textureTransforms[1], sampling, vi, weights)
+                                      .g,
+                            0.04, 1.0);
+        vec3 dielF0  = RayDielectricFresnelIndex(matIndex, vi, weights, 1.0);
         vec3 f0      = mix(dielF0, albedo.rgb, metal);
         vec3 diffuse = albedo.rgb * (1.0 - metal);
-        if (mat.surfaceProperties.w > 0.5)
+        if (specMode)
         {
-            vec4 specRough  = MaterialSpecularRoughness(mat.specularGlossiness, RaySampleFeatureTexture(mat, 3, vi, weights));
-            f0              = specRough.rgb;
-            dielF0          = f0;
-            rough           = specRough.a;
-            diffuse        *= 1.0 - max(max(f0.r, f0.g), f0.b);
+            vec4 specRough = MaterialSpecularRoughness(
+                materialData[matIndex].specularGlossiness,
+                RaySampleBoundFeature(materialData[matIndex].featureTextures[3], sampling, vi, weights));
+            f0       = specRough.rgb;
+            dielF0   = f0;
+            rough    = specRough.a;
+            diffuse *= 1.0 - max(max(f0.r, f0.g), f0.b);
         }
         float envS    = sceneUbo.environment.x * sceneUbo.environment.z;
         vec2  brdf    = textureLod(lutBRDFMap, vec2(hitNV, rough), 0.0).rg;
@@ -241,10 +250,13 @@ vec3 ForwardGlassShadeOpaqueDirect(HardwareRayHit hit,
                 }
             }
         }
-        if (any(notEqual(mat.emissiveFactor.rgb, vec3(0.0))))
+        vec3 emissiveFactor = materialData[matIndex].emissiveFactor.rgb;
+        if (any(notEqual(emissiveFactor, vec3(0.0))))
         {
-            color += mat.emissiveFactor.rgb
-                   * RaySampleSlotTexture(mat, 4, mat.emissiveTexIndex, mat.emissiveTexSet, vi, weights).rgb;
+            color += emissiveFactor
+                   * RaySampleBoundSlot(materialData[matIndex].emissiveTexIndex, materialData[matIndex].emissiveTexSet,
+                                        materialData[matIndex].textureTransforms[4], sampling, vi, weights)
+                         .rgb;
         }
     }
     return max(color, vec3(0.0));
@@ -381,7 +393,7 @@ void ForwardEvaluateGlass(MaterialSurface s,
         {
             if (all(lessThanEqual(weight, vec3(1e-4))))
             {
-                if (hasBranch)
+                if (kTraceSolidMedia && hasBranch)
                 {
                     origin     = branchOrigin;
                     direction  = branchDir;
@@ -401,7 +413,7 @@ void ForwardEvaluateGlass(MaterialSurface s,
                 {
                     radiance += weight * ForwardGlassSky(direction, coneRough);
                 }
-                if (hasBranch)
+                if (kTraceSolidMedia && hasBranch)
                 {
                     origin     = branchOrigin;
                     direction  = branchDir;
@@ -427,29 +439,37 @@ void ForwardEvaluateGlass(MaterialSurface s,
                                                          usedShadowRay);
                 break;
             }
-            float segment      = length(hit.ray.position - prevPos);
-            weight            *= RayMediumAttenuation(media.materials[media.depth], segment);
-            prevPos       = hit.ray.position;
+            float segment = length(hit.ray.position - prevPos);
+            if (kTraceSolidMedia)
+            {
+                weight *= RayMediumAttenuation(media.materials[media.depth], segment);
+            }
+            prevPos = hit.ray.position;
 
-            Material mat      = LoadRayHitMaterial(hit.material);
-            if (!hit.frontFacing && mat.materialProperties.z < 0.5 && mat.sheenColorTransmission.w <= 0.0
-                && mat.diffuseTransmissionColorFactor.w <= 0.0)
+            uint matIndex = hit.material;
+            vec4 surfProp = materialData[matIndex].surfaceProperties;
+            vec4 matProp  = materialData[matIndex].materialProperties;
+            float trans   = materialData[matIndex].sheenColorTransmission.w;
+            if (!hit.frontFacing && matProp.z < 0.5 && trans <= 0.0
+                && materialData[matIndex].diffuseTransmissionColorFactor.w <= 0.0)
             {
                 origin = HybridTraceOrigin(hit.ray.position, -hit.ray.normal, 0.0);
                 continue;
             }
-            uvec3    vi       = RayVertexIndices(hit.ray.triangle);
-            vec3     weights  = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
-            vec4     albedo   = RaySampleBaseAlbedo(mat, vi, hit.barycentrics);
-            float    coverage = mat.surfaceProperties.y == 2.0 ? clamp(albedo.a, 0.0, 1.0) : 1.0;
-            float    trans    = mat.sheenColorTransmission.w;
+            bool  specMode = surfProp.w > 0.5;
+            vec2  sampling = materialData[matIndex].textureSampling.xy;
+            uvec3 vi       = RayVertexIndices(hit.ray.triangle);
+            vec3  weights  = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
+            vec4  albedo   = RaySampleBaseAlbedoIndex(matIndex, specMode, vi, hit.barycentrics);
+            float coverage = surfProp.y == 2.0 ? clamp(albedo.a, 0.0, 1.0) : 1.0;
             if (trans > 0.0)
             {
-                trans *= RaySampleFeatureTexture(mat, 9, vi, weights).r;
+                trans *= RaySampleBoundFeature(materialData[matIndex].featureTextures[9], sampling, vi, weights).r;
             }
-            bool  terminate   = !kTraceMaterialLayers || (coverage >= 0.999 && trans <= 1e-4);
-            bool  blendOnly   = !terminate && trans <= 1e-4;
-            bool  hitSolid    = !terminate && !blendOnly && kTraceSolidMedia && coverage >= 0.999 && mat.volumeIridescence.x > 0.0;
+            bool  terminate = !kTraceMaterialLayers || (coverage >= 0.999 && trans <= 1e-4);
+            bool  blendOnly = !terminate && trans <= 1e-4;
+            bool  hitSolid  = !terminate && !blendOnly && kTraceSolidMedia && coverage >= 0.999
+                           && materialData[matIndex].volumeIridescence.x > 0.0;
             float shadeWeight = terminate ? 1.0 : (blendOnly ? coverage : (hitSolid ? 0.0 : coverage * (1.0 - trans)));
             if (shadeWeight > 1e-4)
             {
@@ -493,7 +513,10 @@ void ForwardEvaluateGlass(MaterialSurface s,
                 origin  = HybridTraceOrigin(hit.ray.position, -hit.ray.normal, 0.0);
                 continue;
             }
-            float matRough = clamp(mat.roughnessFactor * RaySampleSlotTexture(mat, 1, mat.mrTexIndex, mat.mrTexSet, vi, weights).g,
+            float matRough = clamp(materialData[matIndex].roughnessFactor
+                                       * RaySampleBoundSlot(materialData[matIndex].mrTexIndex, materialData[matIndex].mrTexSet,
+                                                            materialData[matIndex].textureTransforms[1], sampling, vi, weights)
+                                             .g,
                                    0.001, 1.0);
             coneRough      = max(coneRough, matRough);
             vec3  smoothN  = RayInterfaceNormal(hit.ray, direction);
@@ -503,10 +526,10 @@ void ForwardEvaluateGlass(MaterialSurface s,
                 smoothN = hit.ray.normal;
                 cosI    = clamp(-dot(smoothN, direction), 1e-4, 1.0);
             }
-            vec3 hitDiffuse = albedo.rgb * (1.0 - RaySampleMetallic(mat, vi, weights));
+            vec3 hitDiffuse = albedo.rgb * (1.0 - RaySampleMetallicIndex(matIndex, specMode, vi, weights));
             if (!hitSolid)
             {
-                vec3 F       = RayDielectricFresnel(mat, vi, weights, cosI);
+                vec3 F       = RayDielectricFresnelIndex(matIndex, vi, weights, cosI);
                 vec3 optical = trans * hitDiffuse * (vec3(1.0) - F);
                 weight      *= clamp(vec3(1.0 - coverage) + coverage * optical, vec3(0.0), vec3(1.0));
                 origin       = HybridTraceOrigin(hit.ray.position, -hit.ray.normal, 0.0);

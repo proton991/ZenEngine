@@ -1,5 +1,8 @@
 #ifndef ZEN_SCREEN_PROBE_CONSTANTS
 #define ZEN_SCREEN_PROBE_CONSTANTS
+// The horizontal glossy filter maps one 8 x 8 workgroup onto a single row.
+#define ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH 64u
+
 #define ZEN_GLOSSY_RECEIVER_SPACING     2
 #define ZEN_SCREEN_PROBE_SPACING        16u
 #define ZEN_SCREEN_PROBE_RAYS           16

@@ -7,6 +7,7 @@
 #include "SceneGraph/Scene.h"
 #include "AssetLib/TextureLoader.h"
 
+#include "ZenFoundation/Utils/ThreadPool.h"
 #include <gli/gli.hpp>
 #include <glm/packing.hpp>
 #include <filesystem>
@@ -73,6 +74,89 @@ void GroupSceneImages(const HeapVector<sg::Texture*>&                    texture
     std::stable_sort(order.begin(), order.end(),
                      [&groups](uint32_t left, uint32_t right) { return groups[left] < groups[right]; });
 }
+
+using ImageLease = SharedPtr<const asset::ImagePixels, MultiThreadCounter>;
+
+ImageLease ReadSceneImage(const sg::Texture* texture)
+{
+    ImageLease  lease;
+    std::string error;
+    if (!asset::ResolveImagePixels(texture->pixels, lease, &error))
+    {
+        LOGE("Cannot read texture '{}': {}", texture->GetName(), error);
+    }
+    return lease;
+}
+
+// Read independent package parts while the render thread stages the preceding images.
+// Limit the lookahead for large textures and never hold a decoded copy for each view.
+class SceneImagePrefetch
+{
+public:
+    SceneImagePrefetch(const HeapVector<sg::Texture*>& textures, const HeapVector<uint32_t>& order)
+    {
+        const asset::ImagePixels* previous = nullptr;
+        uint64_t                  largest  = 1;
+        for (uint32_t index : order)
+        {
+            const sg::Texture* texture = textures[index];
+            if (texture->UsesSharedPixels() && texture->pixels->payloadSource && previous != texture->pixels.Get())
+            {
+                m_images.push_back(texture);
+                previous      = texture->pixels.Get();
+                uint64_t base = 0;
+                if (GetTextureFormatLevelSize(static_cast<DataFormat>(previous->format), previous->width, previous->height,
+                                              previous->arrayLayers, base))
+                {
+                    largest = std::max(largest, base);
+                }
+                else
+                {
+                    largest = UINT64_MAX;
+                }
+            }
+        }
+        // Budget base levels across the read-ahead jobs; mip storage and codec scratch are additional.
+        constexpr uint64_t lookaheadBaseBytes = 384ull << 20;
+        const size_t       slots =
+            std::min<uint64_t>({m_images.size(), 6u, std::thread::hardware_concurrency(), lookaheadBaseBytes / largest});
+        if (slots > 1)
+        {
+            m_workers.Resize(static_cast<uint32_t>(slots));
+            for (size_t index = 0; index < slots; ++index)
+            {
+                m_reads.push_back(m_workers.Push(&ReadSceneImage, m_images[index]));
+            }
+        }
+    }
+
+    ImageLease Next(const sg::Texture* texture)
+    {
+        ImageLease lease;
+        if (m_reads.empty())
+        {
+            lease = ReadSceneImage(texture);
+        }
+        else
+        {
+            std::future<ImageLease>& slot = m_reads[m_next % m_reads.size()];
+            lease                         = slot.get();
+            const size_t lookahead        = m_next + m_reads.size();
+            if (lookahead < m_images.size())
+            {
+                slot = m_workers.Push(&ReadSceneImage, m_images[lookahead]);
+            }
+            ++m_next;
+        }
+        return lease;
+    }
+
+private:
+    HeapVector<const sg::Texture*>      m_images;
+    ThreadPool<void, uint32_t>          m_workers;
+    HeapVector<std::future<ImageLease>> m_reads;
+    size_t                              m_next{0};
+};
 
 bool ValidSceneAtlasRegion(const sg::Texture& texture, const sg::Scene& scene, const RHIGPUInfo& gpu)
 {
@@ -514,7 +598,9 @@ RHITexture* TextureManager::LoadTexture2D(const std::string& file, bool requireM
     return result;
 }
 
-void TextureManager::LoadSceneTextures(const sg::Scene* pScene, HeapVector<RHITextureView*>& outTextures)
+void TextureManager::LoadSceneTextures(const sg::Scene*             pScene,
+                                       HeapVector<RHITextureView*>& outTextures,
+                                       const SceneTextureVisitor&   visitTexture)
 {
     if (pScene == nullptr)
     {
@@ -527,6 +613,7 @@ void TextureManager::LoadSceneTextures(const sg::Scene* pScene, HeapVector<RHITe
         HashMap<const asset::ImagePixels*, SceneImageUse> uses;
         GroupSceneImages(textures, order, uses);
         HashMap<const asset::ImagePixels*, HashMap<uint32_t, SceneImagePage>> images;
+        SceneImagePrefetch                                                    prefetch(textures, order);
         const size_t                                                          first = outTextures.size();
         outTextures.resize(first + textures.size());
         SharedPtr<const asset::ImagePixels, MultiThreadCounter> lease;
@@ -539,19 +626,13 @@ void TextureManager::LoadSceneTextures(const sg::Scene* pScene, HeapVector<RHITe
             const bool                deferred = image != nullptr && image->payloadSource;
             if (image != leased)
             {
-                // Views of one image are adjacent: resolve a deferred payload once and release it
-                // before the next image, so at most one decoded image stays resident.
                 lease.Reset();
                 leased   = image;
                 resolved = true;
                 if (deferred)
                 {
-                    std::string failure;
-                    resolved = asset::ResolveImagePixels(source->pixels, lease, &failure);
-                    if (!resolved)
-                    {
-                        LOGE("Cannot read texture '{}': {}", source->GetName(), failure);
-                    }
+                    lease    = prefetch.Next(source);
+                    resolved = bool(lease);
                 }
             }
             const sg::Texture  resident(*source, lease);
@@ -705,6 +786,10 @@ void TextureManager::LoadSceneTextures(const sg::Scene* pScene, HeapVector<RHITe
                 SceneImagePage& stored = pages[storageKey];
                 stored.texture         = pTexture;
                 stored.views.try_emplace(viewKey, view);
+            }
+            if (visitTexture && resolved)
+            {
+                visitTexture(*source, *pSgTexture);
             }
             outTextures[first + textureIndex] = view;
         }

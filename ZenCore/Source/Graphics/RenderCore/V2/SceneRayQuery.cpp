@@ -76,16 +76,55 @@ bool MaterialIsTransmissive(const sg::MaterialData& material)
 RayTransmissionMode RenderScene::GetRayTransmissionMode() const
 {
     RayTransmissionMode result = RayTransmissionMode::Binary;
-    for (const sg::MaterialData& material : m_materialsData)
+    if (m_pScene != nullptr)
     {
-        if (material.sheenColorTransmission.w > 0.0f && material.volumeIridescence.x > 0.0f)
+        for (const sg::Node* node : m_pScene->GetRenderableNodes())
         {
-            result = RayTransmissionMode::Volume;
-            break;
+            const uint32_t instance = node->GetRenderableIndex();
+            if (GetInstanceMask(instance) != 0)
+            {
+                const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+                for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
+                {
+                    const sg::SubMesh* primitive     = subMeshes[subMeshIndex];
+                    const uint32_t     materialIndex = primitive->GetMaterial()->index;
+                    if (primitive->topology == sg::MeshTopology::Triangles && primitive->GetIndexCount() != 0
+                        && materialIndex < m_materialsData.size() && !IsGIEnclosureDisabled(instance, materialIndex)
+                        && !IsRestingDecal(instance, subMeshIndex))
+                    {
+                        const sg::MaterialData& material = m_materialsData[materialIndex];
+                        if (material.sheenColorTransmission.w > 0.0f && material.volumeIridescence.x > 0.0f)
+                        {
+                            result = RayTransmissionMode::Volume;
+                            break;
+                        }
+                        if (MaterialIsTransmissive(material)
+                            || material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend))
+                        {
+                            result = RayTransmissionMode::Thin;
+                        }
+                    }
+                }
+                if (result == RayTransmissionMode::Volume)
+                {
+                    break;
+                }
+            }
         }
-        if (MaterialIsTransmissive(material) || material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend))
+    }
+    else
+    {
+        for (const sg::MaterialData& material : m_materialsData)
         {
-            result = RayTransmissionMode::Thin;
+            if (material.sheenColorTransmission.w > 0.0f && material.volumeIridescence.x > 0.0f)
+            {
+                result = RayTransmissionMode::Volume;
+                break;
+            }
+            if (MaterialIsTransmissive(material) || material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend))
+            {
+                result = RayTransmissionMode::Thin;
+            }
         }
     }
     return result;
@@ -132,6 +171,16 @@ const SceneRayQuery::Generation& SceneRayQuery::Current() const
 bool SceneRayQuery::IsReady() const
 {
     return !m_device->AreSubmissionsBlocked() && Current().tlas != nullptr;
+}
+
+bool SceneRayQuery::HasNonOpaqueShadowCasters() const
+{
+    return Current().hasNonOpaqueShadowCasters;
+}
+
+bool SceneRayQuery::HasNonOpaqueGeometries() const
+{
+    return Current().hasNonOpaqueGeometries;
 }
 
 uint64_t SceneRayQuery::GetGeneration() const
@@ -393,6 +442,7 @@ bool SceneRayQuery::PrepareMesh(RenderScene&            scene,
                 micromap->Attach(geometry);
             }
             build.micromaps.push_back(std::move(micromap));
+            build.hasNonOpaque |= !geometry.opaque;
             build.geometries.push_back(geometry);
             metadata.push_back({primitive->GetFirstIndex(), material, geometry.indexCount / 3, 0});
             primitivesValid &= geometry.indexCount % 3 == 0 && primitive->GetFirstIndex() <= scene.GetIndices().size()
@@ -493,6 +543,8 @@ bool SceneRayQuery::Prepare(RenderScene& scene, uint64_t budgetBytes)
         m_device->DeferReleaseResource(mesh.structure);
     }
     m_pending.meshes.clear();
+    m_pending.hasNonOpaqueShadowCasters = false;
+    m_pending.hasNonOpaqueGeometries    = false;
     RetireReleasedMemory(previousBytes);
     HeapVector<glm::uvec4>                       geometryMetadata;
     HeapVector<glm::uvec4>                       instanceMetadata;
@@ -530,6 +582,11 @@ bool SceneRayQuery::Prepare(RenderScene& scene, uint64_t budgetBytes)
                         instances.push_back(instance);
                         instanceMeshes.push_back(meshIndex);
                         instanceMetadata.push_back({node->GetRenderableIndex(), mesh.metadataOffset, 0, 0});
+                        m_pending.hasNonOpaqueGeometries |= mesh.hasNonOpaque;
+                        if (!mesh.lightFixtures)
+                        {
+                            m_pending.hasNonOpaqueShadowCasters |= mesh.hasNonOpaque;
+                        }
                     }
                 }
             }

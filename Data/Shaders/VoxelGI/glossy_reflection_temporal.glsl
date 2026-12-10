@@ -1,7 +1,9 @@
 #define GLOSSY_HISTORY_WRITE
 #define GLOSSY_RAW_READ
+#define GLOSSY_TILE_MASK_WRITE
 #include "glossy_reflection.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
+shared uint sTileGlossy;
 
 void GlossySampleReprojection(vec4           clip,
                               GIDenoiseGuide guide,
@@ -171,9 +173,27 @@ bool GlossyReflectionCorrespondence(ivec2 p, inout GIDenoiseGuide point, vec3 vi
 
 void main()
 {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        sTileGlossy = 0u;
+    }
+    barrier();
+    ivec2 p             = ivec2(gl_GlobalInvocationID.xy);
+    bool  cellHasGlossy = false;
     if (GlossyInView(p))
     {
+        if (hybrid.rejection.y > 0.0)
+        {
+            vec2  gatherUv   = (vec2(p * ZEN_GLOSSY_RECEIVER_SPACING) + 1.0) / vec2(hybrid.resolution.xy);
+            uvec4 ids        = textureGather(receiverSurface, gatherUv, 1);
+            vec4  rough4     = textureGather(receiverRoughness, gatherUv, 1);
+            vec4  coatAniso4 = textureGather(receiverRoughness, gatherUv, 2);
+            cellHasGlossy =
+                (ids.x != 0u && (rough4.x < glossy.control.z || (coatAniso4.x > (0.5 / 255.0) && coatAniso4.x < (254.5 / 255.0))))
+                || (ids.y != 0u && (rough4.y < glossy.control.z || (coatAniso4.y > (0.5 / 255.0) && coatAniso4.y < (254.5 / 255.0))))
+                || (ids.z != 0u && (rough4.z < glossy.control.z || (coatAniso4.z > (0.5 / 255.0) && coatAniso4.z < (254.5 / 255.0))))
+                || (ids.w != 0u && (rough4.w < glossy.control.z || (coatAniso4.w > (0.5 / 255.0) && coatAniso4.w < (254.5 / 255.0))));
+        }
         uint           index  = GlossyIndex(p);
         ivec2          pixel  = GlossyPixel(p);
         GIDenoiseGuide guide  = GlossyGuide(pixel);
@@ -187,8 +207,7 @@ void main()
             float rawDist  = glossyRaw[index * 2u + 1u].x;
             float distance = mirror ? rawDist : unpackHalf2x16(floatBitsToUint(rawDist)).x;
             vec3  view            = DenoiseView(guide.position);
-            bool  parallax        = hybrid.previousViewPosition != sceneUbo.viewPosition
-                                 || (sceneUbo.viewPosition.w < .5 && hybrid.previousViewDirection.xyz != sceneUbo.lightInfo.yzw);
+            bool  parallax        = !GlossyViewDirectionsUnchanged();
             vec3  virtualPosition = guide.position - view * distance;
             vec4  slow = vec4(0), fast = vec4(0), moments = vec4(0);
             float weight       = 0.0;
@@ -270,7 +289,9 @@ void main()
             }
             moments                             /= max(weight, 1e-20);
             const float kGlossyStationaryFrames  = 64.0;
-            bool        stationary               = historyState == 1u && hybrid.resolution.w != 0u;
+            // A perspective camera rotating about its eye keeps the outgoing direction at each
+            // reprojected surface point. Its accepted history has the same angular support.
+            bool        stationary               = historyState == 1u && !parallax;
             float       ageLimit                 = stationary ? kGlossyStationaryFrames : kGlossyHistoryFrames;
             bool        stale                    = historyState == 2u && mirror && survivingAge > kGlossyHistoryFrames;
             float       age                      = weight >= .01 && !stale ? min(survivingAge + 1.0, ageLimit) : 1.0;
@@ -306,5 +327,15 @@ void main()
                       packUnorm2x16(EncodeGBufferNormal(guide.geometric)));
         }
         glossyCurrent[index] = result;
+    }
+    if (subgroupBallot(cellHasGlossy) != uvec4(0u) && subgroupElect())
+    {
+        atomicOr(sTileGlossy, 1u);
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        uvec2 tileGrid = (glossy.extent.xy + 7u) >> 3u;
+        glossyTileMask[gl_WorkGroupID.y * tileGrid.x + gl_WorkGroupID.x] = sTileGlossy;
     }
 }

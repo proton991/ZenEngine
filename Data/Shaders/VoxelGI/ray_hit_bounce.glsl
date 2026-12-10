@@ -1,7 +1,6 @@
 layout(set = 1, binding = 128) uniform sampler2D secondaryBRDFMap;
 
 vec3 RayHitBounceReflectance(HybridRayResult hit,
-                             Material        material,
                              vec3            normal,
                              vec3            view,
                              out vec3        emission,
@@ -9,7 +8,7 @@ vec3 RayHitBounceReflectance(HybridRayResult hit,
 {
     vec4  f0Roughness;
     float nDotV       = dot(normal, view);
-    vec3  reflectance = RayHitReflectance(hit, material, clamp(nDotV, 0.0, 1.0), emission, f0Roughness);
+    vec3  reflectance = RayHitReflectance(hit, clamp(nDotV, 0.0, 1.0), emission, f0Roughness);
     cacheNormal       = vec4(normal, 1.0);
     if (giCache.grid.z > 0.0 && nDotV > 0.0)
     {

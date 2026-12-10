@@ -11,6 +11,7 @@ layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
 #define SCREEN_PROBE_SOURCE_SPECULAR
 #include "screen_probe_source_lights.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
+shared vec4 residualRow[ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH];
 
 // Subtract each rough coarse texel's own prefiltered sky expectation before spatial filtering.
 // That leaves scene hit radiance plus a zero-mean directional sky residual so spatial passes
@@ -37,20 +38,41 @@ vec4 GlossyResidualSample(ivec2 q, GlossyHistory history, GIDenoiseGuide guide, 
 
 void main()
 {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (GlossyInView(p))
+    bool  firstPass     = glossy.extent.w == 1u;
+    uint  lane          = gl_LocalInvocationIndex;
+    ivec2 p             = firstPass ? ivec2(gl_WorkGroupID.x * ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH + lane, gl_WorkGroupID.y)
+                                    : ivec2(gl_GlobalInvocationID.xy);
+    bool  valid         = GlossyInView(p);
+    bool  shareResidual = firstPass && glossy.control.y != 0.0 && gi.lighting.y != 0.0;
+
+    uint           index;
+    GlossyHistory  center;
+    GIDenoiseGuide guide;
+    float          aniso;
+    vec4           result;
+    if (valid)
     {
-        uint           index      = GlossyIndex(p);
-        GlossyHistory  center     = glossyCurrent[index];
-        GIDenoiseGuide guide        = GlossyHistoryGuide(center, true);
-        float          aniso      = GlossyHistoryAnisotropy(center);
-        uint           passIndex    = glossy.extent.w;
-        bool           firstPass    = passIndex == 1u;
+        index  = GlossyIndex(p);
+        center = glossyCurrent[index];
+        guide  = GlossyHistoryGuide(center, true);
+        aniso  = GlossyHistoryAnisotropy(center);
+        result = firstPass ? GlossyResidualSample(p, center, guide, aniso) : glossyFiltered[2u * index];
+        if (shareResidual)
+        {
+            residualRow[lane] = result;
+        }
+    }
+    if (shareResidual)
+    {
+        // All lanes rendezvous, including lanes past the end of the last partial row segment.
+        barrier();
+    }
+    if (valid)
+    {
         bool           horizontal   = firstPass;
         bool           measured     = center.moments.z > 0.0;
         bool           mirror       = aniso <= 0.0 && guide.roughness < glossy.control.w;
         bool           filterDirect = !mirror && GlossyReceiver(guide, aniso) && GlossyHasReflectedLights();
-        vec4           result       = firstPass ? GlossyResidualSample(p, center, guide, aniso) : glossyFiltered[2u * index];
         vec3           directSum    = filterDirect ? (firstPass ? glossyRaw[2u * index + 1u].yzw : glossyFiltered[2u * index + 1u].rgb)
                                                    : vec3(0.0);
         float          centerLuma   = GlossyLuma(result.rgb);
@@ -186,8 +208,19 @@ void main()
                     }
                     if (step <= radius && mass > 0.0)
                     {
-                        vec4 value = firstPass ? GlossyResidualSample(q, sampleHistory, sampleGuide, sampleAniso)
-                                               : glossyFiltered[2u * other];
+                        vec4 value;
+                        if (firstPass)
+                        {
+                            int  neighborLane = int(lane) + offset;
+                            bool cached =
+                                shareResidual && neighborLane >= 0 && neighborLane < int(ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH);
+                            value = cached ? residualRow[neighborLane]
+                                           : GlossyResidualSample(q, sampleHistory, sampleGuide, sampleAniso);
+                        }
+                        else
+                        {
+                            value = glossyFiltered[2u * other];
+                        }
                         float weight = geomWeight * spatialWeight;
                         if (mirror)
                         {

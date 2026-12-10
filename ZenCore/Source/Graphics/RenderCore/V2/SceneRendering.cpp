@@ -86,7 +86,10 @@ bool SceneRendering::SetEnvironmentLighting(float intensity, float rotationDegre
     return valid;
 }
 
-bool SceneRendering::PrepareScene(asset::LoadedScene& candidate, sg::Camera& camera, std::string& error)
+bool SceneRendering::PrepareScene(asset::LoadedScene&        candidate,
+                                  sg::Camera&                camera,
+                                  std::string&               error,
+                                  const SceneTextureVisitor& visitTexture)
 {
     DiscardScene();
 
@@ -121,7 +124,7 @@ bool SceneRendering::PrepareScene(asset::LoadedScene& candidate, sg::Camera& cam
 
         m_pendingScene           = MakeUnique<rc::RenderScene>(&m_device, data);
 
-        valid                    = m_pendingScene->Init()
+        valid                    = m_pendingScene->Init(visitTexture)
                                 && m_pendingScene->SetEnvironmentLighting(m_environment.intensity, m_environment.rotationDegrees,
                                                                           m_environment.lighting, m_environment.skybox);
     }

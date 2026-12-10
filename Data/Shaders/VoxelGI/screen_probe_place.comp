@@ -1,7 +1,10 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #define SCREEN_PROBE_READ_WRITE
 #define SCREEN_PROBE_COMPUTE
+#define SCREEN_PROBE_ACTIVE_WRITE
 #include "screen_probe.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const bool kAdaptive = false;
@@ -247,9 +250,23 @@ bool EvaluatePredecessorCandidate(ScreenProbe probe,
     }
     return false;
 }
+void UpdateActiveProbeDispatch(uint total)
+{
+    uint g1 = total;
+    atomicMax(activeProbeArgs[0].x, min(g1, 256u));
+    atomicMax(activeProbeArgs[0].y, (g1 + 255u) >> 8u);
+    uint g4 = (total + 3u) >> 2u;
+    atomicMax(activeProbeArgs[1].x, min(g4, 256u));
+    atomicMax(activeProbeArgs[1].y, (g4 + 255u) >> 8u);
+    uint g64 = (total + 63u) >> 6u;
+    atomicMax(activeProbeArgs[2].x, min(g64, 256u));
+    atomicMax(activeProbeArgs[2].y, (g64 + 255u) >> 8u);
+}
+
 void main()
 {
-    uint index = kAdaptive ? ProbeGroupIndex() + screenProbe.grid.z : ProbeInvocationIndex(64u);
+    uint index    = kAdaptive ? ProbeGroupIndex() + screenProbe.grid.z : ProbeInvocationIndex(64u);
+    bool isActive = false;
     if (index < (kAdaptive ? screenProbe.grid.w : screenProbe.grid.z))
     {
         uint        tile           = ProbeBaseTile(index);
@@ -372,5 +389,35 @@ void main()
             }
         }
         probes[index] = probe;
+        isActive      = probe.position.w != 0.0;
+    }
+    if (kAdaptive)
+    {
+        if (isActive)
+        {
+            uint slot             = atomicAdd(activeProbeArgs[0].w, 1u);
+            activeProbeList[slot] = index;
+            UpdateActiveProbeDispatch(slot + 1u);
+        }
+    }
+    else
+    {
+        uvec4 activeBallot = subgroupBallot(isActive);
+        uint  activeCount  = subgroupBallotBitCount(activeBallot);
+        if (activeCount > 0u)
+        {
+            uint baseSlot = 0u;
+            if (subgroupElect())
+            {
+                baseSlot = atomicAdd(activeProbeArgs[0].w, activeCount);
+                UpdateActiveProbeDispatch(baseSlot + activeCount);
+            }
+            baseSlot = subgroupBroadcastFirst(baseSlot);
+            if (isActive)
+            {
+                uint slot             = baseSlot + subgroupBallotExclusiveBitCount(activeBallot);
+                activeProbeList[slot] = index;
+            }
+        }
     }
 }

@@ -84,7 +84,7 @@ public:
     }
 
     // False leaves a partially initialized scene that must be destroyed, never published.
-    bool Init();
+    bool Init(const SceneTextureVisitor& visitTexture = {});
 
     // Allocation and upload admission only; RenderDevice drains uploads before publication.
     bool HasRequiredResources() const;
@@ -95,7 +95,7 @@ public:
 
     void LoadSceneMaterials();
 
-    void LoadSceneTextures();
+    void LoadSceneTextures(const SceneTextureVisitor& visitTexture = {});
 
     void PrepareBuffers();
 

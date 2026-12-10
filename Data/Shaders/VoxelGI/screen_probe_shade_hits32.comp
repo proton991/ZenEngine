@@ -4,4 +4,5 @@
 #include "../Common/opacity_micromap.glsl"
 #define HYBRID_HARDWARE_PROVIDER
 #define SCREEN_PROBE_SHADE_HITS
+#define SCREEN_PROBE_SHADE_MISS
 #include "screen_probe_trace.glsl"

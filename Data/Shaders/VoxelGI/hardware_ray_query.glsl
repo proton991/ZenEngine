@@ -52,59 +52,92 @@ bool HardwareTraverse(rayQueryEXT query, vec3 origin, vec3 direction, float maxi
     return intersects;
 }
 // Light fixtures (sg::SubMesh::castsShadows) never block visibility.
-// Returns RGB transmittance across transmissive, volumetric and partial-alpha blockers.
-// Opaque blockers retain hardware gl_RayFlagsTerminateOnFirstHitEXT early-out with zero any-hit cost.
-vec3 HardwareRayTransmittance(vec3 origin, vec3 direction, float maximumDistance)
+// Returns RGB transmittance across transmissive, volumetric and partial-alpha blockers
+// along a finite segment already clipped by HardwareRayInterval.
+vec3 HardwareRayTransmittanceInterval(vec3 origin, vec3 direction, float end)
 {
     if (!kTraceMaterialLayers)
     {
         rayQueryEXT query;
-        bool        blocked = false;
-        if (HardwareTraverse(query, origin, direction, maximumDistance, false, ZEN_RAY_MASK_SHADOW_CASTER))
-        {
-            blocked = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
-        }
-        return vec3(blocked ? 0.0 : 1.0);
-    }
-    float end;
-    vec3  transmittance = vec3(1.0);
-    if (HardwareRayInterval(origin, direction, maximumDistance, end))
-    {
+        uint        flags = gl_RayFlagsTerminateOnFirstHitEXT | (kOpaqueShadowCasters ? gl_RayFlagsOpaqueEXT : 0u);
 #ifdef HYBRID_COUNT_RAYS
         ++issuedHardwareRays[issuedRayFeature];
         ++traceBreakdown[issuedRayPurpose != 0u ? issuedRayPurpose : (issuedRayFeature == 3u ? 3u : 0u)];
 #endif
-        vec3        opticalDepth = vec3(0.0);
-        vec3        openSigma    = vec3(0.0);
-        rayQueryEXT query;
-        rayQueryInitializeEXT(query, sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT, ZEN_RAY_MASK_SHADOW_CASTER,
-                              origin, 0.0, direction, end);
-        while (rayQueryProceedEXT(query))
+        rayQueryInitializeEXT(query, sceneAccelerationStructure, flags, ZEN_RAY_MASK_SHADOW_CASTER, origin, 0.0, direction, end);
+        if (kOpaqueShadowCasters)
         {
-#ifdef HYBRID_COUNT_RAYS
-            ++hardwareCandidates[issuedRayFeature];
-#endif
-            if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
-            {
-                uvec4 triangle = RayTriangle(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false),
-                                             rayQueryGetIntersectionGeometryIndexEXT(query, false),
-                                             rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
-                if (RayAccumulateShadowCandidate(triangle, rayQueryGetIntersectionBarycentricsEXT(query, false), direction,
-                                                 rayQueryGetIntersectionTEXT(query, false), transmittance, opticalDepth,
-                                                 openSigma))
-                {
-                    rayQueryConfirmIntersectionEXT(query);
-                }
-            }
-        }
-        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
-        {
-            transmittance = vec3(0.0);
+            rayQueryProceedEXT(query);
         }
         else
         {
-            transmittance = RayFinalizeTransmittance(transmittance, opticalDepth, openSigma, end);
+            while (rayQueryProceedEXT(query))
+            {
+#ifdef HYBRID_COUNT_RAYS
+                ++hardwareCandidates[issuedRayFeature];
+#endif
+                if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+                {
+                    uvec4 triangle = RayTriangle(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false),
+                                                 rayQueryGetIntersectionGeometryIndexEXT(query, false),
+                                                 rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+                    if (RayCandidateAccepted(triangle, rayQueryGetIntersectionBarycentricsEXT(query, false)))
+                    {
+                        rayQueryConfirmIntersectionEXT(query);
+                    }
+                }
+            }
         }
+        bool blocked = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+        return vec3(blocked ? 0.0 : 1.0);
+    }
+    vec3 transmittance = vec3(1.0);
+#ifdef HYBRID_COUNT_RAYS
+    ++issuedHardwareRays[issuedRayFeature];
+    ++traceBreakdown[issuedRayPurpose != 0u ? issuedRayPurpose : (issuedRayFeature == 3u ? 3u : 0u)];
+#endif
+    vec3        opticalDepth = vec3(0.0);
+    vec3        openSigma    = vec3(0.0);
+    bool        anyCandidate = false;
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT, ZEN_RAY_MASK_SHADOW_CASTER,
+                          origin, 0.0, direction, end);
+    while (rayQueryProceedEXT(query))
+    {
+        anyCandidate = true;
+#ifdef HYBRID_COUNT_RAYS
+        ++hardwareCandidates[issuedRayFeature];
+#endif
+        if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            uvec4 triangle = RayTriangle(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false),
+                                         rayQueryGetIntersectionGeometryIndexEXT(query, false),
+                                         rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+            if (RayAccumulateShadowCandidate(triangle, rayQueryGetIntersectionBarycentricsEXT(query, false), direction,
+                                             rayQueryGetIntersectionTEXT(query, false), transmittance, opticalDepth, openSigma))
+            {
+                rayQueryConfirmIntersectionEXT(query);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+    {
+        transmittance = vec3(0.0);
+    }
+    else if (anyCandidate && kTraceSolidMedia)
+    {
+        transmittance = RayFinalizeTransmittance(transmittance, opticalDepth, openSigma, end);
+    }
+    return transmittance;
+}
+
+vec3 HardwareRayTransmittance(vec3 origin, vec3 direction, float maximumDistance)
+{
+    float end;
+    vec3  transmittance = vec3(1.0);
+    if (HardwareRayInterval(origin, direction, maximumDistance, end))
+    {
+        transmittance = HardwareRayTransmittanceInterval(origin, direction, end);
     }
     return transmittance;
 }

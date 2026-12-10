@@ -17,10 +17,12 @@ vec3 EvaluateLight(SceneLight light, vec3 position, out vec3 direction, out floa
     {
         vec3  delta            = light.positionRange.xyz - position;
         float distanceSquared  = dot(delta, delta);
-        distanceToLight        = sqrt(distanceSquared);
-        direction              = delta / max(distanceToLight, 1e-6);
+        float invDist          = inversesqrt(max(distanceSquared, 1e-12));
+        distanceToLight        = distanceSquared * invDist;
+        direction              = delta * invDist;
         float relativeDistance = light.positionRange.w > 0.0 ? distanceToLight / light.positionRange.w : 0.0;
-        float cutoff           = clamp(1.0 - pow(relativeDistance, 4.0), 0.0, 1.0);
+        float rel2             = relativeDistance * relativeDistance;
+        float cutoff           = clamp(1.0 - rel2 * rel2, 0.0, 1.0);
         attenuation            = cutoff / max(distanceSquared, 1e-6);
         if (type == 2)
         {

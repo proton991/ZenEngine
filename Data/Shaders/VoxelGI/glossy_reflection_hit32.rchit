@@ -3,6 +3,7 @@
 #extension GL_EXT_ray_tracing : require
 #define NATIVE_WORLD_CACHE
 #define NATIVE_GLOSSY_CACHE
+#define GLOSSY_LIGHT_OCCLUDERS
 #define WRC_LIGHTING_WRITE
 #define HYBRID_HARDWARE_PROVIDER
 #define HYBRID_RAY_PIPELINE

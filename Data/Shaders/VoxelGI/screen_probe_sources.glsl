@@ -91,15 +91,14 @@ vec3 ProbeSourceTransmittance(vec3 origin, vec3 direction)
         }
         float segment  = length(hit.ray.position - origin);
         weight        *= RayMediumAttenuation(media.materials[media.depth], segment);
-        Material mat   = LoadRayHitMaterial(hit.material);
-        float    coverage;
-        vec3     transmission;
-        bool     continues = RayLayerContinuation(hit.ray.triangle, hit.barycentrics, mat, direction, coverage, transmission);
+        float coverage;
+        vec3  transmission;
+        bool  continues = RayLayerContinuation(hit.ray.triangle, hit.barycentrics, direction, coverage, transmission);
         if (!continues)
         {
             break;
         }
-        uint crossing  = RayLayerCrossing(continues, coverage, mat, hit.ray.triangle, direction);
+        uint crossing  = RayLayerCrossing(continues, coverage, hit.ray.triangle, direction);
         vec3 optical   = crossing >= kRadianceEnter ? RayInterfaceNormal(hit.ray, direction) : hit.ray.normal;
         bool reflected = AdvanceRayInterface(crossing, hit.material, optical, hit.ray.normal, transmission, segment, 1, media,
                                              direction, weight, dispersive);
@@ -123,6 +122,31 @@ uvec4 TraceSources(vec3 position, vec3 geometric, uint candidates)
     return visible;
 }
 #ifndef SCREEN_PROBE_SOURCES_COARSE
+shared vec3  sCoarsePos[9];
+shared vec3  sCoarseGeom[9];
+shared uvec2 sCoarseMeta[9]; // (identity, valid)
+shared uvec4 sCoarseBits[9];
+
+void LoadCoarseNeighborhood()
+{
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 9u)
+    {
+        const int stride      = int(ZEN_SCREEN_PROBE_SOURCE_STRIDE);
+        ivec2     coarseSize  = textureSize(coarseSourceVisibility, 0);
+        ivec2     depthSize   = textureSize(receiverDepth, 0);
+        ivec2     coarse      = clamp(ivec2(gl_WorkGroupID.xy) + ivec2(int(lane % 3u) - 1, int(lane / 3u) - 1), ivec2(0),
+                                      coarseSize - 1);
+        ivec2     samplePixel = min(coarse * stride + stride / 2, depthSize - 1);
+        bool      valid       = texelFetch(receiverDepth, samplePixel, 0).r < 1.0;
+        sCoarsePos[lane]      = valid ? HybridPosition(samplePixel) : vec3(0.0);
+        sCoarseGeom[lane]     = valid ? HybridGeometricNormal(samplePixel) : vec3(0.0);
+        sCoarseMeta[lane]     = uvec2(texelFetch(receiverSurface, samplePixel, 0).g, valid ? 1u : 0u);
+        sCoarseBits[lane]     = SourceVisibilityChannels(texelFetch(coarseSourceVisibility, coarse, 0));
+    }
+    barrier();
+}
+
 // Reuse the visibility of the surrounding coarse samples only where all four lie on this surface,
 // agree, and are exact binary (0 or 1). Any fractional/transmissive coarse tap forces per-pixel tracing.
 uvec4 RefinedSourceVisibility(ivec2 pixel, vec3 position, vec3 geometric, uint candidates)
@@ -133,19 +157,20 @@ uvec4 RefinedSourceVisibility(ivec2 pixel, vec3 position, vec3 geometric, uint c
     uint      binaryMask = 0xffffffffu;
     bool      support    = true;
     uint      identity   = texelFetch(receiverSurface, pixel, 0).g;
+    ivec2     wgBase     = ivec2(gl_WorkGroupID.xy) - 1;
     ivec2     base       = ivec2(floor((vec2(pixel) - float(stride / 2)) / float(stride)));
     bool      exact      = all(equal(pixel % stride, ivec2(stride / 2)));
     for (uint tap = 0u; tap < (exact ? 1u : 4u); ++tap)
     {
-        ivec2 coarse      = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), textureSize(coarseSourceVisibility, 0) - 1);
-        ivec2 samplePixel = min(coarse * stride + stride / 2, textureSize(receiverDepth, 0) - 1);
-        vec3  other       = HybridGeometricNormal(samplePixel);
-        vec3  delta       = HybridPosition(samplePixel) - position;
+        ivec2 localOffset = clamp(base + ivec2(tap & 1u, tap >> 1u) - wgBase, ivec2(0), ivec2(2));
+        uint  slot        = uint(localOffset.y * 3 + localOffset.x);
+        vec3  other       = sCoarseGeom[slot];
+        vec3  delta       = sCoarsePos[slot] - position;
         float limit       = max(1e-6, length(delta) * .02);
-        bool  coplanar    = texelFetch(receiverSurface, samplePixel, 0).g == identity
-                         && texelFetch(receiverDepth, samplePixel, 0).r < 1.0 && dot(geometric, other) > .995
+        uvec2 meta        = sCoarseMeta[slot];
+        bool  coplanar    = meta.x == identity && meta.y != 0u && dot(geometric, other) > .995
                          && max(abs(dot(delta, geometric)), abs(dot(delta, other))) <= limit;
-        uvec4 bits        = SourceVisibilityChannels(texelFetch(coarseSourceVisibility, coarse, 0));
+        uvec4 bits        = sCoarseBits[slot];
         if (tap == 0u)
         {
             firstBits = bits;
@@ -205,6 +230,7 @@ void main()
 #else
 void main()
 {
+    LoadCoarseNeighborhood();
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (HybridInView(pixel))
     {

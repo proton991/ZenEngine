@@ -1,14 +1,5 @@
 #include "screen_probe.glsl"
 #include "gi_common.glsl"
-#ifndef SCREEN_PROBE_DIFFUSE_ONLY
-#    include "screen_probe_specular.glsl"
-layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
-#    define GLOSSY_FILTER_READ
-#    include "glossy_reflection.glsl"
-#endif
-#ifdef SCREEN_PROBE_REFLECTION_HISTORY
-#    include "screen_probe_reflection_history.glsl"
-#endif
 layout(std430, set = 1, binding = 87) readonly buffer FilteredScreenProbeLighting
 {
     vec4 filteredProbeLighting[];
@@ -16,23 +7,68 @@ layout(std430, set = 1, binding = 87) readonly buffer FilteredScreenProbeLightin
 layout(set = 1, binding = 88, rgba16f) writeonly uniform image2D probeSky;
 layout(set = 1, binding = 89, rgba16f) writeonly uniform image2D probeBounce;
 layout(set = 1, binding = 90, rgba16f) writeonly uniform image2D probeSpecular;
+layout(set = 1, binding = 161, rg16f) writeonly uniform image2D probeNoise;
 #ifdef SCREEN_PROBE_GATHER_SOURCES
 #    include "screen_probe_source_gather.glsl"
 #endif
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
 #include "screen_probe_footprint.glsl"
-shared ScreenProbe gatherProbes[kProbeFootprints];
-shared vec2        gatherPositions[kProbeFootprints];
-shared uint        gatherIndices[kProbeFootprints];
-shared uint        gatherMask[kProbeMaskWords];
-void               ProbeLoadGatherFootprints()
+const uint kProbeSubtileWidth = ZEN_SCREEN_PROBE_SPACING / 2u;
+const uint kProbeSubtileArea  = kProbeSubtileWidth * kProbeSubtileWidth;
+// Store all 98 footprint slots directly in compact SoA SMEM (2,432 B, 2,560 B aligned -> 3 CTAs/SM
+// even inside Blackwell's 8 KB/SM carveout) with zero overflow code or ProbeTileFootprint in the gather loop.
+shared float gatherPosX[kProbeFootprints];
+shared float gatherPosY[kProbeFootprints];
+shared float gatherPosZ[kProbeFootprints];
+shared uint  gatherId[kProbeFootprints];
+shared uint  gatherOctNorm[kProbeFootprints];
+shared uint  gatherRelSpacing[kProbeFootprints];
+shared uint  gatherMask[kProbeMaskWords];
+shared uint  gatherExcluded[4][kProbeMaskWords]; // left, right, top, bottom
+
+void ProbeMaskGatherSlot(uint tap, vec2 pixel)
+{
+    uint  word        = tap >> 5u;
+    uint  bit         = 1u << (tap & 31u);
+    uvec2 origin      = gl_WorkGroupID.xy * gl_WorkGroupSize.xy;
+    vec2  low         = clamp(pixel, vec2(origin) + .5, vec2(origin + (kProbeSubtileWidth - 1u)) + .5);
+    vec2  high        = clamp(pixel, vec2(origin + kProbeSubtileWidth) + .5, vec2(origin + (gl_WorkGroupSize.xy - 1u)) + .5);
+    float spacing     = float(screenProbe.spacing);
+    bvec2 excludeLow  = greaterThanEqual(abs((pixel - low) / spacing), vec2(2.0));
+    bvec2 excludeHigh = greaterThanEqual(abs((pixel - high) / spacing), vec2(2.0));
+    atomicOr(gatherMask[word], bit);
+    if (excludeLow.x)
+    {
+        atomicOr(gatherExcluded[0][word], bit);
+    }
+    if (excludeHigh.x)
+    {
+        atomicOr(gatherExcluded[1][word], bit);
+    }
+    if (excludeLow.y)
+    {
+        atomicOr(gatherExcluded[2][word], bit);
+    }
+    if (excludeHigh.y)
+    {
+        atomicOr(gatherExcluded[3][word], bit);
+    }
+}
+
+void ProbeLoadGatherFootprints()
 {
     uint lane = gl_LocalInvocationIndex;
     if (lane < kProbeMaskWords)
     {
         gatherMask[lane] = 0u;
+        for (uint side = 0u; side < 4u; ++side)
+        {
+            gatherExcluded[side][lane] = 0u;
+        }
     }
     barrier();
+    vec2  tileCenter = (vec2(gl_WorkGroupID.xy) + 0.5) * float(screenProbe.spacing);
+    float invSpacing = 1.0 / float(screenProbe.spacing);
     for (uint tap = lane; tap < kProbeFootprints; tap += gl_WorkGroupSize.x * gl_WorkGroupSize.y)
     {
         uint        index;
@@ -40,511 +76,239 @@ void               ProbeLoadGatherFootprints()
         vec2        pixel;
         if (ProbeTileFootprint(tap, index, probe, pixel))
         {
-            gatherProbes[tap]    = probe;
-            gatherPositions[tap] = pixel;
-            gatherIndices[tap]   = index;
-            atomicOr(gatherMask[tap / 32u], 1u << (tap % 32u));
+            gatherPosX[tap]       = probe.position.x;
+            gatherPosY[tap]       = probe.position.y;
+            gatherPosZ[tap]       = probe.position.z;
+            gatherId[tap]         = probe.source.w;
+            gatherOctNorm[tap]    = packUnorm2x16(EncodeGBufferNormal(probe.normal.xyz));
+            gatherRelSpacing[tap] = packSnorm2x16((pixel - tileCenter) * (invSpacing * 0.4));
+            ProbeMaskGatherSlot(tap, pixel);
         }
     }
     barrier();
 }
+
+ivec2 GatherPixel(uint lane)
+{
+    uint  subtileIndex = lane >> 6u;
+    uvec2 subtile      = uvec2(subtileIndex & 1u, subtileIndex >> 1u);
+    uvec2 localPixel   = uvec2(lane & 7u, (lane >> 3u) & 7u);
+    return ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy + subtile * kProbeSubtileWidth + localPixel);
+}
+
+vec2 GatherMyRel(uint lane)
+{
+    uint  subtileIndex = lane >> 6u;
+    uvec2 subtile      = uvec2(subtileIndex & 1u, subtileIndex >> 1u);
+    uvec2 localPixel   = uvec2(lane & 7u, (lane >> 3u) & 7u);
+    return (vec2(subtile * kProbeSubtileWidth + localPixel) - 7.5) * (1.0 / float(ZEN_SCREEN_PROBE_SPACING));
+}
+
+vec3 EvaluateFilteredSignal(uint baseAddr, float normalOffset, vec3 baseNormal, out float extra)
+{
+    vec4  c0 = filteredProbeLighting[baseAddr + 0u];
+    vec4  c1 = filteredProbeLighting[baseAddr + 1u];
+    float r  = max(dot(c0.xyz, baseNormal), 0.0) + c0.w * normalOffset;
+    float g  = max(dot(c1.xyz, baseNormal), 0.0) + c1.w * normalOffset;
+    vec4  c2 = filteredProbeLighting[baseAddr + 2u];
+    vec4  c3 = filteredProbeLighting[baseAddr + 3u];
+    float b  = max(dot(c2.xyz, baseNormal), 0.0) + c2.w * normalOffset;
+    extra    = c3.w;
+    return max(c3.rgb + vec3(r, g, b), vec3(0.0));
+}
+
 void main()
 {
     ProbeLoadGatherFootprints();
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pixel = GatherPixel(gl_LocalInvocationIndex);
     if (HybridInView(pixel))
     {
+        float  depth        = texelFetch(receiverDepth, pixel, 0).r;
+        bool   hasSurface   = depth < 1.0;
+        vec3   baseNormal   = vec3(0);
+        uint   identity     = 0u;
         vec3   sky = vec3(0), bounce = vec3(0);
-        vec4   reflected = vec4(0);
         float  total = 0.0, age = 0.0;
-        bool   receiver = false;
-        vec2   first = vec2(0), lower = vec2(1e20), upper = vec2(-1e20);
-        vec3   second     = vec3(0);
-        vec2   lumaSecond = vec2(0), measuredNoise = vec2(0);
-        mat2x3 skyMoment = mat2x3(0), bounceMoment = mat2x3(0);
-#ifndef SCREEN_PROBE_DIFFUSE_ONLY
-        // Below the blend band the glossy reflection replaces the probe estimate entirely.
-        // Resolve it first, so those pixels skip the probe GGX reads of every tap.
-        GIDenoiseGuide guide        = GlossyGuide(pixel);
-        float          aniso        = DecodeGBufferAnisotropyStrength(texelFetch(receiverRoughness, pixel, 0));
-        vec3           glossyDirect = vec3(0);
-        vec4           glossyValue  = vec4(0);
-        float          glossyWeight = 0.0;
-        float          directWeight = 0.0;
-        float          filterMass   = 0.0;
-#    ifdef SCREEN_PROBE_REFLECTION_HISTORY
-        vec4 fineMoments = vec4(0);
-        float atlasSupport = aniso > 0.0 ? 0.0 : smoothstep(kProbeSpecularMinRoughness, glossy.control.z, guide.roughness);
-#    endif
-        bool           mirror       = false;
-        bool           refineMirror = false;
-        if (GlossyReceiver(guide, aniso))
+        vec2   measuredNoise = vec2(0);
+
+        if (hasSurface)
         {
-            vec2  coordinate       = GlossyCoordinate(vec2(pixel));
-            ivec2 base             = ivec2(floor(coordinate));
-            vec2  fraction         = fract(coordinate);
-            vec4  low              = vec4(1e20);
-            vec4  high             = vec4(-1e20);
-            mirror                 = GlossyDeterministicMirror(guide, aniso);
-            bool  roughTap         = aniso > 0.0 || guide.roughness >= glossy.control.w;
-            bool  allSameRough     = true;
-            float minGeomCos       = 1.0;
-            float minMirrorNormCos = 1.0;
-            float planeLimit       = DenoisePlaneLimit(guide.position);
-            vec3  centerLobe       = reflect(-DenoiseView(guide.position), guide.normal);
-            for (uint tap = 0u; tap < 4u; ++tap)
+            vec2   first        = vec2(0);
+            uvec2  lowerUpper   = uvec2(packHalf2x16(vec2(1e4)), packHalf2x16(vec2(-1e4)));
+            vec3   second       = vec3(0);
+            vec2   lumaSecond   = vec2(0);
+            mat2x3 skyMoment    = mat2x3(0);
+            mat2x3 bounceMoment = mat2x3(0);
+            uvec2  surfaceId    = texelFetch(receiverSurface, pixel, 0).rg;
+            identity            = surfaceId.g;
+            uint  myOctGeom     = surfaceId.r;
+            vec3  position      = HybridPosition(pixel);
+            baseNormal          = HybridNormal(pixel);
+            vec3  geometric     = DecodeGBufferNormal(unpackUnorm2x16(myOctGeom));
+            uint  fallbackTap   = 0xffffffffu;
+            float fallbackW     = 0.0;
+            for (uint word = 0u; word < kProbeMaskWords; ++word)
             {
-                ivec2          q          = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), ivec2(glossy.extent.xy) - 1);
-                uint           index      = GlossyIndex(q);
-                GlossyHistory  history    = glossyCurrent[index];
-                GIDenoiseGuide other      = GlossyHistoryGuide(history, true);
-                float          otherAniso = GlossyHistoryAnisotropy(history);
-                float          mass       = glossyFiltered[2u * index + 1u].a;
-                if (mass <= 0.0)
+                uint subIdx = gl_LocalInvocationIndex >> 6u;
+                uint mask   = gatherMask[word] & ~(gatherExcluded[subIdx & 1u][word] | gatherExcluded[2u + (subIdx >> 1u)][word]);
+                while (mask != 0u)
                 {
-                    other.identity = 0u;
-                }
-                vec2           bilinear   = mix(vec2(1) - fraction, fraction, vec2(tap & 1u, tap >> 1u));
-                float          w          = bilinear.x * bilinear.y;
-                vec4           value      = glossyFiltered[2u * index];
-                if (roughTap)
-                {
-                    float surfW = GlossyRoughSurfaceWeight(guide, aniso, other, otherAniso, centerLobe, planeLimit, 0.35, true);
-                    if (surfW > 0.0)
+                    uint tap = (word << 5u) + uint(findLSB(mask));
+                    mask    &= mask - 1u;
+                    if (gatherId[tap] != identity)
                     {
-                        minGeomCos = min(minGeomCos, dot(guide.geometric, other.geometric));
-                        low        = min(low, value);
-                        high       = max(high, value);
-                        w         *= surfW;
+                        continue;
                     }
-                    else
+                    vec2 delta = unpackSnorm2x16(gatherRelSpacing[tap]) * 2.5 - GatherMyRel(gl_LocalInvocationIndex);
+                    vec2 ad    = abs(delta);
+                    if (any(greaterThanEqual(ad, vec2(2.0))))
                     {
-                        allSameRough = false;
-                        w            = 0.0;
+                        continue;
                     }
-                }
-                else
-                {
-                    w *= DenoiseSurfaceWeight(guide, other) * DenoiseLobeWeight(guide, other)
-                       * float(otherAniso <= 0.0 && other.roughness < glossy.control.w);
-                }
-                if (mirror)
-                {
-                    if (other.identity == guide.identity && otherAniso <= 0.0 && other.roughness < glossy.control.w)
+                    vec2  axisWeight = ProbeCubicWeight(ad);
+                    float rawSpatial = axisWeight.x * axisWeight.y;
+                    float spatial    = max(rawSpatial - 0.003, 0.0);
+                    if (spatial <= 0.0 && (total > 0.0 || rawSpatial <= fallbackW))
                     {
-                        minMirrorNormCos = min(minMirrorNormCos, dot(guide.normal, other.normal));
-                        low              = min(low, value);
-                        high             = max(high, value);
+                        continue;
                     }
-                    else
+                    vec3  probePos = vec3(gatherPosX[tap], gatherPosY[tap], gatherPosZ[tap]);
+                    uint  octNorm  = gatherOctNorm[tap];
+                    float planeW;
+                    float normalOffset;
+                    if (octNorm == myOctGeom)
                     {
-                        refineMirror = true;
-                    }
-                }
-
-
-#    ifdef SCREEN_PROBE_REFLECTION_HISTORY
-                fineMoments += GlossyObservationMoments(history, w);
-#    endif
-                if (GlossyReceiver(other, otherAniso))
-                {
-                    glossyDirect += glossyFiltered[2u * index + 1u].rgb * w;
-                    directWeight += w;
-                }
-                float sampleMass  = mirror ? 1.0 : mass;
-                glossyValue      += value * (w * sampleMass);
-                filterMass       += w * sampleMass;
-                glossyWeight += w;
-            }
-            if (mirror)
-            {
-                // A coarse receiver grid cannot place an edge between reflected surfaces or follow a curved mirror.
-                // Resolve high-contrast or curved mirror footprints deterministically at the pixel in the uncovered pass.
-                refineMirror = refineMirror || minMirrorNormCos < 0.9999 || GlossyEdgeContrast(low, high);
-            }
-            else if (roughTap && allSameRough && minGeomCos < 0.998 && glossyWeight > .001)
-            {
-                // Curved glossy receivers suffer C0 bilinear creases on a coarse lattice; use a clamped
-                // 12-tap Catmull-Rom reconstruction when the surrounding ring lies on the same surface.
-                vec4  wx          = CatmullRomWeights(fraction.x);
-                vec4  wy          = CatmullRomWeights(fraction.y);
-                vec4  cubicValue  = vec4(0);
-                float cubicWeight = 0.0;
-                bool  cubicValid  = true;
-                for (int cy = -1; cy <= 2 && cubicValid; ++cy)
-                {
-                    for (int cx = -1; cx <= 2 && cubicValid; ++cx)
-                    {
-                        if ((cx == -1 || cx == 2) && (cy == -1 || cy == 2))
+                        vec3  dPos = position - probePos;
+                        float pl   = abs(dot(dPos, geometric));
+                        if (pl == 0.0)
                         {
-                            continue;
-                        }
-                        ivec2 cq = base + ivec2(cx, cy);
-                        if (GlossyInView(cq))
-                        {
-                            uint           cIndex = GlossyIndex(cq);
-                            GlossyHistory  cHist  = glossyCurrent[cIndex];
-                            GIDenoiseGuide cOther = GlossyHistoryGuide(cHist);
-                            float          cAniso = GlossyHistoryAnisotropy(cHist);
-                            vec3           cDelta = cOther.position - guide.position;
-                            vec3           cMid   = guide.geometric + cOther.geometric;
-                            float          cLenSq = dot(cMid, cMid);
-                            float cPlane = cLenSq > 1e-6 ? abs(dot(cDelta, cMid * inversesqrt(cLenSq))) : planeLimit + 1.0;
-                            if (cOther.identity == guide.identity && (cAniso > 0.0) == (aniso > 0.0)
-                                && (cAniso > 0.0 || cOther.roughness >= glossy.control.w)
-                                && dot(guide.geometric, cOther.geometric) >= 0.7 && cPlane <= planeLimit)
-                            {
-                                float cw     = wx[cx + 1] * wy[cy + 1];
-                                cubicValue  += glossyFiltered[2u * cIndex] * cw;
-                                cubicWeight += cw;
-                            }
-                            else
-                            {
-                                cubicValid = false;
-                            }
+                            planeW = 1.0;
                         }
                         else
                         {
-                            cubicValid = false;
+                            float minT = screenProbe.control.x * .00002;
+                            float tol2 = max(minT * minT, dot(dPos, dPos) * .0016);
+                            float rat  = pl * pl / tol2;
+                            planeW     = rat > 24.0 ? 0.0 : exp2(-rat);
                         }
+                        normalOffset = dot(geometric, baseNormal) - 1.0;
                     }
-                }
-                if (cubicValid && cubicWeight > .01)
-                {
-                    glossyValue = clamp(cubicValue / cubicWeight, low, high) * filterMass;
-                }
-            }
-            if (glossyWeight <= .001 && roughTap)
-            {
-                // On normal-mapped or roughness-textured surfaces, a tight shading-normal cutoff rejects
-                // valid taps on the exact same geometric surface. Reconstruct from coplanar rough taps on
-                // the 3x3 glossy lattice (preferring matching shading normal/lobe) so only true thin
-                // geometric slivers without a coplanar glossy sample fall through to GlossyUncovered.
-                ivec2 nearest  = ivec2(round(coordinate));
-                float effRough = GlossyEffectiveRoughness(guide.roughness, aniso);
-                float wideLobe = max(4.0 * effRough * effRough, 0.04);
-                for (int dy = -1; dy <= 1; ++dy)
-                {
-                    for (int dx = -1; dx <= 1; ++dx)
+                    else
                     {
-                        ivec2 q = nearest + ivec2(dx, dy);
-                        if (GlossyInView(q))
-                        {
-                            uint           index      = GlossyIndex(q);
-                            GlossyHistory  hist       = glossyCurrent[index];
-                            GIDenoiseGuide other      = GlossyHistoryGuide(hist, true);
-                            float          otherAniso = GlossyHistoryAnisotropy(hist);
-                            vec3           deltaPos   = other.position - guide.position;
-                            vec3           midGeom    = guide.geometric + other.geometric;
-                            float          midLenSq   = dot(midGeom, midGeom);
-                            float          plane =
-                                midLenSq > 1e-6 ? abs(dot(deltaPos, midGeom * inversesqrt(midLenSq))) : planeLimit + 1.0;
-                            if (glossyFiltered[2u * index + 1u].a > 0.0 && other.identity == guide.identity
-                                && (otherAniso > 0.0) == (aniso > 0.0)
-                                && (otherAniso > 0.0 || other.roughness >= glossy.control.w)
-                                && dot(guide.geometric, other.geometric) >= 0.7 && plane <= planeLimit)
-                            {
-                                vec2  delta       = vec2(q) - coordinate;
-                                float normalCos   = max(dot(guide.normal, other.normal), 0.0);
-                                float normalSq    = normalCos * normalCos;
-                                vec3  sampleLobe  = reflect(-DenoiseView(other.position), other.normal);
-                                float lobe        = exp(-abs(guide.roughness - other.roughness) * 8.0)
-                                                  * exp(-(1.0 - max(dot(centerLobe, sampleLobe), 0.0)) / wideLobe);
-                                float w           = exp(-.5 * dot(delta, delta)) * exp(-plane / max(planeLimit * 0.5, 1e-8))
-                                                  * max(normalSq * normalSq * lobe, 0.02);
-                                if (GlossyReceiver(other, otherAniso))
-                                {
-                                    glossyDirect += glossyFiltered[2u * index + 1u].rgb * w;
-                                    directWeight += w;
-                                }
-                                float sampleMass  = glossyFiltered[2u * index + 1u].a;
-                                glossyValue      += glossyFiltered[2u * index] * (w * sampleMass);
-                                filterMass       += w * sampleMass;
-                                glossyWeight     += w;
-                            }
-                        }
+                        vec3 probeNorm = DecodeGBufferNormal(unpackUnorm2x16(octNorm));
+                        planeW         = ProbePlaneAgreement(position, geometric, probePos, probeNorm);
+                        normalOffset   = dot(probeNorm, baseNormal) - 1.0;
                     }
-                }
-            }
-        }
-        float probeBlend       = aniso > 0.0 ? 0.0 : smoothstep(glossy.control.z - .05, glossy.control.z, guide.roughness);
-        bool  useProbeSpecular = probeBlend > 0.0;
-#    ifdef SCREEN_PROBE_REFLECTION_HISTORY
-        useProbeSpecular = useProbeSpecular || (glossyWeight <= .001 && atlasSupport > 0.0);
-#    endif
-        vec3  reflectionDirection = vec3(0);
-        float roughness           = 1.0;
-#endif
-        if (texelFetch(receiverDepth, pixel, 0).r < 1.0)
-        {
-            vec3 position = HybridPosition(pixel), normal = HybridNormal(pixel), geometric = HybridGeometricNormal(pixel);
-            uint identity = texelFetch(receiverSurface, pixel, 0).g;
-            receiver      = identity != 0u;
-#ifndef SCREEN_PROBE_DIFFUSE_ONLY
-            vec3 viewDirection =
-                normalize(sceneUbo.viewPosition.w < .5 ? sceneUbo.lightInfo.yzw : sceneUbo.viewPosition.xyz - position);
-            reflectionDirection = reflect(-viewDirection, guide.normal);
-            roughness           = clamp(guide.roughness, 0.04, 1.0);
-#endif
-            // A reprojected adaptive anchor may lie outside its owning tile.
-            // Three surrounding rings contain all anchors whose cubic reaches this pixel.
-            for (uint word = 0u; word < kProbeMaskWords; ++word)
-            {
-                uint mask = gatherMask[word];
-                while (mask != 0u)
-                {
-                    uint tap           = word * 32u + uint(findLSB(mask));
-                    mask              &= mask - 1u;
-                    ScreenProbe probe  = gatherProbes[tap];
-                    if (probe.source.w != identity)
-                    {
-                        continue;
-                    }
-                    uint chosen       = gatherIndices[tap];
-                    vec2 displacement = gatherPositions[tap] - (vec2(pixel) + .5);
-                    vec2 delta        = displacement / float(screenProbe.spacing);
-                    // The workgroup preloads footprints for the whole tile. This receiver can
-                    // reject the outer taps before evaluating their geometric compatibility.
-                    if (any(greaterThanEqual(abs(delta), vec2(2.0))))
-                    {
-                        continue;
-                    }
-                    vec2  axisWeight = ProbeCubicWeight(abs(delta));
-                    float spatial    = axisWeight.x * axisWeight.y;
-                    float weight     = spatial * ProbePlaneAgreement(position, geometric, probe.position.xyz, probe.normal.xyz);
+                    float weight = spatial * planeW;
                     if (weight <= 0.0)
                     {
+                        float pw = rawSpatial * planeW;
+                        if (total == 0.0 && pw > fallbackW)
+                        {
+                            fallbackW   = pw;
+                            fallbackTap = tap;
+                        }
                         continue;
                     }
-                    float normalOffset = dot(probe.normal.xyz, normal) - 1.0;
-                    vec3  irradiance[2];
-                    for (uint signal = 0u; signal < 2u; ++signal)
-                    {
-                        uint address       = chosen * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + signal * 4u;
-                        irradiance[signal] = filteredProbeLighting[address + 3u].rgb;
-                        for (uint channel = 0u; channel < 3u; ++channel)
-                        {
-                            vec4 response                = filteredProbeLighting[address + channel];
-                            irradiance[signal][channel] += max(dot(response.xyz, normal), 0.0) + response.w * normalOffset;
-                        }
-                    }
-                    first          += weight * delta;
-                    second         += weight * vec3(delta.x * delta.x, delta.x * delta.y, delta.y * delta.y);
-                    lower           = min(lower, delta);
-                    upper           = max(upper, delta);
-                    vec3 skyTap     = weight * max(irradiance[0], vec3(0));
-                    vec3 bounceTap  = weight * max(irradiance[1], vec3(0));
-                    sky            += skyTap;
-                    bounce         += bounceTap;
-                    skyMoment      += mat2x3(delta.x * skyTap, delta.y * skyTap);
-                    bounceMoment   += mat2x3(delta.x * bounceTap, delta.y * bounceTap);
-                    total          += weight;
-                    vec2 luma =
-                        vec2(HybridLuminance(max(irradiance[0], vec3(0))), HybridLuminance(max(irradiance[1], vec3(0))));
-                    vec3 statistics  = filteredProbeLighting[ProbeGatherStatisticsAddress(chosen)].xyz;
-                    lumaSecond      += weight * luma * luma;
-                    measuredNoise   += weight * statistics.xy;
-                    age             += weight * statistics.z;
-#ifndef SCREEN_PROBE_DIFFUSE_ONLY
-                    // At a crease the only probe on the receiver's plane can be in the outer
-                    // ring. Integrate rough reflections over the same surface footprint as diffuse.
-                    if (useProbeSpecular)
-                    {
-                        reflected += ProbeSpecular(chosen, reflectionDirection, roughness) * weight;
-                    }
-#endif
+                    uint baseAddr = ProbeFootprintIndex(tap) * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
+
+                    first        += weight * delta;
+                    second       += weight * vec3(delta.x * delta.x, delta.x * delta.y, delta.y * delta.y);
+                    lowerUpper.x  = packHalf2x16(min(unpackHalf2x16(lowerUpper.x), delta));
+                    lowerUpper.y  = packHalf2x16(max(unpackHalf2x16(lowerUpper.y), delta));
+                    total        += weight;
+
+                    float extra0;
+                    vec3  irr0     = EvaluateFilteredSignal(baseAddr, normalOffset, baseNormal, extra0);
+                    float luma0    = HybridLuminance(irr0);
+                    lumaSecond.x  += weight * luma0 * luma0;
+                    vec2 noiseStd  = unpackHalf2x16(floatBitsToUint(extra0));
+                    measuredNoise += weight * (noiseStd * noiseStd);
+                    irr0          *= weight;
+                    sky           += irr0;
+                    skyMoment     += mat2x3(delta.x * irr0, delta.y * irr0);
+
+                    float probeAge;
+                    vec3  irr1    = EvaluateFilteredSignal(baseAddr + 4u, normalOffset, baseNormal, probeAge);
+                    float luma1   = HybridLuminance(irr1);
+                    lumaSecond.y += weight * luma1 * luma1;
+                    age          += weight * probeAge;
+                    irr1         *= weight;
+                    bounce       += irr1;
+                    bounceMoment += mat2x3(delta.x * irr1, delta.y * irr1);
                 }
             }
-        }
-#ifndef SCREEN_PROBE_DIFFUSE_ONLY
-        bool hasProbe = useProbeSpecular && total > 0.0;
-        if (hasProbe)
-        {
-            reflected /= total;
-        }
-#    ifdef SCREEN_PROBE_REFLECTION_HISTORY
-        float reflectionSupport = total;
-        if (receiver && useProbeSpecular && guide.roughness >= glossy.control.z && total < 1.0)
-        {
-            CombineRoughReceiverSamples(pixel, guide, reflectionDirection, reflectionSupport, reflected);
-        }
-        hasProbe = receiver && useProbeSpecular && reflectionSupport > 0.0;
-#    endif
-        // Keep the signed difference from the environment the material adds back.
-        // Both terms use the same temporally reconstructed escape fraction.
-        if (hasProbe && gi.lighting.y != 0.0)
-        {
-            float lod = roughness * float(textureQueryLevels(coneEnvironmentMap) - 1);
-            vec3 environment = textureLod(coneEnvironmentMap, EnvironmentDirection(reflectionDirection), lod).rgb;
-            reflected.rgb -= reflected.a * environment * (sceneUbo.environment.x * sceneUbo.environment.z);
-        }
-#endif
-        sky    /= max(total, 1e-20);
-        bounce /= max(total, 1e-20);
-        if (total > 0.0)
-        {
-            // The normalized tent reproduces a constant. At an irregular set of
-            // anchors its centroid can miss the receiver, even on one flat surface.
-            // Fit the spatial slope and evaluate it at the receiver's own position.
-            vec2 center     = first / total;
-            vec3 covariance = second / total - vec3(center.x * center.x, center.x * center.y, center.y * center.y);
-            // Area of a one-pixel box supplies its position variance along each axis.
-            float pixelVariance = 1.0 / (12.0 * float(screenProbe.spacing * screenProbe.spacing));
-            covariance.xz       = max(covariance.xz, vec2(0));
-            float spread        = length(vec2(covariance.x - covariance.z, 2.0 * covariance.y));
-            vec2  eigen         = max(.5 * (covariance.x + covariance.z + vec2(spread, -spread)), vec2(0));
-            // Remove null-space components along a line or at a lone anchor.
-            // A slope in that direction cannot be observed from these samples.
-            vec2 inverse = eigen / (eigen * eigen + pixelVariance * pixelVariance);
-            mat2 inverseCovariance =
-                mat2(inverse.y)
-                + ((inverse.x - inverse.y) / max(spread, 1e-12)) * (mat2(covariance.xy, covariance.yz) - mat2(eigen.y));
-            vec2 slope = inverseCovariance * center;
-            // The corrected tap weight is w * (1 - dot(slope, delta - center)).
-            // Keep every supported weight nonnegative, including one-sided footprints.
-            vec2 furthest  = mix(lower, upper, greaterThanEqual(slope, vec2(0)));
-            slope         /= max(1.0, dot(slope, furthest - center));
-            // A moving footprint also sees noise and shadow boundaries. Estimate
-            // a spatial gradient only to the extent that the local linear fit
-            // explains measured radiance variation above the probes' uncertainty.
-            vec2 mean            = vec2(HybridLuminance(sky), HybridLuminance(bounce));
-            vec2 spatialVariance = max(lumaSecond / total - mean * mean, vec2(0));
-            vec2 skyCov          = vec2(HybridLuminance(skyMoment[0]), HybridLuminance(skyMoment[1])) / total - mean.x * center;
-            vec2 bounceCov = vec2(HybridLuminance(bounceMoment[0]), HybridLuminance(bounceMoment[1])) / total - mean.y * center;
-            vec2 explained = vec2(dot(skyCov, inverseCovariance * skyCov), dot(bounceCov, inverseCovariance * bounceCov));
-            vec2 confidence = clamp((explained - measuredNoise / total) / max(spatialVariance, vec2(1e-20)), vec2(0), vec2(1));
-            float shift     = dot(center, slope);
-            sky             = max(sky + confidence.x * (sky * shift - (skyMoment * slope) / total), vec3(0));
-            bounce          = max(bounce + confidence.y * (bounce * shift - (bounceMoment * slope) / total), vec3(0));
+            if (total > 0.0)
+            {
+                float invTotal  = 1.0 / max(total, 1e-20);
+                sky            *= invTotal;
+                bounce         *= invTotal;
+                measuredNoise  *= invTotal;
+                age            *= invTotal;
+                vec2  center        = first * invTotal;
+                vec3  covariance    = second * invTotal - vec3(center.x * center.x, center.x * center.y, center.y * center.y);
+                float pixelVariance = 1.0 / (12.0 * float(screenProbe.spacing * screenProbe.spacing));
+                covariance.xz       = max(covariance.xz, vec2(0));
+                float spread        = length(vec2(covariance.x - covariance.z, 2.0 * covariance.y));
+                vec2  eigen         = max(.5 * (covariance.x + covariance.z + vec2(spread, -spread)), vec2(0));
+                vec2  inverse       = eigen / (eigen * eigen + pixelVariance * pixelVariance);
+                mat2  inverseCovariance =
+                    mat2(inverse.y)
+                    + ((inverse.x - inverse.y) / max(spread, 1e-12)) * (mat2(covariance.xy, covariance.yz) - mat2(eigen.y));
+                vec2  slope     = inverseCovariance * center;
+                vec2  furthest  = mix(unpackHalf2x16(lowerUpper.x), unpackHalf2x16(lowerUpper.y), greaterThanEqual(slope, vec2(0)));
+                slope          /= max(1.0, dot(slope, furthest - center));
+                vec2  mean      = vec2(HybridLuminance(sky), HybridLuminance(bounce));
+                vec2  spatialVariance = max(lumaSecond * invTotal - mean * mean, vec2(0));
+                vec2  skyCov    = vec2(HybridLuminance(skyMoment[0]), HybridLuminance(skyMoment[1])) * invTotal - mean.x * center;
+                vec2  bounceCov =
+                    vec2(HybridLuminance(bounceMoment[0]), HybridLuminance(bounceMoment[1])) * invTotal - mean.y * center;
+                vec2  explained  = vec2(dot(skyCov, inverseCovariance * skyCov), dot(bounceCov, inverseCovariance * bounceCov));
+                vec2  confidence = clamp((explained - measuredNoise) / max(spatialVariance, vec2(1e-20)), vec2(0), vec2(1));
+                float shift      = dot(center, slope);
+                sky              = max(sky + confidence.x * (sky * shift - (skyMoment * slope) * invTotal), vec3(0));
+                bounce           = max(bounce + confidence.y * (bounce * shift - (bounceMoment * slope) * invTotal), vec3(0));
+            }
+            else if (fallbackTap != 0xffffffffu)
+            {
+                vec3  fbNorm       = DecodeGBufferNormal(unpackUnorm2x16(gatherOctNorm[fallbackTap]));
+                float normalOffset = dot(fbNorm, baseNormal) - 1.0;
+                uint  baseAddr     = ProbeFootprintIndex(fallbackTap) * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
+                float extra0;
+                sky                = EvaluateFilteredSignal(baseAddr, normalOffset, baseNormal, extra0);
+                vec2  noiseStd     = unpackHalf2x16(floatBitsToUint(extra0));
+                measuredNoise      = noiseStd * noiseStd;
+                bounce             = EvaluateFilteredSignal(baseAddr + 4u, normalOffset, baseNormal, age);
+                total              = fallbackW;
+            }
         }
 
+        pixel = GatherPixel(gl_LocalInvocationIndex);
 #ifdef SCREEN_PROBE_GATHER_SOURCES
-        vec3 sourceSky      = vec3(0);
-        vec3 sourceSpecular = vec3(0);
-        bool needSourceSky  = (screenProbe.gatherFlags & 1u) == 0u;
-#    ifdef SCREEN_PROBE_DIFFUSE_ONLY
-        if (needSourceSky)
+        if (hasSurface && (screenProbe.gatherFlags & 1u) == 0u)
         {
-            GatherProbeSources(pixel, sourceSky, sourceSpecular);
+            vec3 sourceSky = vec3(0);
+            GatherProbeSourcesDiffuse(pixel, baseNormal, sourceSky);
             sky += sourceSky;
         }
-#    else
-        bool needSourceSpecular = (receiver && useProbeSpecular)
-                               || (glossyWeight > .001 && (aniso > 0.0 || guide.roughness >= glossy.control.w)
-                                   && (glossy.extent.z & 4u) != 0u);
-        if (needSourceSky || needSourceSpecular)
-        {
-            GatherProbeSources(pixel, sourceSky, sourceSpecular);
-            if (needSourceSky)
-            {
-                sky += sourceSky;
-            }
-        }
-#    endif
 #endif
-        // The pixel filter needs the unnormalized footprint mass. Bounce retains the shared probe age.
-        float skyMetadata = (screenProbe.gatherFlags & 1u) != 0u ? min(total, 1.0) : age / max(total, 1e-20);
+        float clampedSupport = min(total, 1.0);
+        float skyMetadata    = (screenProbe.gatherFlags & 1u) != 0u ? clampedSupport : age;
         imageStore(probeSky, pixel, vec4(sky, skyMetadata));
-        // Negative age marks a visible receiver with no compatible geometric support.
-        float bounceAge = receiver && total == 0.0 ? -1.0 : age / max(total, 1e-20);
+        float bounceAge = (identity != 0u && total == 0.0) ? -1.0 : age;
         imageStore(probeBounce, pixel, vec4(bounce * gi.volume.w, bounceAge));
-#ifdef SCREEN_PROBE_DIFFUSE_ONLY
-        imageStore(probeSpecular, pixel, vec4(0, 0, 0, 1));
-#else
-        bool hasGlossy = glossyWeight > .001;
-        float sourceWeight = float(hasProbe);
-        vec3 direct = vec3(0);
-        if (hasGlossy)
+        if ((screenProbe.gatherFlags & 1u) != 0u)
         {
-            vec4 glossySample = glossyValue / max(filterMass, 1e-20);
-            if (aniso > 0.0)
-            {
-                // Anisotropic glossy history integrates residual sky + scene directly without isotropic
-                // prefiltered subtraction. Add analytic anisotropic compact sources and zero .a so
-                // forward shading uses hybridReflectedRadiance directly without adding isotropic IBL.
-                glossySample.a = 0.0;
-            }
-            else if (guide.roughness >= glossy.control.w)
-            {
-                // GlossyFilter already subtracted each coarse texel's own residual sky expectation.
-                // Reconstruct per-pixel analytic environment sources relative to the full environment
-                // added by deferred lighting (a * fullEnv(p) + glossySample.rgb).
-#    ifdef SCREEN_PROBE_GATHER_SOURCES
-                if ((glossy.extent.z & 4u) != 0u)
-                {
-                    vec3  view       = DenoiseView(guide.position);
-                    float metallic   = GlossyMetallic(texelFetch(receiverRoughness, pixel, 0));
-                    vec3  subtracted = vec3(0.0);
-                    if (gi.lighting.y != 0.0)
-                    {
-                        float lod     = roughness * float(textureQueryLevels(coneEnvironmentMap) - 1);
-                        vec3  fullEnv = textureLod(coneEnvironmentMap, EnvironmentDirection(reflectionDirection), lod).rgb
-                                      * (sceneUbo.environment.x * sceneUbo.environment.z);
-                        vec3  srcSpec = UnoccludedProbeSourceSpecular(guide.normal, view, metallic, roughness);
-                        // Exact counterpart of max(fullEnv - srcSpec, 0) subtracted in GlossyFilter.
-                        subtracted = min(fullEnv, srcSpec);
-                    }
-                    glossySample.rgb -= glossySample.a * subtracted;
-                }
-#    endif
-            }
-
-            float fineWeight = hasProbe ? 1.0 - probeBlend : 1.0;
-            reflected        = hasProbe ? mix(glossySample, reflected, probeBlend) : glossySample;
-            direct           = (fineWeight / max(directWeight, 1e-20)) * glossyDirect;
-            float fineSource = float((aniso > 0.0 || guide.roughness >= glossy.control.w) && (glossy.extent.z & 4u) != 0u);
-            sourceWeight     = mix(sourceWeight, fineSource, fineWeight);
+            vec2 scaledNoise = max(vec2(measuredNoise.x, measuredNoise.y * gi.volume.w * gi.volume.w), vec2(0.0));
+            imageStore(probeNoise, pixel, vec4(sqrt(scaledNoise), 0.0, 0.0));
         }
-#    ifdef SCREEN_PROBE_REFLECTION_HISTORY
-        // Accumulate measured incident light, independently of the deterministic compact-source term.
-        // The signed environment residual belongs to the current receiver's normal and view.
-        bool eligible = receiver && aniso <= 0.0 && guide.roughness >= glossy.control.w;
-        vec3 localSky = vec3(0);
-        if (eligible && gi.lighting.y != 0.0)
+        else if ((screenProbe.gatherFlags & 4u) != 0u)
         {
-            localSky = textureLod(coneEnvironmentMap, EnvironmentDirection(reflectionDirection),
-                                  roughness * float(textureQueryLevels(coneEnvironmentMap) - 1))
-                           .rgb
-                     * (sceneUbo.environment.x * sceneUbo.environment.z);
+            imageStore(probeNoise, pixel, vec4(clampedSupport, 0.0, 0.0, 0.0));
         }
-        reflected.rgb                  += reflected.a * localSky;
-        float independentlyReprojected  = hasProbe ? probeBlend * clamp(total, 0.0, 1.0) : 0.0;
-        // The fine glossy pass already reprojects its sharp lobes using reflected hit distance.
-        if (guide.roughness < kProbeSpecularMinRoughness)
+        if ((screenProbe.gatherFlags & 4u) == 0u)
         {
-            // A full, low-variance fine-grid footprint already holds the temporal mean.
-            // In a stationary view, pool only the precision missing from that estimate.
-            float nominal = fineMoments.z > 0.0 ? fineMoments.x * fineMoments.x / fineMoments.z : 0.0;
-            float relativePrecision = nominal > 0.0 ? GlossyEffectiveSampleCount(fineMoments) / nominal : 0.0;
-            independentlyReprojected = hybrid.resolution.w != 0u ? min(fineMoments.x, 1.0) * relativePrecision : 1.0;
+            imageStore(probeSpecular, pixel, vec4(0, 0, 0, 1));
         }
-        bool accumulated =
-            ResolveProbeReflection(pixel, guide, reflectionDirection, eligible,
-                                   max(hasProbe ? reflectionSupport : 0.0, glossyWeight), independentlyReprojected, reflected);
-        reflected.rgb -= reflected.a * localSky;
-        if (accumulated && !hasGlossy)
-        {
-            hasProbe     = true;
-            sourceWeight = 1.0;
-        }
-#    endif
-        reflected.rgb += direct;
-#    ifdef SCREEN_PROBE_GATHER_SOURCES
-        reflected.rgb += sourceWeight * sourceSpecular;
-#    endif
-        // A thin receiver can fall between both sampling grids, and high-contrast, thin, or curved mirror
-        // footprints need per-pixel coverage tracing.
-        bool uncovered   = !hasProbe && !hasGlossy && guide.identity != 0u && hybrid.rejection.y != 0.0;
-        bool edgeResolve = mirror && (refineMirror || !hasGlossy) && GlossyReceiver(guide, aniso);
-        if (!hasProbe && !hasGlossy)
-        {
-            reflected.a = uncovered ? -1.0 : 1.0;
-        }
-        if (edgeResolve)
-        {
-            reflected.a = kGlossyEdgeResolve;
-        }
-        imageStore(probeSpecular, pixel, reflected);
-#endif
     }
 }

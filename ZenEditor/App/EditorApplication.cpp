@@ -769,6 +769,16 @@ public:
 
     void Shutdown()
     {
+        if (m_window)
+        {
+            m_window->Hide();
+        }
+
+        if (m_controller)
+        {
+            m_controller->CancelSceneLoad();
+        }
+
         if (m_device)
         {
             m_device->WaitForPreviousFrames();
@@ -818,11 +828,6 @@ public:
             m_device->Destroy();
 
             m_device.Reset();
-        }
-
-        if (m_window)
-        {
-            m_window->Hide();
         }
 
         m_windowChrome.Reset();

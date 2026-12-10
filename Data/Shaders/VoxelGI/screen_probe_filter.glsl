@@ -1,4 +1,5 @@
 #define SCREEN_PROBE_COMPUTE
+#define SCREEN_PROBE_ACTIVE_READ
 #include "screen_probe.glsl"
 layout(std430, set = 1, binding = 87) writeonly buffer FilteredScreenProbeLighting
 {
@@ -23,11 +24,6 @@ layout(std430, set = 1, binding = 145) buffer ScreenProbeSpreadIndirect
 // Every invocation owns its column, so accumulation needs no inter-lane barriers.
 shared vec4 directionSums[6][64];
 shared uint groupClipped;
-#else
-layout(std430, set = 1, binding = 145) writeonly buffer ScreenProbeSpreadIndirect
-{
-    uvec4 spreadIndirect;
-};
 #endif
 #define PROBE_SIGNALS 2u
 #define SignalValues  vec2
@@ -95,21 +91,17 @@ void ProbeFilterFinish(vec4         sums[4u * PROBE_SIGNALS],
 layout(local_size_x = 64) in;
 void main()
 {
-    uint index = ProbeInvocationIndex(64u);
+    uint activeIdx = ProbeInvocationIndex(64u);
 #ifdef PROBE_FILTER_VERTICAL
     if (gl_LocalInvocationIndex == 0u)
     {
         groupClipped = 0u;
     }
     barrier();
-#else
-    if (index == 0u)
-    {
-        spreadIndirect = uvec4(0u, 1u, 1u, 0u);
-    }
 #endif
-    if (index < screenProbe.grid.w)
+    if (activeIdx < activeProbeArgs[0].w)
     {
+        uint         index = activeProbeList[activeIdx];
         ScreenProbe  probe = probes[index];
         vec4         result[4u * PROBE_SIGNALS];
         SignalValues centerLuma;
@@ -432,8 +424,9 @@ void main()
         ProbeFilterFinish(result, scale, total, probe.normal.xyz, kept);
         SignalValues filteredNoise = noiseSum / max(total * total, SignalValues(1e-20));
 #ifdef PROBE_FILTER_VERTICAL
-        filteredProbeLighting[ProbeGatherStatisticsAddress(index)] =
-            vec4(max(centerNoise.xy, filteredNoise * scale * scale), age, 0.0);
+        vec2 statsNoise = max(centerNoise.xy, filteredNoise * scale * scale);
+        kept[3].w       = uintBitsToFloat(packHalf2x16(min(sqrt(statsNoise), vec2(65504.0))));
+        kept[7].w       = age;
         const uint stride = ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
         // Record the light the limit removed, so that the coplanar base probes around this one receive it
         // instead of it being lost. A probe without such neighbours keeps the old, lossy limit.
@@ -467,7 +460,12 @@ void main()
                 vec2 spreadable = min(vec2(1), kProbeSpreadMaximumRatio * scale / max(vec2(1) - scale, vec2(1e-20)));
                 for (uint item = 0u; item < stride; ++item)
                 {
-                    clippedProbeLighting[clippedBase + item] = (full[item] - kept[item]) * spreadable[item < 4u ? 0u : 1u];
+                    vec4 diff = (full[item] - kept[item]) * spreadable[item < 4u ? 0u : 1u];
+                    if (item == 3u || item == 7u)
+                    {
+                        diff.w = 0.0;
+                    }
+                    clippedProbeLighting[clippedBase + item] = diff;
                 }
                 atomicOr(groupClipped, 1u);
             }

@@ -4,6 +4,7 @@
 #endif
 #define SCREEN_SPECULAR_WRITE
 #define SCREEN_PROBE_COMPUTE
+#define SCREEN_PROBE_ACTIVE_READ
 #include "screen_probe.glsl"
 #include "gi_common.glsl"
 #ifdef SCREEN_PROBE_PREFILTER_HITS
@@ -17,9 +18,10 @@ shared vec4 radiance[ZEN_SCREEN_PROBE_SPECULAR_RAYS];
 #include "stochastic_half.glsl"
 void main()
 {
-    uint index = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
-    if (index < screenProbe.grid.w)
+    uint activeIdx = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
+    if (activeIdx < activeProbeArgs[0].w)
     {
+        uint        index = activeProbeList[activeIdx];
         ScreenProbe probe = probes[index];
         if (probe.position.w == 0.0)
         {

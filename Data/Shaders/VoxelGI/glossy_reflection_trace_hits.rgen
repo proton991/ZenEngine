@@ -1,0 +1,178 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_tracing : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define HYBRID_HARDWARE_PROVIDER
+#define HYBRID_RAY_PIPELINE
+#define ZEN_NO_PRIMARY_REORDER
+#define GLOSSY_RAW_WRITE
+#define GLOSSY_HITS_WRITE
+#include "../Common/ray_pipeline.glsl"
+#include "glossy_reflection.glsl"
+#include "hybrid_provider.glsl"
+layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
+#include "hybrid_environment_specular.glsl"
+#include "environment_sampling.glsl"
+
+vec3 GlossyEscapedSky(vec3 direction, bool residualSky, float skyScale)
+{
+    vec3 radiance = vec3(0);
+    if (skyScale > 0.0)
+    {
+        vec3 cubeDirection = EnvironmentDirection(direction);
+        if (!residualSky || !EnvironmentCubeDirectionIsSource(cubeDirection))
+        {
+            radiance = textureLod(coneEnvironmentMap, cubeDirection, 0.0).rgb * skyScale;
+        }
+    }
+    return radiance;
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_LaunchIDEXT.xy);
+    if (!GlossyInView(p))
+    {
+        return;
+    }
+
+    uint           index = GlossyIndex(p);
+    ivec2          pixel = GlossyPixel(p);
+    GIDenoiseGuide guide = GlossyGuide(pixel);
+    vec3           tangent;
+    vec3           bitangent;
+    float aniso   = DecodeGBufferAnisotropy(texelFetch(receiverRoughness, pixel, 0), guide.normal, tangent, bitangent);
+    bool  mirror  = aniso <= 0.0 && guide.roughness < glossy.control.w;
+    bool  regular = GlossyReceiver(guide, aniso);
+
+    if (!(regular || GlossyProbeSample(p, guide, aniso)) || dot(guide.geometric, guide.geometric) <= 0.0)
+    {
+        glossyRaw[index * 2u]      = vec4(0, 0, 0, 1);
+        glossyRaw[index * 2u + 1u] = vec4(0);
+        return;
+    }
+
+    vec3 view        = DenoiseView(guide.position);
+    bool residualSky = (glossy.extent.z & 4u) != 0u;
+    uint sequence    = hybrid.sampling.x;
+    vec3 primaryDir;
+    if (mirror)
+    {
+        primaryDir = reflect(-view, guide.normal);
+    }
+    else if (aniso > 0.0)
+    {
+        float ab   = max(guide.roughness * guide.roughness, 0.0016);
+        float at   = mix(ab, 1.0, aniso * aniso);
+        primaryDir = HybridAnisoSpecularDirection(guide.normal, tangent, bitangent, view, vec2(at, ab), uvec2(p), sequence,
+                                                  0x91ac7u);
+    }
+    else
+    {
+        primaryDir = HybridSpecularDirection(guide.normal, view, guide.roughness, uvec2(p), sequence, 0x91ac7u);
+    }
+    primaryDir  = HybridClampReflectionDirection(primaryDir, guide.geometric);
+    vec3 origin = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
+
+    uint  flags    = (mirror ? kGlossyHitMirror : 0u) | (regular ? kGlossyHitRegular : 0u)
+                   | (residualSky ? kGlossyHitResidualSky : 0u);
+    uvec3 primInfo = uvec3(0u);
+    uint  primBary = 0u;
+    float primHitT = 0.0;
+
+    rayShading              = uvec3(0u, 3u, 3u);
+    HybridRayResult primHit = HardwareTraceRay(origin, primaryDir, 1e20, true);
+    if (primHit.hit)
+    {
+        flags   |= kGlossyHitPrimary;
+        primInfo = floatBitsToUint(primHit.position); // (inst, geom, prim)
+        primBary = packUnorm2x16(primHit.normal.xy);
+        primHitT = primHit.normal.z;
+    }
+    else
+    {
+        float skyScale = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
+        vec4  missVal  = vec4(0.0);
+        if (primHit.valid)
+        {
+            missVal = vec4(mirror ? vec3(0.0) : GlossyEscapedSky(primaryDir, residualSky, skyScale), 1.0);
+        }
+        glossyRaw[index * 2u] = missVal;
+    }
+
+    bool  doDirect   = !mirror && regular && GlossyHasReflectedLights() && gi.volume.w > 0.0
+                    && (gi.lighting.x > 0.0 || (residualSky && gi.lighting.y > 0.0));
+    vec3  directDir  = vec3(0.0, 0.0, 1.0);
+    float directHitT = -1.0;
+    if (doDirect)
+    {
+        directDir                 = HybridClampReflectionDirection(reflect(-view, guide.normal), guide.geometric);
+        rayShading                = uvec3(0u, 3u, 3u);
+        HybridRayResult directHit = HardwareTraceRay(origin, directDir, 1e20, true);
+        if (directHit.hit)
+        {
+            flags                  |= kGlossyHitDirect;
+            uvec3 dInfo             = floatBitsToUint(directHit.position); // (inst, geom, prim)
+            directHitT              = directHit.normal.z;
+            glossyDirectHits[index] = uvec4(dInfo.y, dInfo.x, dInfo.z, packUnorm2x16(directHit.normal.xy));
+        }
+        else
+        {
+            flags     |= kGlossyHitDirectMissed;
+            directHitT = 0.0;
+        }
+    }
+
+    if ((flags & (kGlossyHitPrimary | kGlossyHitDirect)) == 0u)
+    {
+        float packedDist           = uintBitsToFloat(packHalf2x16(vec2(0.0, min(directHitT, 65000.0))));
+        glossyRaw[index * 2u + 1u] = mirror ? vec4(0.0, 0.0, uintBitsToFloat(uvec2(~0u))) : vec4(packedDist, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    uint packedCoord = uint(p.x) | (uint(p.y) << 16u);
+    if (mirror)
+    {
+        // Route mirror hits directly to GlossyBounce without touching GlossyShadeHits.
+        uvec4 bounceBallot = subgroupBallot(true);
+        uint  bounceCount  = subgroupBallotBitCount(bounceBallot);
+        uint  bounceBase   = 0u;
+        if (subgroupElect())
+        {
+            bounceBase    = atomicAdd(glossyBounceArgs.w, bounceCount);
+            uint newTotal = bounceBase + bounceCount;
+            if (glossy.projection.w > 0.5)
+            {
+                atomicMax(glossyBounceArgs.x, (newTotal + 31u) >> 5u);
+            }
+            else
+            {
+                atomicMax(glossyBounceArgs.x, min(newTotal, 256u));
+                atomicMax(glossyBounceArgs.y, (newTotal + 255u) >> 8u);
+            }
+        }
+        bounceBase            = subgroupBroadcastFirst(bounceBase);
+        uint bounceSlot       = bounceBase + subgroupBallotExclusiveBitCount(bounceBallot);
+        glossyBounceList[bounceSlot] = packedCoord;
+        return;
+    }
+
+    GlossyPrimaryHitRecord rec;
+    rec.a                    = uvec4(flags | (primInfo.y << 8u), primInfo.x, primInfo.z, primBary);
+    rec.b                    = uvec4(packUnorm2x16(EncodeGBufferNormal(primaryDir)), floatBitsToUint(primHitT),
+                                     packUnorm2x16(EncodeGBufferNormal(directDir)), floatBitsToUint(directHitT));
+    glossyPrimaryHits[index] = rec;
+
+    uvec4 shadeBallot = subgroupBallot(true);
+    uint  shadeCount  = subgroupBallotBitCount(shadeBallot);
+    uint  shadeBase   = 0u;
+    if (subgroupElect())
+    {
+        shadeBase = atomicAdd(glossyShadeArgs.w, shadeCount);
+        atomicMax(glossyShadeArgs.x, (shadeBase + shadeCount + 31u) >> 5u);
+    }
+    shadeBase                  = subgroupBroadcastFirst(shadeBase);
+    uint shadeSlot             = shadeBase + subgroupBallotExclusiveBitCount(shadeBallot);
+    glossyShadeList[shadeSlot] = packedCoord;
+}

@@ -1,6 +1,9 @@
 #include "../Common/gbuffer.glsl"
 #include "hybrid_sampling.glsl"
 #include "hybrid_provider.glsl"
+#ifdef GLOSSY_LIGHT_OCCLUDERS
+#    include "../ShadowMapping/light_occluders.glsl"
+#endif
 layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
 #include "ray_hit_lighting.glsl"
 hitAttributeEXT vec2 barycentrics;
@@ -11,7 +14,7 @@ void main()
 {
     hitPayload.material = 0u;
     hitPayload.position = uintBitsToFloat(uvec3(gl_InstanceCustomIndexEXT, gl_GeometryIndexEXT, gl_PrimitiveID));
-    hitPayload.normal   = vec3(barycentrics, 0.0);
+    hitPayload.normal   = vec3(barycentrics, gl_HitTEXT);
 }
 #else
 void main()
@@ -42,12 +45,11 @@ void main()
 #    ifdef HYBRID_COUNT_RAYS
     issuedRayFeature = hitPayload.lightingFeature;
 #    endif
-    Material material = LoadRayHitMaterial(hit.triangle.z);
-    float    layerCoverage;
-    vec3     layerTransmittance;
-    bool     continues = RayLayerContinuation(hit.triangle, hit.barycentrics, material, gl_WorldRayDirectionEXT, layerCoverage,
-                                              layerTransmittance);
-    hitPayload.continuation = RayLayerCrossing(continues, layerCoverage, material, triangle, gl_WorldRayDirectionEXT);
+    float layerCoverage;
+    vec3  layerTransmittance;
+    bool  continues = RayLayerContinuation(hit.triangle, hit.barycentrics, gl_WorldRayDirectionEXT, layerCoverage,
+                                           layerTransmittance);
+    hitPayload.continuation              = RayLayerCrossing(continues, layerCoverage, triangle, gl_WorldRayDirectionEXT);
     hitPayload.continuationTransmittance = layerTransmittance;
 #    ifdef NATIVE_GLOSSY_CACHE
     if (hitPayload.continuation == 0u)

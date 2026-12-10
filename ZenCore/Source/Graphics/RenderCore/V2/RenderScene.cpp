@@ -243,7 +243,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     m_numIndices = sceneData.numIndices;
 }
 
-bool RenderScene::Init()
+bool RenderScene::Init(const SceneTextureVisitor& visitTexture)
 {
     bool valid = true;
     for (const sg::Texture* texture : m_pScene->GetComponents<sg::Texture>())
@@ -257,7 +257,7 @@ bool RenderScene::Init()
     if (valid)
     {
         LoadSceneMaterials();
-        LoadSceneTextures();
+        LoadSceneTextures(visitTexture);
         RefreshTransparency();
         if (m_geometryReady)
         {
@@ -311,7 +311,7 @@ Vec4 RenderScene::MaterialTextureSampling(const sg::MaterialData& material) cons
     return sampling;
 }
 
-void RenderScene::LoadSceneTextures()
+void RenderScene::LoadSceneTextures(const SceneTextureVisitor& visitTexture)
 {
     m_textureContentHashes.clear();
     m_textureAlphaStatistics.clear();
@@ -339,7 +339,7 @@ void RenderScene::LoadSceneTextures()
     m_pDefaultBaseColorTexture = m_pRenderDevice->LoadTexture2D("wood.png");
 
     // scene textures
-    m_pRenderDevice->LoadSceneTextures(m_pScene, m_sceneTextures);
+    m_pRenderDevice->LoadSceneTextures(m_pScene, m_sceneTextures, visitTexture);
 
     // environment texture
     const sg::SceneAssetData& data = m_pScene->GetAssetData();

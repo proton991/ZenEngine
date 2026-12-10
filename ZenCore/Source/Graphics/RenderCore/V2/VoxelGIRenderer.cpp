@@ -1152,8 +1152,9 @@ void VoxelGIRenderer::BuildLightOccluders()
 {
     RenderGraph*  graph = m_device->GetCurrentFrameRDG();
     RDGBufferDesc desc;
-    desc.name = "light_occluder_triangles";
-    desc.size = uint64_t(MaxSceneLights) * 6u * 16u * 16u * 3u * sizeof(Vec4);
+    constexpr uint32_t kLightOccluderSize = 64u;
+    desc.name                             = "light_occluder_triangles";
+    desc.size                             = uint64_t(MaxSceneLights) * 6u * kLightOccluderSize * kLightOccluderSize * 3u * sizeof(Vec4);
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
     m_lightOccluders               = graph->GetResourceManager()->CreateBuffer(desc);
     const bool            pipeline = UsesRayTracingPipeline();
@@ -1178,13 +1179,13 @@ void VoxelGIRenderer::BuildLightOccluders()
                               {RHIRayTracingShaderGroupType::eMiss, 1},
                               {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, 2, 3}});
         graph->AddRayTracingPass(std::move(rays)).RecordPassCommands([](RDGPassCmdEncoder& encoder) {
-            encoder.TraceRays(16, 16, MaxSceneLights * 6);
+            encoder.TraceRays(kLightOccluderSize, kLightOccluderSize, MaxSceneLights * 6);
         });
     }
     else
     {
         graph->AddComputePass(std::move(compute)).RecordPassCommands([](RDGPassCmdEncoder& encoder) {
-            encoder.Dispatch(2, 2, MaxSceneLights * 6);
+            encoder.Dispatch(kLightOccluderSize / 8u, kLightOccluderSize / 8u, MaxSceneLights * 6);
         });
     }
 }

@@ -34,6 +34,16 @@ bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTrans
     }
     valid = valid && samplerIndex <= m_sceneSamplers.size() && (SamplerCoverageFlags(sampler) & 2u) != 0
          && sampler.repeatU != RHISamplerRepeatMode::eClampToBorder && sampler.repeatV != RHISamplerRepeatMode::eClampToBorder;
+    uint32_t sampledLevels = 0;
+    if (valid)
+    {
+        sampledLevels             = sampler.maxLod == 0.0f ? 1u : m_sceneTextures[texture]->GetTexture()->GetNumMipmaps();
+        const sg::Texture& source = *textures[texture];
+        // Generated GPU levels have no CPU alpha statistics. Reject incomplete coverage before resolving pixels.
+        const size_t availableLevels =
+            source.alphaMips.empty() ? std::max(size_t(1), source.GetMipBytes().size()) : source.alphaMips.size();
+        valid = availableLevels >= sampledLevels;
+    }
     if (valid)
     {
         HashMap<uint32_t, HeapVector<asset::AlphaMipStatistics>>::iterator found = m_textureAlphaStatistics.find(texture);
@@ -70,9 +80,8 @@ bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTrans
             found = m_textureAlphaStatistics.emplace(texture, std::move(statistics)).first;
         }
         const HeapVector<asset::AlphaMipStatistics>& statistics = found->second;
-        const uint32_t levels = sampler.maxLod == 0.0f ? 1u : m_sceneTextures[texture]->GetTexture()->GetNumMipmaps();
-        valid                 = !statistics.empty() && statistics.size() >= levels;
-        for (uint32_t level = 0; valid && level < levels; ++level)
+        valid                                                   = !statistics.empty() && statistics.size() >= sampledLevels;
+        for (uint32_t level = 0; valid && level < sampledLevels; ++level)
         {
             const asset::AlphaMipStatistics& mip = statistics[level];
             // A conservative range includes every mip the sampler can access. Unknown
@@ -89,7 +98,7 @@ bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTrans
                 valid                  = double(visible - one) / double(visible) < 0.02;
                 // Trilinear interpolation can mix opposite endpoints between mips.
                 // Only fully opaque levels establish nearly binary filtering then.
-                valid = valid && (levels == 1 || sampler.mipFilter == RHISamplerFilter::eNearest || one == mip.texels);
+                valid = valid && (sampledLevels == 1 || sampler.mipFilter == RHISamplerFilter::eNearest || one == mip.texels);
             }
         }
     }

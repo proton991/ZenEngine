@@ -1,12 +1,14 @@
 #ifndef ZEN_RAY_RADIANCE_PAYLOAD
 #define ZEN_RAY_RADIANCE_PAYLOAD
 #include "hybrid_ray_result.glsl"
-// Sampled-rough and direct-cone rays store UNORM8 receiver roughness in bits 16..23.
+// Bits 16..23 hold receiver roughness. Bits 24..31 hold the sampled direction's
+// equivalent footprint roughness for filtered punctual lighting at a secondary hit.
 // Direct-cone rays also store the path length before the current segment in seed.
 const uint kGlossySampledRough      = 256u;
 const uint kGlossyDirectCone        = 512u;
 const uint kGlossyResidualSky       = 1024u;
 const uint kGlossySampleLocalLights = 2048u; // The sampled rough endpoint evaluates reflected point and spot lights.
+const uint kGlossyPairedDirect      = 4096u; // Split local specular between this sampled endpoint and its companion center cone.
 const uint kGlossyMirrorEndpoint    = 4u;
 const uint kGlossyCoverageOnly      = 128u;
 const uint kGlossyReturnLobe        = 64u;

@@ -96,10 +96,13 @@ void PrepareForwardDraws(ForwardDrawCache& cache, const RenderScene& scene)
         {
             uint32_t blendNode         = instance;
             bool     preparedBlendNode = false;
-            for (const sg::SubMesh* mesh : node->GetComponent<sg::Mesh>()->GetSubMeshes())
+            const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+            for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
             {
-                SceneMeshDraw draw{instance,      mesh->GetMaterial()->index, mesh->GetIndexCount(), mesh->GetFirstIndex(), 0,
+                const sg::SubMesh* mesh = subMeshes[subMeshIndex];
+                SceneMeshDraw      draw{instance,      mesh->GetMaterial()->index, mesh->GetIndexCount(), mesh->GetFirstIndex(), 0,
                                    mesh->topology};
+                draw.restingDecal                = scene.IsRestingDecal(instance, subMeshIndex);
                 const sg::MaterialData& material = scene.GetMaterialsData()[draw.materialIndex];
                 if (!IsForwardTranslucent(material))
                 {
@@ -175,6 +178,7 @@ void BuildForwardBatches(ForwardDrawCache& cache, const RenderScene& scene)
         }
         if (entry.sorted && batch.drawCount != 0 && cache.draws.back().nodeIndex == draw.nodeIndex
             && cache.draws.back().materialIndex == draw.materialIndex
+            && cache.draws.back().restingDecal == draw.restingDecal
             && cache.draws.back().firstIndex + cache.draws.back().indexCount == draw.firstIndex)
         {
             cache.draws.back().indexCount += draw.indexCount;

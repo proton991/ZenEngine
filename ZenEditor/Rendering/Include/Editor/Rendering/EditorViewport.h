@@ -158,6 +158,7 @@ private:
     PickStamp                      m_recordedStamp;
     rc::ResourceRetirement         m_pickRetirement;
     HeapVector<NodeId>             m_pickNodes;
+    HashMap<const sg::Texture*, TexturePreview> m_pendingPreviews;
     HeapVector<RHITexture*>        m_previews;
     uint64_t                       m_previewGeneration{0};
 };

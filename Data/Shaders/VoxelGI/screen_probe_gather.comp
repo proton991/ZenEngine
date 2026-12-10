@@ -1,3 +1,5 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#include "screen_probe_gather.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "screen_probe_gather_specular.glsl"

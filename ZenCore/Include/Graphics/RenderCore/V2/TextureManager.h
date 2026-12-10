@@ -30,7 +30,9 @@ public:
 
     // Logical bindings borrow texture-owned views. Array pages share one native
     // image within this call; separate calls retain independent image owners.
-    void LoadSceneTextures(const sg::Scene* pScene, HeapVector<RHITextureView*>& outTextures);
+    void LoadSceneTextures(const sg::Scene*             pScene,
+                           HeapVector<RHITextureView*>& outTextures,
+                           const SceneTextureVisitor&   visitTexture = {});
 
     bool LoadTextureEnv(const std::string& file, EnvTexture* pOutTexture, bool fallbackToBlack = true);
 

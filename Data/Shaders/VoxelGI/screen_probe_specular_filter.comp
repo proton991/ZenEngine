@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define SCREEN_PROBE_COMPUTE
+#define SCREEN_PROBE_ACTIVE_READ
 #define SCREEN_SPECULAR_READ
 #include "screen_probe.glsl"
 layout(std430, set = 1, binding = 93) writeonly buffer FilteredScreenProbeSpecular
@@ -8,15 +9,18 @@ layout(std430, set = 1, binding = 93) writeonly buffer FilteredScreenProbeSpecul
     uvec2 filteredProbeSpecularData[];
 };
 layout(local_size_x = 64) in;
+// Compact shared layout (1,224 B, 1,280 B aligned) so 12 CTAs/SM fit even inside a 16 KB carveout.
 // Each cell in one half of the 8x8 octahedral atlas has an antipode in the other half.
 // Only the member above this probe's horizon contributes to the GGX integral.
-shared vec4 cellValues[32];
-shared vec4 cellAxes[32];
-shared uint neighborIndex[64];
-shared vec4 neighborNormalWeight[64];
-shared uint neighborMeta[64];
-shared uint neighborCount;
-uint        ProbeHemisphereCell(uint cell)
+shared uvec2 cellValues[32];           // packHalf2x16(rg), packHalf2x16(ba)
+shared uvec2 cellAxes[32];             // packHalf2x16(axis.xy), packHalf2x16(axis.z, nl / octDensity)
+shared float cellNl[32];               // precomputed dot(probeNormal, axis) across all 112 texels
+shared uvec2 neighborNormalWeight[48]; // x = oct16 normal, y = floatBitsToUint(weight)
+shared uint  neighborIndexMeta[48];    // bits 0..28 = probe index, bits 29..31 = meta
+shared uint  neighborCount;
+shared float sProbeF0;
+
+uint ProbeHemisphereCell(uint cell)
 {
     uint x = cell & 7u, y = cell >> 3u;
     return y < 4u ? cell : x < 4u ? (11u - y) + 8u * (3u - x) : (y - 4u) + 8u * (x - 4u);
@@ -34,7 +38,7 @@ float SpecularHistoryWeight(uint index)
 }
 // One reflection texel: the GGX lobe of its level around its reflect(-V,N) axis, integrated over the filtered
 // cells above the horizon. The weights are deterministic, so a lobe cannot hang on one sample.
-vec4 ProbeSpecularTexel(ScreenProbe probe, uint texel)
+vec4 ProbeSpecularTexel(vec3 n, uint texel, float f0)
 {
     uint  level     = texel < 64u ? 0u : 1u + (texel - 64u) / 16u;
     uint  offset    = level == 0u ? 0u : 64u + (level - 1u) * 16u;
@@ -43,63 +47,71 @@ vec4 ProbeSpecularTexel(ScreenProbe probe, uint texel)
     float roughness = .4 + .2 * float(level);
     float alpha = roughness * roughness, alphaSquared = alpha * alpha;
     // Extend lower-hemisphere texels along the horizon so bilinear filtering is defined for grazing receivers.
-    vec3  n       = probe.normal.xyz;
     float nv      = dot(n, axis);
     vec3  tangent = axis - n * nv;
     nv            = clamp(nv, 0.01, 1.0);
-    vec3 v        = dot(tangent, tangent) > 1e-8 ? nv * n - normalize(tangent) * sqrt(1.0 - nv * nv) : n;
+    float tanLen2 = dot(tangent, tangent);
+    vec3  v       = tanLen2 > 1e-8 ? nv * n - tangent * (inversesqrt(tanLen2) * sqrt(1.0 - nv * nv)) : n;
     nv            = max(dot(n, v), .01);
-    float k       = alpha * .5;
-    // The compositor applies colored F0; the lobe here uses the material's scalar Fresnel shape.
-    float f0   = mix(.04, 1.0, clamp(texelFetch(receiverRoughness, ivec2(probe.source.yz), 0).r, 0.0, 1.0));
-    vec4  sum  = vec4(0);
-    float lobe = 0.0;
+    float k        = alpha * .5;
+    float oneMinusK = 1.0 - k;
+    float oneMinusF0 = 1.0 - f0;
+    float a2Minus1 = alphaSquared - 1.0;
+    vec4  sum      = vec4(0);
+    float lobe     = 0.0;
     for (uint cell = 0u; cell < 32u; ++cell)
     {
-        vec4  cellAxis     = cellAxes[cell];
-        float nl           = max(dot(n, cellAxis.xyz), 0.0);
-        float vh2          = max(.5 * (1.0 + dot(v, cellAxis.xyz)), 1e-7);
-        float nh2          = min((nv + nl) * (nv + nl) * .25 / vh2, 1.0);
-        float denominator  = 1.0 + (alphaSquared - 1.0) * nh2;
-        float grazing      = max(1.0 - sqrt(vh2), 0.0);
-        float squared      = grazing * grazing;
-        float fresnel      = f0 + (1.0 - f0) * squared * squared * grazing;
-        float weight       = cellAxis.w * nl * fresnel / ((nl * (1.0 - k) + k) * denominator * denominator);
-        sum               += cellValues[cell] * weight;
-        lobe              += weight;
+        uvec2 pAxis    = cellAxes[cell];
+        vec4  cellAxis = vec4(unpackHalf2x16(pAxis.x), unpackHalf2x16(pAxis.y));
+        if (cellAxis.w <= 0.0)
+        {
+            continue;
+        }
+        float nl          = cellNl[cell];
+        float vh2         = max(.5 * (1.0 + dot(v, cellAxis.xyz)), 1e-7);
+        float invVh       = inversesqrt(vh2);
+        float nvPlusNl    = nv + nl;
+        float nh2         = min(nvPlusNl * nvPlusNl * (0.25 * invVh * invVh), 1.0);
+        float denominator = 1.0 + a2Minus1 * nh2;
+        float grazing     = max(1.0 - vh2 * invVh, 0.0);
+        float squared     = grazing * grazing;
+        float fresnel     = f0 + oneMinusF0 * squared * squared * grazing;
+        float weight      = cellAxis.w * fresnel / ((nl * oneMinusK + k) * denominator * denominator);
+        uvec2 pVal        = cellValues[cell];
+        sum              += vec4(unpackHalf2x16(pVal.x), unpackHalf2x16(pVal.y)) * weight;
+        lobe             += weight;
     }
     return sum / max(lobe, 1e-20);
 }
 void main()
 {
-    uint index = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
-    if (index < screenProbe.grid.w)
+    uint activeIdx = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
+    if (activeIdx < activeProbeArgs[0].w)
     {
+        uint        index = activeProbeList[activeIdx];
         ScreenProbe probe = probes[index];
-        ivec2       tile  = ivec2(probe.source.yz / screenProbe.spacing);
-        // One lane per atlas cell. The cells hold incoming radiance by world direction, so a cell means the
-        // same in every probe and neighbouring probes' cells can be averaged before any lobe is integrated.
+        if (probe.position.w == 0.0)
+        {
+            return;
+        }
+        ivec2 tile      = ivec2(probe.source.yz / screenProbe.spacing);
         uint  cell      = lane;
         vec3  axis      = DecodeGBufferNormal((vec2(cell & 7u, cell >> 3u) + .5) / 8.0);
         float alignment = dot(axis, probe.normal.xyz);
-        bool  upper     = probe.position.w != 0.0 && alignment > 0.0;
+        bool  upper     = alignment > 0.0;
         vec4  value     = vec4(0);
         float observed  = ProbeObservedFrames(index);
         float total     = ProbeHistoryWindow(observed);
-        // An atlas cell has far fewer observations than the diffuse hemisphere.
-        // Use retained observations to set its spatial footprint and outlier confidence.
-        float outlier = 1.0 - smoothstep(8.0, 32.0, total);
-        float wide    = ProbeHitAngleStrength(probe, total);
+        float outlier   = 1.0 - smoothstep(8.0, 32.0, total);
+        float wide      = ProbeHitAngleStrength(probe, total);
         if (lane == 0u)
         {
             neighborCount = 0u;
+            sProbeF0      = mix(.04, 1.0, clamp(texelFetch(receiverRoughness, ivec2(probe.source.yz), 0).r, 0.0, 1.0));
         }
         barrier();
-        if (probe.position.w != 0.0 && screenProbe.control.w != 0.0)
+        if (screenProbe.control.w != 0.0)
         {
-            // A new probe has one frame of a few rays per cell. Like the diffuse filter, widen its footprint
-            // while it is young: from 3 x 3 probes for a mature one to 7 x 7 for a new one. Precompute valid
-            // neighbours and their plane/angle weights once per workgroup instead of 64x per octahedral cell.
             float radius        = 1.0 + 2.0 * wide * wide * wide;
             int   reach         = int(ceil(radius));
             float spread        = 1.0 + 1.5 * wide;
@@ -143,10 +155,14 @@ void main()
                         }
                         if (weight > 0.0 || (adjacent && outlier > 0.0))
                         {
-                            uint slot                  = atomicAdd(neighborCount, 1u);
-                            neighborIndex[slot]        = other;
-                            neighborNormalWeight[slot] = vec4(sampleProbe.normal.xyz, weight * SpecularHistoryWeight(other));
-                            neighborMeta[slot]         = (uint(9 + x + y) % 3u) | (adjacent ? 4u : 0u);
+                            uint slot = atomicAdd(neighborCount, 1u);
+                            if (slot < 48u)
+                            {
+                                uint meta                  = (uint(9 + x + y) % 3u) | (adjacent ? 4u : 0u);
+                                neighborIndexMeta[slot]    = (other & 0x1fffffffu) | (meta << 29u);
+                                neighborNormalWeight[slot] = uvec2(packUnorm2x16(EncodeGBufferNormal(sampleProbe.normal.xyz)),
+                                                                   floatBitsToUint(weight * SpecularHistoryWeight(other)));
+                            }
                         }
                     }
                 }
@@ -155,25 +171,27 @@ void main()
         barrier();
         if (upper)
         {
+            uint  probeOct    = packUnorm2x16(EncodeGBufferNormal(probe.normal.xyz));
             uvec2 packed      = probeSpecularData[index * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
             value             = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
             vec3 groupWeight  = vec3(total, 0, 0);
             vec3 groupLuma    = vec3(HybridLuminance(value.rgb) * total, 0, 0);
             value            *= total;
-            // Brightest adjacent probe on any surface (negative: none).
             float nearestPeak = -1.0;
-            uint  count       = neighborCount;
+            uint  count       = min(neighborCount, 48u);
             for (uint i = 0u; i < count; ++i)
             {
-                vec4 nw = neighborNormalWeight[i];
-                if (dot(axis, nw.xyz) > 0.0)
+                uvec2 nw = neighborNormalWeight[i];
+                if (nw.x == probeOct || dot(axis, DecodeGBufferNormal(unpackUnorm2x16(nw.x))) > 0.0)
                 {
-                    float weight         = nw.w;
-                    uvec2 sampleValue    = probeSpecularData[neighborIndex[i] * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
+                    uint  idxMeta        = neighborIndexMeta[i];
+                    uint  nIdx           = idxMeta & 0x1fffffffu;
+                    float weight         = uintBitsToFloat(nw.y);
+                    uvec2 sampleValue    = probeSpecularData[nIdx * ZEN_SCREEN_PROBE_ATLAS_CELLS + cell];
                     vec4  sampleRadiance = vec4(unpackHalf2x16(sampleValue.x), unpackHalf2x16(sampleValue.y));
                     if (outlier > 0.0)
                     {
-                        uint  meta          = neighborMeta[i];
+                        uint  meta          = idxMeta >> 29u;
                         float luma          = HybridLuminance(sampleRadiance.rgb);
                         uint  group         = meta & 3u;
                         groupLuma[group]   += luma * weight;
@@ -192,7 +210,6 @@ void main()
             {
                 float level = HybridLuminance(value.rgb);
                 float scale = ProbeSpatialOutlierScale(groupLuma, groupWeight, total, level, outlier);
-                // A thin feature can lack coplanar taps for the interleaved groups.
                 if (nearestPeak >= 0.0 && min(min(groupWeight.x, groupWeight.y), groupWeight.z) <= .05 * total)
                 {
                     scale =
@@ -201,20 +218,21 @@ void main()
                 value.rgb *= scale;
             }
         }
-        // Exactly one lane writes the pair. For an exactly tangent pair, its lower-index
-        // member writes zero weight. An empty probe never reads the shared arrays.
         if (upper || (alignment == 0.0 && cell < 32u))
         {
-            uint pair        = ProbeHemisphereCell(cell);
-            cellValues[pair] = value;
-            cellAxes[pair]   = vec4(axis, upper ? 1.0 / ProbeOctDensity(axis) : 0.0);
+            uint  pair       = ProbeHemisphereCell(cell);
+            float nl         = max(alignment, 0.0);
+            float axisWeight = upper ? nl / ProbeOctDensity(axis) : 0.0;
+            cellValues[pair] = uvec2(packHalf2x16(value.rg), packHalf2x16(value.ba));
+            cellAxes[pair]   = uvec2(packHalf2x16(axis.xy), packHalf2x16(vec2(axis.z, axisWeight)));
+            cellNl[pair]     = nl;
         }
         barrier();
-        // Integrate every reflection level from the upper-hemisphere atlas cells so level 0
-        // supplies a GGX-convolved 8x8 reflection map at the probe handoff roughness (0.40).
+        vec3  probeNormal = probe.normal.xyz;
+        float probeF0     = sProbeF0;
         for (uint texel = lane; texel < ZEN_SCREEN_PROBE_SPECULAR_TEXELS; texel += 64u)
         {
-            vec4 result = probe.position.w != 0.0 ? ProbeSpecularTexel(probe, texel) : vec4(0);
+            vec4 result = ProbeSpecularTexel(probeNormal, texel, probeF0);
             filteredProbeSpecularData[index * ZEN_SCREEN_PROBE_SPECULAR_TEXELS + texel] =
                 uvec2(packHalf2x16(result.rg), packHalf2x16(result.ba));
         }

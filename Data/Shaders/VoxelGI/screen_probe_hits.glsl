@@ -20,6 +20,25 @@ layout(std430, set = 1, binding = 97) SCREEN_PROBE_HITS_ACCESS buffer ScreenProb
 {
     uint probeHits[];
 };
+#if defined(SCREEN_PROBE_SHADE_FAST)
+layout(std430, set = 1, binding = 159) buffer ScreenProbeMissArgs
+{
+    uvec4 probeMissArgs;
+};
+layout(std430, set = 1, binding = 160) writeonly buffer ScreenProbeMissList
+{
+    uint probeMissList[];
+};
+#elif defined(SCREEN_PROBE_SHADE_MISS)
+layout(std430, set = 1, binding = 159) readonly buffer ScreenProbeMissArgs
+{
+    uvec4 probeMissArgs;
+};
+layout(std430, set = 1, binding = 160) readonly buffer ScreenProbeMissList
+{
+    uint probeMissList[];
+};
+#endif
 uint ProbeRecordAddress(uint slot)
 {
     return slot * uint(ZEN_SCREEN_PROBE_HIT_WORDS);

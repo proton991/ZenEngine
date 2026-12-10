@@ -21,15 +21,15 @@ namespace zen::asset
 {
 namespace
 {
-zenasset::CompressionSettings CacheCompression()
+zenasset::CompressionSettings CacheCompression(bool directory)
 {
-    return {zenasset::TransportCodec::Zstandard, 3, true};
+    return {zenasset::TransportCodec::Zstandard, directory ? 1 : 3, true};
 }
 zenasset::SceneWriteOptions CacheWriteOptions(bool directory)
 {
     zenasset::SceneWriteOptions options;
     options.limits.maxStringBytes = SceneAssetReadLimits{}.maxStringBytes;
-    options.compression           = CacheCompression();
+    options.compression           = CacheCompression(directory);
     options.directoryLayout       = directory;
     if (directory)
     {
@@ -354,7 +354,7 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
             {
                 const std::string      flatPath = cachePath;
                 const zenasset::Status resolved = zenasset::SceneDirectoryManifest(
-                    PathToUtf8(directory), source, MakeProcessedMetadata(lookup), CacheCompression(), cachePath);
+                    PathToUtf8(directory), source, MakeProcessedMetadata(lookup), CacheCompression(true), cachePath);
                 if (!resolved.Succeeded())
                 {
                     cachePath.clear();
@@ -451,6 +451,11 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
         const zenasset::SceneImportImageCache target{cachePath, options};
         const bool streamImages = runtimeOwner && request.directoryCache && !cachePath.empty() && format->id == "gltf"
                                && !zenasset::HasProcessingOperations(request.processing);
+        // On a first publication the staged images already pin the final content-addressed parts.
+        // Replacing a generation still releases the staged leases for orphan collection before reopening.
+        std::error_code manifestError;
+        const bool      newStreamedCache =
+            streamImages && !std::filesystem::exists(std::filesystem::u8path(cachePath), manifestError) && !manifestError;
         ProcessedSourceResult imported =
             ImportProcessedSource(request, context, std::move(previous), streamImages ? &target : nullptr);
         result                         = std::move(imported.imported);
@@ -476,11 +481,11 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
             }
             std::future<SceneImportReport> publication = CacheWriter::Get().Publish(
                 {cachePath, std::move(metadata), std::move(imported.processed), request.cacheBudgetBytes, request.control,
-                 request.forceRecook, request.directoryCache, streamImages});
+                 request.forceRecook, request.directoryCache, streamImages && !newStreamedCache});
             if (request.forceRecook || runtimeLoad)
             {
                 const SceneImportReport written = publication.get();
-                if (written.status == SceneImportStatus::Success && runtimeLoad)
+                if (written.status == SceneImportStatus::Success && runtimeLoad && !newStreamedCache)
                 {
                     // Release source image leases and importer geometry before reading the
                     // cache. Runtime scenes retain package descriptors, not the full source

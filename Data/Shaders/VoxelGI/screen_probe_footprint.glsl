@@ -3,6 +3,15 @@ const uint kProbeOwnerWidth = 7u;
 const uint kProbeFootprints = 2u * kProbeOwnerWidth * kProbeOwnerWidth;
 const uint kProbeMaskWords  = (kProbeFootprints + 31u) / 32u;
 
+uint ProbeFootprintIndex(uint tap)
+{
+    ivec2 owner      = ivec2(gl_WorkGroupID.xy);
+    uint  cell       = tap >> 1u;
+    ivec2 coordinate = owner + ivec2(int(cell % kProbeOwnerWidth), int(cell / kProbeOwnerWidth)) - int(kProbeOwnerWidth / 2u);
+    uint  base       = uint(coordinate.x) + uint(coordinate.y) * screenProbe.grid.x;
+    return (tap & 1u) != 0u ? screenProbe.grid.z + base / screenProbe.adaptiveTiles : base;
+}
+
 bool ProbeTileFootprint(uint tap, out uint index, out ScreenProbe probe, out vec2 pixel)
 {
     ivec2 owner      = ivec2(gl_WorkGroupID.xy);

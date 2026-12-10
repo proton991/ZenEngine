@@ -12,8 +12,9 @@ const float kGlossyHistoryFrames = 12.0; // short history for rough or changing 
 const int kRoughProbeSampleStride = 2;
 layout(std140, set = 1, binding = 100) uniform uGlossyData
 {
-    uvec4 extent;  // grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), filter pass
-    vec4  control; // temporal, spatial, glossy threshold, mirror threshold
+    uvec4 extent;     // grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), pass parameter (filter index or edge-list partition)
+    vec4  control;    // temporal, spatial, glossy threshold, mirror threshold
+    vec4  projection; // focal/ortho scale, perspective flag, indirect uncovered flag, field compute flag
 }
 glossy;
 struct GlossyHistory
@@ -26,16 +27,20 @@ struct GlossyHistory
 };
 // Spatial mass, first luminance moment, and the two sums of squared weights used to
 // estimate the effective number of observations of a temporally averaged signal.
-vec4 GlossyObservationMoments(GlossyHistory history, float weight)
+vec4 GlossyObservationMomentsVec(vec4 moments, float weight)
 {
     vec4 result = vec4(0);
-    if (history.moments.z > 0.0 && weight > 0.0)
+    if (moments.z > 0.0 && weight > 0.0)
     {
-        float mean = history.moments.w;
-        float squaredWeight = weight * weight / history.moments.z;
-        result = vec4(weight, weight * mean, squaredWeight, squaredWeight * max(history.moments.x, mean * mean));
+        float mean          = moments.w;
+        float squaredWeight = weight * weight / moments.z;
+        result              = vec4(weight, weight * mean, squaredWeight, squaredWeight * max(moments.x, mean * mean));
     }
     return result;
+}
+vec4 GlossyObservationMoments(GlossyHistory history, float weight)
+{
+    return GlossyObservationMomentsVec(history.moments, weight);
 }
 float GlossyEffectiveSampleCount(vec4 moments)
 {
@@ -49,6 +54,7 @@ float GlossyEffectiveSampleCount(vec4 moments)
 #else
 #    define GLOSSY_ACCESS readonly
 #endif
+#ifndef GLOSSY_UNCOVERED_ONLY
 layout(std430, set = 1, binding = 101) GLOSSY_ACCESS buffer GlossyCurrent
 {
     GlossyHistory glossyCurrent[];
@@ -62,6 +68,7 @@ layout(std430, set = 1, binding = 102) GLOSSY_PREVIOUS buffer GlossyPrevious
 {
     GlossyHistory glossyPrevious[];
 };
+#endif
 #ifdef GLOSSY_RAW_WRITE
 #    define GLOSSY_RAW_ACCESS writeonly
 #else
@@ -85,6 +92,128 @@ layout(std430, set = 1, binding = 105) writeonly buffer GlossyOutput
     vec4 glossyOutput[];
 };
 #endif
+#if defined(GLOSSY_TILE_MASK_WRITE)
+layout(std430, set = 1, binding = 184) writeonly buffer GlossyTileMask
+{
+    uint glossyTileMask[];
+};
+#elif defined(GLOSSY_TILE_MASK_READ)
+layout(std430, set = 1, binding = 184) readonly buffer GlossyTileMask
+{
+    uint glossyTileMask[];
+};
+#endif
+#if defined(GLOSSY_UNCOVERED_RESET)
+layout(std430, set = 1, binding = 153) writeonly buffer GlossyUncoveredArgs
+{
+    uvec4 glossyUncoveredArgs;
+};
+layout(std430, set = 1, binding = 169) writeonly buffer GlossyEdgeArgs
+{
+    uvec4 glossyEdgeArgs;
+    uvec4 glossyDirectEdgeArgs;
+};
+#elif defined(GLOSSY_UNCOVERED_WRITE)
+layout(std430, set = 1, binding = 153) buffer GlossyUncoveredArgs
+{
+    uvec4 glossyUncoveredArgs;
+};
+layout(std430, set = 1, binding = 154) writeonly buffer GlossyUncoveredPixels
+{
+    uint glossyUncoveredPixels[];
+};
+#    ifndef SCREEN_PROBE_ROUGH_ONLY
+layout(std430, set = 1, binding = 169) buffer GlossyEdgeArgs
+{
+    uvec4 glossyEdgeArgs;
+    uvec4 glossyDirectEdgeArgs;
+};
+layout(std430, set = 1, binding = 170) writeonly buffer GlossyEdgePixels
+{
+    uint glossyEdgePixels[];
+};
+#    endif
+#elif defined(GLOSSY_UNCOVERED_READ)
+layout(std430, set = 1, binding = 153) readonly buffer GlossyUncoveredArgs
+{
+    uvec4 glossyUncoveredArgs;
+};
+layout(std430, set = 1, binding = 154) readonly buffer GlossyUncoveredPixels
+{
+    uint glossyUncoveredPixels[];
+};
+#endif
+struct GlossyPrimaryHitRecord
+{
+    uvec4 a; // x: flags (bits 0..7) | (geom << 8), y: inst, z: prim, w: packUnorm2x16(bary)
+    uvec4 b; // x: oct(primDir), y: primHitT, z: oct(directDir), w: directHitT
+};
+const uint kGlossyHitPrimary      = 1u;
+const uint kGlossyHitDirect       = 2u;
+const uint kGlossyHitMirror       = 4u;
+const uint kGlossyHitRegular      = 8u;
+const uint kGlossyHitResidualSky  = 16u;
+const uint kGlossyHitDirectMissed = 32u;
+#if defined(GLOSSY_HITS_WRITE)
+layout(std430, set = 1, binding = 155) writeonly buffer GlossyPrimaryHits
+{
+    GlossyPrimaryHitRecord glossyPrimaryHits[];
+};
+layout(std430, set = 1, binding = 156) writeonly buffer GlossyDirectHits
+{
+    uvec4 glossyDirectHits[];
+};
+layout(std430, set = 1, binding = 157) buffer GlossyBounceArgs
+{
+    uvec4 glossyBounceArgs;
+};
+layout(std430, set = 1, binding = 158) writeonly buffer GlossyBounceList
+{
+    uint glossyBounceList[];
+};
+layout(std430, set = 1, binding = 162) buffer GlossyShadeArgs
+{
+    uvec4 glossyShadeArgs;
+};
+layout(std430, set = 1, binding = 163) writeonly buffer GlossyShadeList
+{
+    uint glossyShadeList[];
+};
+#elif defined(GLOSSY_HITS_READ)
+layout(std430, set = 1, binding = 155) readonly buffer GlossyPrimaryHits
+{
+    GlossyPrimaryHitRecord glossyPrimaryHits[];
+};
+layout(std430, set = 1, binding = 156) readonly buffer GlossyDirectHits
+{
+    uvec4 glossyDirectHits[];
+};
+layout(std430, set = 1, binding = 157) buffer GlossyBounceArgs
+{
+    uvec4 glossyBounceArgs;
+};
+layout(std430, set = 1, binding = 158) writeonly buffer GlossyBounceList
+{
+    uint glossyBounceList[];
+};
+layout(std430, set = 1, binding = 162) readonly buffer GlossyShadeArgs
+{
+    uvec4 glossyShadeArgs;
+};
+layout(std430, set = 1, binding = 163) readonly buffer GlossyShadeList
+{
+    uint glossyShadeList[];
+};
+#elif defined(GLOSSY_BOUNCE_READ)
+layout(std430, set = 1, binding = 157) readonly buffer GlossyBounceArgs
+{
+    uvec4 glossyBounceArgs;
+};
+layout(std430, set = 1, binding = 158) readonly buffer GlossyBounceList
+{
+    uint glossyBounceList[];
+};
+#endif
 GlossyHistory GlossyEmpty()
 {
     return GlossyHistory(uvec4(0), uvec4(0), vec4(0, 0, 0, 1), vec4(0, 0, 0, 1), vec4(0));
@@ -106,6 +235,13 @@ GIDenoiseGuide GlossyGuide(ivec2 pixel)
 float GlossyMetallic(vec4 surface)
 {
     return GBufferHasCoat(surface) ? 0.0 : surface.r;
+}
+GIDenoiseGuide GlossyUnpackGuide(uvec4 posId, uvec4 normInfo, out float outAniso)
+{
+    vec2 surface = unpackUnorm2x16(normInfo.z);
+    outAniso     = surface.y;
+    normInfo.z   = floatBitsToUint(surface.x);
+    return DenoiseUnpackGuide(posId, normInfo);
 }
 GIDenoiseGuide GlossyHistoryGuide(GlossyHistory history, bool includeRoughSamples)
 {
@@ -139,6 +275,33 @@ float GlossyEffectiveRoughness(float roughness, float anisotropy)
     }
     return effective;
 }
+// Filtered importance sampling of a secondary highlight. A VNDF observation covers
+// 1/(N*p) steradians, with p = D(H)*G1(V)/(4*N.V). A GGX lobe at normal incidence
+// has peak density 1/(4*pi*alpha^2). Match these areas in the same slope units used
+// by the light cone. The observation is bounded by the parent lobe.
+float GlossyObservationRoughness(GIDenoiseGuide guide, vec3 direction, float anisotropy, vec3 tangent, vec3 bitangent)
+{
+    vec3 view         = DenoiseView(guide.position);
+    vec3 halfVector   = view + direction;
+    halfVector       *= inversesqrt(max(dot(halfVector, halfVector), 1e-20));
+    float nv          = max(dot(guide.normal, view), 1e-5);
+    float nh          = clamp(dot(guide.normal, halfVector), 0.0, 1.0);
+    float ab          = max(guide.roughness * guide.roughness, 0.0016);
+    float at          = mix(ab, 1.0, anisotropy * anisotropy);
+    float slopeTerm   = (1.0 - nh * nh) / (ab * ab) + nh * nh;
+    float viewLength  = sqrt(ab * ab + (1.0 - ab * ab) * nv * nv);
+    if (anisotropy > 0.0)
+    {
+        vec2 axes       = vec2(at, ab);
+        vec2 halfSlopes = vec2(dot(tangent, halfVector), dot(bitangent, halfVector)) / axes;
+        vec2 viewSlopes = vec2(dot(tangent, view), dot(bitangent, view)) * axes;
+        slopeTerm       = dot(halfSlopes, halfSlopes) + nh * nh;
+        viewLength      = sqrt(dot(viewSlopes, viewSlopes) + nv * nv);
+    }
+    float areaScale = sqrt(at * ab);
+    float alpha     = areaScale * slopeTerm * sqrt((nv + viewLength) / (2.0 * kGlossyHistoryFrames));
+    return sqrt(min(alpha, areaScale));
+}
 bool GlossyInView(ivec2 p)
 {
     return all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, ivec2(glossy.extent.xy)));
@@ -159,6 +322,11 @@ vec2 GlossyCoordinate(vec2 pixel)
     vec2  regular  = (pixel - float(ZEN_GLOSSY_RECEIVER_SPACING / 2)) / float(ZEN_GLOSSY_RECEIVER_SPACING);
     vec2  edge     = vec2(last - 1) + (pixel - previous) / max(vec2(GlossyPixel(last)) - previous, vec2(1));
     return mix(regular, edge, greaterThan(pixel, previous));
+}
+bool GlossyViewDirectionsUnchanged()
+{
+    return hybrid.previousViewPosition == sceneUbo.viewPosition
+        && (sceneUbo.viewPosition.w >= .5 || hybrid.previousViewDirection.xyz == sceneUbo.lightInfo.yzw);
 }
 bool GlossyReceiver(GIDenoiseGuide guide, float anisotropy)
 {
@@ -207,6 +375,51 @@ float GlossySlopeOverlap(float roughness0, float roughness1)
 // Curvature- and normal-map-aware surface weight for rough glossy receivers. Uses the midpoint
 // geometric plane test so chords on spheres agree with zero plane error, while allowing coplanar
 // normal-mapped surfaces to share sky-subtracted hit radiance and visibility cleanly.
+float GlossyRoughSurfaceWeightPreLobe(GIDenoiseGuide center,
+                                      float          centerAniso,
+                                      GIDenoiseGuide other,
+                                      float          otherAniso,
+                                      vec3           centerLobe,
+                                      vec3           sampleLobe,
+                                      float          planeLimit,
+                                      float          coplanarFloor,
+                                      bool           angularOverlap)
+{
+    float weight        = 0.0;
+    bool  centerIsAniso = centerAniso > 0.0;
+    bool  otherIsAniso  = otherAniso > 0.0;
+    if (center.identity != 0u && center.identity == other.identity && centerIsAniso == otherIsAniso
+        && (otherIsAniso || other.roughness >= glossy.control.w))
+    {
+        float geomCos = dot(center.geometric, other.geometric);
+        if (geomCos >= 0.6)
+        {
+            vec3  deltaPos = other.position - center.position;
+            vec3  midGeom  = center.geometric + other.geometric;
+            float midLenSq = dot(midGeom, midGeom);
+            float midPlane = midLenSq > 1e-6 ? abs(dot(deltaPos, midGeom * inversesqrt(midLenSq))) : planeLimit + 1.0;
+            if (midPlane <= planeLimit)
+            {
+                float effRough    = GlossyEffectiveRoughness(center.roughness, centerAniso);
+                float planeWeight = exp2((-midPlane * 1.44269504) / max(planeLimit * 0.5, 1e-8));
+                float roughWeight =
+                    (angularOverlap && !centerIsAniso)
+                        ? GlossySlopeOverlap(center.roughness, other.roughness)
+                        : exp2((-abs(center.roughness - other.roughness) * 16.0 - abs(centerAniso - otherAniso) * 8.0)
+                               * 1.44269504);
+                float normalCos    = max(dot(center.normal, other.normal), 0.0);
+                float lobeCos      = max(dot(centerLobe, sampleLobe), 0.0);
+                float coplanar     = smoothstep(0.95, 0.995, geomCos);
+                float lobeWidth    = mix(max(effRough * effRough, 0.02), max(2.5 * effRough * effRough, 0.05), coplanar);
+                float lobeWeight   = exp2((-(1.0 - lobeCos) * 1.44269504) / lobeWidth);
+                float geomWeight   = mix(max(geomCos * geomCos * geomCos, 0.0), 1.0, coplanar);
+                float angularFloor = coplanar * coplanarFloor * smoothstep(0.10, 0.28, effRough);
+                weight             = planeWeight * roughWeight * geomWeight * mix(angularFloor, 1.0, normalCos * lobeWeight);
+            }
+        }
+    }
+    return weight;
+}
 float GlossyRoughSurfaceWeight(GIDenoiseGuide center,
                                float          centerAniso,
                                GIDenoiseGuide other,
@@ -216,35 +429,38 @@ float GlossyRoughSurfaceWeight(GIDenoiseGuide center,
                                float          coplanarFloor,
                                bool           angularOverlap)
 {
-    float weight = 0.0;
+    float weight        = 0.0;
     bool  centerIsAniso = centerAniso > 0.0;
     bool  otherIsAniso  = otherAniso > 0.0;
     if (center.identity != 0u && center.identity == other.identity && centerIsAniso == otherIsAniso
         && (otherIsAniso || other.roughness >= glossy.control.w))
     {
-        vec3  deltaPos = other.position - center.position;
-        vec3  midGeom  = center.geometric + other.geometric;
-        float midLenSq = dot(midGeom, midGeom);
-        float midPlane = midLenSq > 1e-6 ? abs(dot(deltaPos, midGeom * inversesqrt(midLenSq))) : planeLimit + 1.0;
-        float geomCos  = dot(center.geometric, other.geometric);
-        if (geomCos >= 0.6 && midPlane <= planeLimit)
+        float geomCos = dot(center.geometric, other.geometric);
+        if (geomCos >= 0.6)
         {
-            float effRough     = GlossyEffectiveRoughness(center.roughness, centerAniso);
-            float planeWeight  = exp(-midPlane / max(planeLimit * 0.5, 1e-8));
-            float roughWeight  = exp(-abs(center.roughness - other.roughness) * 16.0 - abs(centerAniso - otherAniso) * 8.0);
-            if (angularOverlap && !centerIsAniso)
+            vec3  deltaPos = other.position - center.position;
+            vec3  midGeom  = center.geometric + other.geometric;
+            float midLenSq = dot(midGeom, midGeom);
+            float midPlane = midLenSq > 1e-6 ? abs(dot(deltaPos, midGeom * inversesqrt(midLenSq))) : planeLimit + 1.0;
+            if (midPlane <= planeLimit)
             {
-                roughWeight = GlossySlopeOverlap(center.roughness, other.roughness);
+                vec3  sampleLobe   = reflect(-DenoiseView(other.position), other.normal);
+                float effRough     = GlossyEffectiveRoughness(center.roughness, centerAniso);
+                float planeWeight  = exp2((-midPlane * 1.44269504) / max(planeLimit * 0.5, 1e-8));
+                float roughWeight  =
+                    (angularOverlap && !centerIsAniso)
+                        ? GlossySlopeOverlap(center.roughness, other.roughness)
+                        : exp2((-abs(center.roughness - other.roughness) * 16.0 - abs(centerAniso - otherAniso) * 8.0)
+                               * 1.44269504);
+                float normalCos    = max(dot(center.normal, other.normal), 0.0);
+                float lobeCos      = max(dot(centerLobe, sampleLobe), 0.0);
+                float coplanar     = smoothstep(0.95, 0.995, geomCos);
+                float lobeWidth    = mix(max(effRough * effRough, 0.02), max(2.5 * effRough * effRough, 0.05), coplanar);
+                float lobeWeight   = exp2((-(1.0 - lobeCos) * 1.44269504) / lobeWidth);
+                float geomWeight   = mix(max(geomCos * geomCos * geomCos, 0.0), 1.0, coplanar);
+                float angularFloor = coplanar * coplanarFloor * smoothstep(0.10, 0.28, effRough);
+                weight             = planeWeight * roughWeight * geomWeight * mix(angularFloor, 1.0, normalCos * lobeWeight);
             }
-            float normalCos    = max(dot(center.normal, other.normal), 0.0);
-            vec3  sampleLobe   = reflect(-DenoiseView(other.position), other.normal);
-            float lobeCos      = max(dot(centerLobe, sampleLobe), 0.0);
-            float coplanar     = smoothstep(0.95, 0.995, geomCos);
-            float lobeWidth    = mix(max(effRough * effRough, 0.02), max(2.5 * effRough * effRough, 0.05), coplanar);
-            float lobeWeight   = exp(-(1.0 - lobeCos) / lobeWidth);
-            float geomWeight   = mix(max(geomCos * geomCos * geomCos, 0.0), 1.0, coplanar);
-            float angularFloor = coplanar * coplanarFloor * smoothstep(0.10, 0.28, effRough);
-            weight             = planeWeight * roughWeight * geomWeight * mix(angularFloor, 1.0, normalCos * lobeWeight);
         }
     }
     return weight;

@@ -5,38 +5,16 @@
 #    include "../VoxelGI/hybrid_provider.glsl"
 #    include "light_occluders.glsl"
 layout(set = 4, binding = 4) uniform usampler2D receiverLightVisibility;
-vec3 SceneLightVisibility(int lightIndex, vec3 position, vec3 normal)
+// The deferred loop visits only lights marked visible or fractional in the receiver mask.
+vec3 PipelineLightVisibility(uvec4 visibility, int lightIndex, vec3 position, vec3 normal, SceneLight light)
 {
-    uvec4 visibility = texelFetch(receiverLightVisibility, ivec2(gl_FragCoord.xy), 0);
-    bool  exact      = true;
-    bool  lit        = false;
-    if (lightIndex == MAX_SCENE_LIGHTS)
-    {
-        if (int(sceneUbo.lightInfo.x) < MAX_SCENE_LIGHTS)
-        {
-            exact = (visibility.x >> 31u) != 0u;
-            lit   = (visibility.y >> 31u) != 0u;
-        }
-        else
-        {
-            exact = visibility.z <= 1u;
-            lit   = visibility.z != 0u;
-        }
-    }
-    else
-    {
-        exact = ((visibility.x >> uint(lightIndex)) & 1u) != 0u;
-        lit   = ((visibility.y >> uint(lightIndex)) & 1u) != 0u;
-    }
-    vec3 result = vec3(0.0);
-    if (exact)
-    {
-        result = vec3(float(lit));
-    }
-    else if (lit)
+    bool wideCamera = lightIndex == MAX_SCENE_LIGHTS && int(sceneUbo.lightInfo.x) == MAX_SCENE_LIGHTS;
+    uint bit        = uint(min(lightIndex, MAX_SCENE_LIGHTS - 1));
+    bool exact      = wideCamera ? visibility.z == 1u : ((visibility.x >> bit) & 1u) != 0u;
+    vec3 result     = vec3(1.0);
+    if (!exact && kTraceMaterialLayers)
     {
         // Fractional/chromatic transmittance signaled by (exact=0, lit=1): evaluate exact RGB transmittance.
-        SceneLight light = lightIndex == MAX_SCENE_LIGHTS ? sceneUbo.cameraLight : sceneUbo.lights[lightIndex];
         result = CachedLightOccluded(lightIndex, position, normal, light) ? vec3(0)
                                                                           : HardwareLightTransmittance(position, normal, light);
     }

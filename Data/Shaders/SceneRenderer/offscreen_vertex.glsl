@@ -95,7 +95,8 @@ invariant gl_Position;
 #    include "../Common/scene_vertex.glsl"
 layout(set = 1, binding = 4) uniform uPreviousCamera
 {
-    mat4 previousProjectionView;
+    mat4  previousProjectionView;
+    uvec4 previousCameraFlags;
 };
 // Previous geometry can remain on a different ring slot when animation pauses.
 layout(std430, set = 3, binding = 0) readonly buffer PreviousVertices
@@ -116,7 +117,7 @@ void main()
     vec4            inTangent      = vertex.tangent;
     vec4            inColor        = vertex.color;
     uint            uNodeIndex     = triangle.identity.x;
-    uint            uMaterialIndex = triangle.identity.y;
+    uint            uMaterialIndex = triangle.identity.y & 0x7fffffffu;
     outForwardIdentity             = triangle.identity.xy;
 #else
     uint vertexIndex = uint(gl_VertexIndex);
@@ -135,8 +136,9 @@ void main()
 #ifdef HYBRID_RECEIVER
     // Both positions use the same arithmetic and interpolation. Their difference cancels
     // interpolation rounding that dividing the previous position alone amplifies near the camera.
-    outPreviousClip = previousProjectionView * previousModel * vec4(previousVertices[gl_VertexIndex].position.xyz, 1.0);
-    outCurrentClip  = uProjViewMatrix * nodesData[uNodeIndex].modelMatrix * vec4(inPos.xyz, 1.0);
+    vec3 previousPos = previousCameraFlags.x != 0u ? inPos.xyz : previousVertices[gl_VertexIndex].position.xyz;
+    outPreviousClip  = previousProjectionView * previousModel * vec4(previousPos, 1.0);
+    outCurrentClip   = uProjViewMatrix * nodesData[uNodeIndex].modelMatrix * vec4(inPos.xyz, 1.0);
 #endif
 
     // Vertex position in world space
@@ -151,24 +153,42 @@ void main()
     outOrientation = nodesData[uNodeIndex].surfaceScale.w;
 
     // Currently just vertex color
-    outColor          = inColor;
-    Material material = materialData[uMaterialIndex];
-    int      sets[5] =
-        int[5](material.bcTexSet, material.mrTexSet, material.normalTexSet, material.aoTexSet, material.emissiveTexSet);
+    outColor    = inColor;
     uint stride = uint(uvValues[0].x);
-    for (int slot = 0; slot < int(materialUVVectorCount * 2u); ++slot)
+    if (materialUVSetCount != 0u)
     {
-        uint set         = materialUVSetCount != 0u
-                             ? uint(slot)
-                             : uint(max(slot < 5 ? sets[slot] : int(material.featureTextures[slot - 5].properties.y), 0));
-        vec2 coordinates = stride > set ? uvValues[1 + vertexIndex * stride + set].xy : vec2(0.0);
-        if ((slot & 1) == 0)
+        for (int slot = 0; slot < int(materialUVVectorCount * 2u); ++slot)
         {
-            outPackedBindingUV[slot / 2].xy = coordinates;
+            uint set         = uint(slot);
+            vec2 coordinates = stride > set ? uvValues[1u + vertexIndex * stride + set].xy : vec2(0.0);
+            if ((slot & 1) == 0)
+            {
+                outPackedBindingUV[slot / 2].xy = coordinates;
+            }
+            else
+            {
+                outPackedBindingUV[slot / 2].zw = coordinates;
+            }
         }
-        else
+    }
+    else
+    {
+        int sets[5] = int[5](materialData[uMaterialIndex].bcTexSet, materialData[uMaterialIndex].mrTexSet,
+                             materialData[uMaterialIndex].normalTexSet, materialData[uMaterialIndex].aoTexSet,
+                             materialData[uMaterialIndex].emissiveTexSet);
+        for (int slot = 0; slot < int(materialUVVectorCount * 2u); ++slot)
         {
-            outPackedBindingUV[slot / 2].zw = coordinates;
+            uint set = uint(
+                max(slot < 5 ? sets[slot] : int(materialData[uMaterialIndex].featureTextures[slot - 5].properties.y), 0));
+            vec2 coordinates = stride > set ? uvValues[1u + vertexIndex * stride + set].xy : vec2(0.0);
+            if ((slot & 1) == 0)
+            {
+                outPackedBindingUV[slot / 2].xy = coordinates;
+            }
+            else
+            {
+                outPackedBindingUV[slot / 2].zw = coordinates;
+            }
         }
     }
 }

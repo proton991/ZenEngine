@@ -103,6 +103,7 @@ public:
     bool Init(const HashMap<uint32_t, RHIShaderSpecializationValue>& specializationConstants);
 
 protected:
+    void InitBuiltIn(const HashMap<uint32_t, RHIShaderSpecializationValue>& constants = {});
     void ResolveShaderResources();
 
     bool m_allowInvocationReorder{true};
@@ -121,6 +122,9 @@ protected:
     }
 
 private:
+    friend class ShaderProgramManager;
+    RHIShaderCreateInfo              ReadShaderModules(const HashMap<uint32_t, RHIShaderSpecializationValue>& constants) const;
+    bool                             CreateFromModules(const RHIShaderCreateInfo& info);
     RenderDevice*                    m_pRenderDevice{nullptr};
     NameID                           m_name;
     std::string                      m_stageSources[ToUnderlying(RHIShaderStage::eMax)];
@@ -150,7 +154,7 @@ public:
         ShaderProgram(device, name)
     {
         AddShaderStage(RHIShaderStage::eCompute, path);
-        Init(specializationConstants);
+        InitBuiltIn(specializationConstants);
     }
 };
 
@@ -169,7 +173,7 @@ public:
         {
             AddShaderStage(module.stage, module.path);
         }
-        Init(constants);
+        InitBuiltIn(constants);
     }
 };
 
@@ -185,7 +189,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, vertex);
         AddShaderStage(RHIShaderStage::eFragment, fragment);
-        Init(specializationConstants);
+        InitBuiltIn(specializationConstants);
     }
 };
 
@@ -196,7 +200,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "SceneRenderer/offscreen.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "SceneRenderer/offscreen.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 
     struct PushConstantsData
@@ -215,7 +219,7 @@ public:
         AddShaderStage(RHIShaderStage::eVertex, "SceneRenderer/deferred.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment,
                        capture ? "SceneRenderer/deferred_capture.frag.spv" : "SceneRenderer/deferred.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -228,7 +232,7 @@ public:
         AddShaderStage(RHIShaderStage::eVertex, "SceneRenderer/deferred.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment,
                        toneMap ? "SceneRenderer/forward_tonemap.frag.spv" : "SceneRenderer/forward_background.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -241,7 +245,7 @@ public:
         AddShaderStage(RHIShaderStage::eVertex, "SceneRenderer/offscreen.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment,
                        voxelGI ? "SceneRenderer/forward_scatter_voxel.frag.spv" : "SceneRenderer/forward_scatter.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -252,7 +256,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "ShadowMapping/scene_shadow.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "ShadowMapping/scene_shadow.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -263,7 +267,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "SceneRenderer/light_marker.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "SceneRenderer/light_marker.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -274,7 +278,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "Environment/filtercube.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "Environment/irradiancecube.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -285,7 +289,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "Environment/filtercube.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "Environment/prefilterenvmap.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -296,7 +300,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "SceneRenderer/deferred.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "Environment/skybox.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -307,7 +311,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "Environment/genbrdflut.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "Environment/genbrdflut.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -317,7 +321,7 @@ public:
     explicit VoxelizationCompSP(RenderDevice* pRenderDevice) : ShaderProgram(pRenderDevice, "VoxelizationCompSP")
     {
         AddShaderStage(RHIShaderStage::eCompute, "VoxelGI/voxelization.comp.spv");
-        Init();
+        InitBuiltIn();
     }
 
     struct SceneInfo
@@ -333,7 +337,7 @@ public:
     explicit ResetDrawIndirectSP(RenderDevice* pRenderDevice) : ShaderProgram(pRenderDevice, "ResetDrawIndirectSP")
     {
         AddShaderStage(RHIShaderStage::eCompute, "VoxelGI/reset_draw_indirect.comp.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -343,7 +347,7 @@ public:
     explicit ResetComputeIndirectSP(RenderDevice* pRenderDevice) : ShaderProgram(pRenderDevice, "ResetComputeIndirectSP")
     {
         AddShaderStage(RHIShaderStage::eCompute, "VoxelGI/reset_compute_indirect.comp.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -353,7 +357,7 @@ public:
     explicit ResetVoxelTextureSP(RenderDevice* pRenderDevice) : ShaderProgram(pRenderDevice, "ResetVoxelTextureSP")
     {
         AddShaderStage(RHIShaderStage::eCompute, "VoxelGI/reset_voxel_texture.comp.spv");
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -365,7 +369,7 @@ public:
         ShaderProgram(pRenderDevice, "VoxelPreDrawSP")
     {
         AddShaderStage(RHIShaderStage::eCompute, "VoxelGI/voxel_pre_draw.comp.spv");
-        Init(specializationConstants);
+        InitBuiltIn(specializationConstants);
     }
 };
 
@@ -376,7 +380,7 @@ public:
     {
         AddShaderStage(RHIShaderStage::eVertex, "VoxelGI/voxel_vis.vert.spv");
         AddShaderStage(RHIShaderStage::eFragment, "VoxelGI/voxel_vis.frag.spv");
-        Init();
+        InitBuiltIn();
     }
 
     struct TransformData
@@ -426,6 +430,7 @@ public:
     }
 
 private:
+    void RegisterBuiltInPrograms(RenderDevice* pRenderDevice);
     ShaderProgramManager()
     {
         m_programCache = {};

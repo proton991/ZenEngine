@@ -7,16 +7,15 @@ bool RayDirectionPreserved(vec3 initial, vec3 outgoing)
     return dot(delta, delta) < 1e-10;
 }
 const uint kAir = 0xffffffffu;
-float      RayMediumIOR(uint medium, int channel, inout bool dispersive)
+float RayMediumIOR(uint medium, int channel, inout bool dispersive)
 {
     float ior = 1.0;
     if (kTraceSolidMedia && medium != kAir)
     {
-        Material material = LoadRayHitMaterial(medium);
-        ior               = max(material.specularColorIor.w, 1.0);
-        float spread      = (ior - 1.0) * .025 * material.attenuationColorDispersion.w;
-        dispersive        = dispersive || spread > 0.0;
-        ior               = max(1.0, ior + float(channel - 1) * spread);
+        ior          = max(HIT_MAT_FIELD(medium, specularColorIor).w, 1.0);
+        float spread = (ior - 1.0) * .025 * HIT_MAT_FIELD(medium, attenuationColorDispersion).w;
+        dispersive   = dispersive || spread > 0.0;
+        ior          = max(1.0, ior + float(channel - 1) * spread);
     }
     return ior;
 }
@@ -25,11 +24,11 @@ vec3 RayMediumAttenuation(uint medium, float distance)
     vec3 attenuation = vec3(1);
     if (kTraceSolidMedia && medium != kAir)
     {
-        Material material = LoadRayHitMaterial(medium);
-        if (material.volumeIridescence.y > 0.0)
+        float attDist = HIT_MAT_FIELD(medium, volumeIridescence).y;
+        if (attDist > 0.0)
         {
-            attenuation = pow(clamp(material.attenuationColorDispersion.rgb, vec3(1e-6), vec3(1)),
-                              vec3(distance / material.volumeIridescence.y));
+            attenuation = pow(clamp(HIT_MAT_FIELD(medium, attenuationColorDispersion).rgb, vec3(1e-6), vec3(1)),
+                              vec3(distance / attDist));
         }
     }
     return attenuation;
@@ -44,8 +43,11 @@ struct RayMediumState
 };
 void BeginRayMedia(out RayMediumState media)
 {
-    media.depth        = 0u;
-    media.materials[0] = kAir;
+    media.depth = 0u;
+    if (kTraceSolidMedia)
+    {
+        media.materials[0] = kAir;
+    }
 }
 // A perturbed shading normal can send an outgoing branch through the wrong
 // triangle hemisphere. Resolve that crossing on the geometric interface.

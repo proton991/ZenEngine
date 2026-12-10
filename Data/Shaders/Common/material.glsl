@@ -4,6 +4,12 @@
 #if defined(MATERIAL_BINDING_UV) && !defined(MATERIAL_BINDING_UV_VALUE)
 #    define MATERIAL_BINDING_UV_VALUE(slot, uvSet) inBindingUV[slot]
 #endif
+vec3 MultiscatterToSingleScatter(vec3 color)
+{
+    vec3 transformed = 4.09712 + 4.20863 * color - sqrt(9.59217 + 41.6808 * color + 17.7126 * color * color);
+    return clamp(vec3(1.0) - transformed * transformed, 0.0, 1.0);
+}
+
 struct TextureTransform
 {
     vec4  row0;
@@ -69,13 +75,17 @@ vec2 MaterialUV(int uvSet, vec2 uv0, vec2 uv1)
 {
     return uvSet == 1 ? uv1 : uv0;
 }
-vec2 MaterialTransformedUV(Material material, int slot, int uvSet, vec2 uv0, vec2 uv1)
+vec2 MaterialTransformedUV(TextureTransform transform, int slot, int uvSet, vec2 uv0, vec2 uv1)
 {
     vec3 uv = vec3(MaterialUV(uvSet, uv0, uv1), 1.0);
 #ifdef MATERIAL_BINDING_UV
     uv = vec3(MATERIAL_BINDING_UV_VALUE(slot, uvSet), 1.0);
 #endif
-    return vec2(dot(material.textureTransforms[slot].row0.xyz, uv), dot(material.textureTransforms[slot].row1.xyz, uv));
+    return vec2(dot(transform.row0.xyz, uv), dot(transform.row1.xyz, uv));
+}
+vec2 MaterialTransformedUV(Material material, int slot, int uvSet, vec2 uv0, vec2 uv1)
+{
+    return MaterialTransformedUV(material.textureTransforms[slot], slot, uvSet, uv0, uv1);
 }
 vec4 MaterialTexture(int index, vec2 uv)
 {
@@ -139,6 +149,14 @@ vec4 MaterialBindingTexture(int index, TextureTransform transform, vec2 sampling
     return MaterialBindingTextureLod0(index, transform, sampling, uv);
 #endif
 }
+vec4 MaterialBoundTexture(int index, TextureTransform transform, vec2 sampling, int slot, int uvSet, vec2 uv0, vec2 uv1)
+{
+    if (index < 0)
+    {
+        return vec4(1.0);
+    }
+    return MaterialBindingTexture(index, transform, sampling, MaterialTransformedUV(transform, slot, uvSet, uv0, uv1));
+}
 vec4 MaterialSlotTexture(Material material, int slot, int index, vec2 uv)
 {
     if (index < 0)
@@ -164,10 +182,9 @@ bool MaterialOccludes(Material material, float alpha)
     return material.surfaceProperties.y == 0.0
         || alpha >= (material.surfaceProperties.y == 1.0 ? material.surfaceProperties.x : 0.5);
 }
-vec4 MaterialFeatureTexture(Material material, int slot, vec2 uv0, vec2 uv1)
+vec4 MaterialBoundFeatureTexture(MaterialTextureData binding, vec2 sampling, int slot, vec2 uv0, vec2 uv1)
 {
-    MaterialTextureData binding = material.featureTextures[slot];
-    int                 index   = int(binding.properties.x);
+    int index = int(binding.properties.x);
     if (index < 0)
     {
         return vec4(1.0);
@@ -177,6 +194,10 @@ vec4 MaterialFeatureTexture(Material material, int slot, vec2 uv0, vec2 uv1)
     uv = vec3(MATERIAL_BINDING_UV_VALUE(slot + 5, int(binding.properties.y)), 1.0);
 #endif
     vec2 transformed = vec2(dot(binding.transform.row0.xyz, uv), dot(binding.transform.row1.xyz, uv));
-    return MaterialBindingTexture(index, binding.transform, material.textureSampling.xy, transformed);
+    return MaterialBindingTexture(index, binding.transform, sampling, transformed);
+}
+vec4 MaterialFeatureTexture(Material material, int slot, vec2 uv0, vec2 uv1)
+{
+    return MaterialBoundFeatureTexture(material.featureTextures[slot], material.textureSampling.xy, slot, uv0, uv1);
 }
 #endif

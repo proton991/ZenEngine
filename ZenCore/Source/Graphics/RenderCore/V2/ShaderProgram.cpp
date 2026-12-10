@@ -10,6 +10,7 @@
 #include "ZenFoundation/Memory/Memory.h"
 #include "Platform/FileSystem.h"
 #include "Utils/Errors.h"
+#include "ZenFoundation/Utils/ThreadPool.h"
 #include <algorithm>
 
 namespace zen::rc
@@ -26,6 +27,32 @@ NameID MaterialUVShaderName(NameID name, uint32_t uvSetCount)
 
 namespace
 {
+// Only the registration thread participates in its batch. Standalone shader construction
+// and explicit reinitialization stay synchronous.
+struct ShaderReflectionBatch
+{
+    ThreadPool<void, uint32_t>                        workers{std::min(16u, std::max(1u, std::thread::hardware_concurrency()))};
+    HashMap<NameID, std::future<RHIShaderCreateInfo>> pending;
+};
+thread_local ShaderReflectionBatch* activeReflectionBatch = nullptr;
+
+RHIShaderCreateInfo ReflectModules(RHIShaderCreateInfo info, uint32_t maxSets)
+{
+    if (info.spirv)
+    {
+        RHIShaderGroupInfo reflection;
+        if (RHIShaderUtil::ReflectShaderGroupInfo(info.spirv, maxSets, reflection))
+        {
+            info.reflection = std::move(reflection);
+        }
+        else
+        {
+            info.spirv.Reset();
+        }
+    }
+    return info;
+}
+
 bool HasOpacityMicromapVariant(const std::string& path)
 {
     bool found = false;
@@ -65,12 +92,17 @@ void StoreMaterialUVPrograms(ShaderProgramManager&                              
                              HybridGraphicsSP(device, MaterialUVShaderName(name, 2u), vertex, fragment, compactConstants));
 }
 
-void StoreForwardMaterialPrograms(ShaderProgramManager& manager, RenderDevice* device, const char* name, const char* fragment)
+void StoreForwardMaterialPrograms(ShaderProgramManager&                                  manager,
+                                  RenderDevice*                                          device,
+                                  const char*                                            name,
+                                  const char*                                            fragment,
+                                  const HashMap<uint32_t, RHIShaderSpecializationValue>& extraConstants = {})
 {
-    StoreMaterialUVPrograms(manager, device, name, "SceneRenderer/offscreen.vert.spv", fragment);
+    StoreMaterialUVPrograms(manager, device, name, "SceneRenderer/offscreen.vert.spv", fragment, extraConstants);
     std::string basicName(name);
     basicName.insert(basicName.size() - 2u, "Basic");
-    const HashMap<uint32_t, RHIShaderSpecializationValue> constants{{0u, true}};
+    HashMap<uint32_t, RHIShaderSpecializationValue> constants(extraConstants);
+    constants.emplace(0u, true);
     StoreMaterialUVPrograms(manager, device, NameID(basicName), "SceneRenderer/offscreen.vert.spv", fragment, constants);
     if (SupportsForwardGPUDraws(device->GetGPUInfo(), 1))
     {
@@ -80,6 +112,19 @@ void StoreForwardMaterialPrograms(ShaderProgramManager& manager, RenderDevice* d
         StoreMaterialUVPrograms(manager, device, NameID(basicName), "SceneRenderer/offscreen_forward_gpu.vert.spv",
                                 gpuFragment.c_str(), constants);
     }
+}
+
+void StoreForwardRayShadowPrograms(ShaderProgramManager& manager, RenderDevice* device, const char* name, const char* fragment)
+{
+    const HashMap<uint32_t, RHIShaderSpecializationValue> binaryBlockers{{8u, false}, {9u, false}};
+    const HashMap<uint32_t, RHIShaderSpecializationValue> thinBlockers{{9u, false}};
+    StoreForwardMaterialPrograms(manager, device, name, fragment);
+    std::string binaryName(name);
+    binaryName.insert(binaryName.size() - 2u, "Binary");
+    StoreForwardMaterialPrograms(manager, device, binaryName.c_str(), fragment, binaryBlockers);
+    std::string thinName(name);
+    thinName.insert(thinName.size() - 2u, "Thin");
+    StoreForwardMaterialPrograms(manager, device, thinName.c_str(), fragment, thinBlockers);
 }
 
 // Both names use one SPIR-V module. The capture specialization reserves the
@@ -123,7 +168,7 @@ public:
 
         AddShaderStage(RHIShaderStage::eFragment, "SceneRenderer/light_ball.frag.spv");
 
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -136,7 +181,7 @@ public:
 
         AddShaderStage(RHIShaderStage::eFragment, fragment);
 
-        Init();
+        InitBuiltIn();
     }
 };
 
@@ -172,20 +217,34 @@ bool ShaderProgram::Init()
     return Init({});
 }
 
-bool ShaderProgram::Init(const HashMap<uint32_t, RHIShaderSpecializationValue>& specializationConstants)
+void ShaderProgram::InitBuiltIn(const HashMap<uint32_t, RHIShaderSpecializationValue>& constants)
 {
-    bool result{};
-
-    if (GDynamicRHI == nullptr)
+    if (activeReflectionBatch && GDynamicRHI)
     {
-        LOGE("Shader '{}' initialization failed: missing RHI", m_name.CStr());
-
-        result = false;
+        activeReflectionBatch->pending[m_name] = activeReflectionBatch->workers.Push(
+            &ReflectModules, ReadShaderModules(constants), GDynamicRHI->QueryGPUInfo().maxBoundDescriptorSets);
     }
     else
     {
-        RHIShaderCreateInfo info{};
+        Init(constants);
+    }
+}
 
+bool ShaderProgram::Init(const HashMap<uint32_t, RHIShaderSpecializationValue>& specializationConstants)
+{
+    return CreateFromModules(ReadShaderModules(specializationConstants));
+}
+
+RHIShaderCreateInfo ShaderProgram::ReadShaderModules(
+    const HashMap<uint32_t, RHIShaderSpecializationValue>& specializationConstants) const
+{
+    RHIShaderCreateInfo info{};
+    if (GDynamicRHI == nullptr)
+    {
+        LOGE("Shader '{}' initialization failed: missing RHI", m_name.CStr());
+    }
+    else
+    {
         std::ranges::copy(m_stageSources, info.spirvFileName);
         if (RenderConfig::GetInstance().hybridHitStream)
         {
@@ -286,39 +345,39 @@ bool ShaderProgram::Init(const HashMap<uint32_t, RHIShaderSpecializationValue>& 
             }
         }
 
-        RHIShader* shader = loaded ? GDynamicRHI->CreateShader(info) : nullptr;
-
-        if (shader == nullptr)
+        if (!loaded)
         {
-            LOGE("Shader '{}' initialization failed", m_name.CStr());
-
-            result = false;
-        }
-        else
-        {
-            RHIShader* previous = m_pShader;
-
-            m_pShader           = shader;
-
-            ResolveShaderResources();
-
-            if (previous != nullptr)
-            {
-                if (m_pRenderDevice != nullptr)
-                {
-                    m_pRenderDevice->DeferReleaseResource(previous);
-                }
-                else
-                {
-                    previous->ReleaseReference();
-                }
-            }
-
-            result = true;
+            info.spirv.Reset();
         }
     }
+    return info;
+}
 
-    return result;
+bool ShaderProgram::CreateFromModules(const RHIShaderCreateInfo& info)
+{
+    RHIShader* shader = info.spirv ? GDynamicRHI->CreateShader(info) : nullptr;
+    if (shader == nullptr)
+    {
+        LOGE("Shader '{}' initialization failed", m_name.CStr());
+    }
+    else
+    {
+        RHIShader* previous = m_pShader;
+        m_pShader           = shader;
+        ResolveShaderResources();
+        if (previous != nullptr)
+        {
+            if (m_pRenderDevice != nullptr)
+            {
+                m_pRenderDevice->DeferReleaseResource(previous);
+            }
+            else
+            {
+                previous->ReleaseReference();
+            }
+        }
+    }
+    return shader != nullptr;
 }
 
 void ShaderProgram::ResolveShaderResources()
@@ -417,6 +476,19 @@ void ShaderProgramManager::Destroy()
 }
 
 void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
+{
+    ShaderReflectionBatch batch;
+    activeReflectionBatch = &batch;
+    RegisterBuiltInPrograms(pRenderDevice);
+    activeReflectionBatch = nullptr;
+
+    for (std::pair<const NameID, std::future<RHIShaderCreateInfo>>& job : batch.pending)
+    {
+        m_programCache.at(job.first)->CreateFromModules(job.second.get());
+    }
+}
+
+void ShaderProgramManager::RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
 {
     const char* debugNames[] = {"RenderDebug2DSP", "RenderDebugArraySP", "RenderDebugVolumeSP", "RenderDebugNormalSP"};
 
@@ -640,6 +712,10 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeHistorySP", "VoxelGI/screen_probe_history.comp.spv"));
     StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistorySP", "VoxelGI/screen_probe_gather_history.comp.spv"));
+    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistoryRoughSP",
+                                         "VoxelGI/screen_probe_gather_history_rough.comp.spv"));
+    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistoryTilesSP",
+                                         "VoxelGI/screen_probe_gather_history_tiles.comp.spv"));
     const char* probeStages[] = {"Clear",  "Place",    "Proposal",     "Integrate",    "Filter",
                                  "Gather", "Specular", "ClearDiffuse", "GatherDiffuse"};
     const char* probeFiles[]  = {"clear",  "place",    "proposal",      "integrate",     "filter",
@@ -656,7 +732,12 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClearSP", "VoxelGI/glossy_reflection_clear.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyTemporalSP", "VoxelGI/glossy_reflection_temporal.comp.spv"));
     StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClampSP", "VoxelGI/glossy_reflection_clamp.comp.spv"));
-    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterSP", "VoxelGI/glossy_reflection_filter.comp.spv"));
+    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterHorizontalSP",
+                                         "VoxelGI/glossy_reflection_filter_horizontal.comp.spv"));
+    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterVerticalSP",
+                                         "VoxelGI/glossy_reflection_filter_vertical.comp.spv"));
+    StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyEdgeCombineSP",
+                                         "VoxelGI/glossy_reflection_edge_combine.comp.spv"));
     StoreProgram(ZEN_NEW()
                      ComputeFileSP(pRenderDevice, "ScreenProbeSpecularHitsSP", "VoxelGI/screen_probe_specular_hits.comp.spv"));
     StoreProgram(
@@ -734,6 +815,10 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesCoarseSP",
                                              "VoxelGI/screen_probe_sources_coarse.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesSP", "VoxelGI/screen_probe_sources.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesThinSP", "VoxelGI/screen_probe_sources.comp.spv",
+                                             thinBlockers));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesCoarseThinSP",
+                                             "VoxelGI/screen_probe_sources_coarse.comp.spv", thinBlockers));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesBinarySP",
                                              "VoxelGI/screen_probe_sources_binary.comp.spv", binaryBlockers));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSourcesCoarseBinarySP",
@@ -742,6 +827,10 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                                              "VoxelGI/screen_probe_gather_sources.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistorySourcesSP",
                                              "VoxelGI/screen_probe_gather_history_sources.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistorySourcesRoughSP",
+                                             "VoxelGI/screen_probe_gather_history_sources_rough.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherHistorySourcesTilesSP",
+                                             "VoxelGI/screen_probe_gather_history_sources_tiles.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherDiffuseSourcesSP",
                                              "VoxelGI/screen_probe_gather_diffuse_sources.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeHistorySourcesSP",
@@ -766,20 +855,61 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
                 StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeTraceHits{}SP", bits)),
                                                         screenModules));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHits{}SP", bits)),
-                                                     fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits).c_str()));
+                                                     fmt::format("VoxelGI/screen_probe_shade_hits_fast{}.comp.spv", bits).c_str()));
                 StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHitsBinary{}SP", bits)),
+                                                     fmt::format("VoxelGI/screen_probe_shade_hits_fast{}.comp.spv", bits),
+                                                     binaryBlockers));
+                StoreProgram(
+                    ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHitsThin{}SP", bits)),
+                                            fmt::format("VoxelGI/screen_probe_shade_hits_fast{}.comp.spv", bits), thinBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeMiss{}SP", bits)),
+                                                     fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits).c_str()));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeMissBinary{}SP", bits)),
                                                      fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits),
                                                      binaryBlockers));
-                StoreProgram(ZEN_NEW()
-                                 ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeHitsThin{}SP", bits)),
-                                               fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits), thinBlockers));
+                StoreProgram(
+                    ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbeShadeMissThin{}SP", bits)),
+                                            fmt::format("VoxelGI/screen_probe_shade_hits{}.comp.spv", bits), thinBlockers));
+                screenModules[0].path = "VoxelGI/glossy_reflection_trace_hits.rgen.spv";
+                StoreProgram(
+                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceHits{}SP", bits)), screenModules));
                 screenModules[0].path = "VoxelGI/glossy_reflection_trace.rgen.spv";
                 screenModules[3].path = fmt::format("VoxelGI/glossy_reflection_hit{}.rchit.spv", bits);
                 StoreProgram(ZEN_NEW()
                                  RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyTrace{}SP", bits)), screenModules));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceBinary{}SP", bits)),
+                                                        screenModules, true, binaryBlockers));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceThin{}SP", bits)),
+                                                        screenModules, true, thinBlockers));
                 screenModules[0].path = "VoxelGI/glossy_reflection_uncovered.rgen.spv";
                 StoreProgram(
                     ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncovered{}SP", bits)), screenModules));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredBinary{}SP", bits)),
+                                                        screenModules, true, binaryBlockers));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredThin{}SP", bits)),
+                                                        screenModules, true, thinBlockers));
+                screenModules[0].path = "VoxelGI/glossy_reflection_uncovered_simple.rgen.spv";
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredSimple{}SP", bits)),
+                                                        screenModules));
+                StoreProgram(
+                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredSimpleBinary{}SP", bits)),
+                                               screenModules, true, binaryBlockers));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredSimpleThin{}SP", bits)),
+                                                        screenModules, true, thinBlockers));
+                screenModules[0].path = "VoxelGI/glossy_reflection_edge_shade.rgen.spv";
+                StoreProgram(
+                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShade{}SP", bits)), screenModules));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShadeBinary{}SP", bits)),
+                                                        screenModules, true, binaryBlockers));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShadeThin{}SP", bits)),
+                                                        screenModules, true, thinBlockers));
+                screenModules[0].path = "VoxelGI/glossy_reflection_bounce.rgen.spv";
+                StoreProgram(
+                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyBounce{}SP", bits)), screenModules));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyBounceBinary{}SP", bits)),
+                                                        screenModules, true, binaryBlockers));
+                StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyBounceThin{}SP", bits)),
+                                                        screenModules, true, thinBlockers));
                 for (bool noGuide : {false, true})
                 {
                     for (bool restir : {false, true})
@@ -894,11 +1024,22 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         }
         StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredPipelineShadowsSP", "SceneRenderer/deferred.vert.spv",
                                                 "SceneRenderer/hybrid_gi_visibility_read.frag.spv"));
+        StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredPipelineShadowsBinarySP",
+                                                "SceneRenderer/deferred.vert.spv",
+                                                "SceneRenderer/hybrid_gi_visibility_read.frag.spv", binaryBlockers));
+        StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredPipelineShadowsThinSP", "SceneRenderer/deferred.vert.spv",
+                                                "SceneRenderer/hybrid_gi_visibility_read.frag.spv", thinBlockers));
         if (pRenderDevice->GetGPUInfo().supportFragmentStoresAndAtomics)
         {
             StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredPipelineShadowsCaptureSP",
                                                     "SceneRenderer/deferred.vert.spv",
                                                     "SceneRenderer/hybrid_gi_visibility_read_capture.frag.spv"));
+            StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredPipelineShadowsCaptureBinarySP",
+                                                    "SceneRenderer/deferred.vert.spv",
+                                                    "SceneRenderer/hybrid_gi_visibility_read_capture.frag.spv", binaryBlockers));
+            StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredPipelineShadowsCaptureThinSP",
+                                                    "SceneRenderer/deferred.vert.spv",
+                                                    "SceneRenderer/hybrid_gi_visibility_read_capture.frag.spv", thinBlockers));
         }
     }
     if (pRenderDevice->GetGPUInfo().rayQuery.IsUsable())
@@ -907,6 +1048,71 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         StoreProgram(
             ZEN_NEW() ComputeFileSP(pRenderDevice, "LightOccludersCountsSP", "ShadowMapping/light_occluders_counts.comp.spv"));
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "LightOccludersSP", "ShadowMapping/light_occluders.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ReceiverVisibilityCoarseComputeSP",
+                                             "ShadowMapping/receiver_visibility_coarse.comp.spv"));
+        StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyEdgeCoverageSP",
+                                             "VoxelGI/glossy_reflection_edge_coverage.comp.spv"));
+        const HashMap<uint32_t, RHIShaderSpecializationValue> opaqueShadowBlockers{{8u, false}, {9u, false}, {10u, true}};
+        for (bool refine : {false, true})
+        {
+            for (bool wide : {false, true})
+            {
+                const std::string file = fmt::format("ShadowMapping/receiver_visibility{}{}.comp.spv", refine ? "_refine" : "",
+                                                     wide ? "_wide" : "");
+                const std::string base =
+                    fmt::format("ReceiverVisibilityCompute{}{}", refine ? "Refine" : "", wide ? "Wide" : "");
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(base + "SP"), file));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(base + "ThinSP"), file, thinBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(base + "BinarySP"), file, binaryBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(base + "OpaqueSP"), file, opaqueShadowBlockers));
+            }
+        }
+        for (uint32_t bits : {32u, 64u})
+        {
+            if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)
+            {
+                const std::string traceFile = fmt::format("VoxelGI/glossy_reflection_trace_query{}.comp.spv", bits);
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceQuery{}SP", bits)), traceFile));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceQueryBinary{}SP", bits)),
+                                                     traceFile, binaryBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceQueryThin{}SP", bits)),
+                                                     traceFile, thinBlockers));
+                const std::string shadeFile = fmt::format("VoxelGI/glossy_reflection_shade_hits{}.comp.spv", bits);
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyShadeHits{}SP", bits)), shadeFile));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyShadeHitsBinary{}SP", bits)),
+                                                     shadeFile, binaryBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyShadeHitsThin{}SP", bits)),
+                                                     shadeFile, thinBlockers));
+                const std::string bounceFile = fmt::format("VoxelGI/glossy_reflection_bounce_query{}.comp.spv", bits);
+                StoreProgram(
+                    ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyBounceQuery{}SP", bits)), bounceFile));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyBounceQueryBinary{}SP", bits)),
+                                                     bounceFile, binaryBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyBounceQueryThin{}SP", bits)),
+                                                     bounceFile, thinBlockers));
+                const std::string edgeShadeFile = fmt::format("VoxelGI/glossy_reflection_edge_shade_hits{}.comp.spv", bits);
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShadeHits{}SP", bits)),
+                                                     edgeShadeFile));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShadeHitsBinary{}SP", bits)),
+                                                     edgeShadeFile, binaryBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShadeHitsThin{}SP", bits)),
+                                                     edgeShadeFile, thinBlockers));
+                const std::string edgeBounceFile = fmt::format("VoxelGI/glossy_reflection_edge_bounce_query{}.comp.spv", bits);
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeBounceQuery{}SP", bits)),
+                                                     edgeBounceFile));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeBounceQueryBinary{}SP", bits)),
+                                                     edgeBounceFile, binaryBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeBounceQueryThin{}SP", bits)),
+                                                     edgeBounceFile, thinBlockers));
+                const std::string uncoveredFile = fmt::format("VoxelGI/glossy_reflection_uncovered_query{}.comp.spv", bits);
+                StoreProgram(
+                    ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredQuery{}SP", bits)), uncoveredFile));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredQueryBinary{}SP", bits)),
+                                                     uncoveredFile, binaryBlockers));
+                StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredQueryThin{}SP", bits)),
+                                                     uncoveredFile, thinBlockers));
+            }
+        }
         StoreGuideTracePrograms(*this, pRenderDevice, "HybridTraceHardwareYoungSP",
                                 "VoxelGI/hybrid_trace_hardware_young.comp.spv");
         StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "HybridTraceHardwareNoGuideYoungSP",
@@ -937,8 +1143,8 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
         StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredHardwareShadowsVisibilitySP",
                                                 "SceneRenderer/deferred.vert.spv",
                                                 "SceneRenderer/hybrid_gi_shadows_visibility.frag.spv"));
-        StoreForwardMaterialPrograms(*this, pRenderDevice, "ForwardHardwareShadowsSP",
-                                     "SceneRenderer/forward_material_shadows.frag.spv");
+        StoreForwardRayShadowPrograms(*this, pRenderDevice, "ForwardHardwareShadowsSP",
+                                      "SceneRenderer/forward_material_shadows.frag.spv");
         StoreProgram(ZEN_NEW()
                          HybridGraphicsSP(pRenderDevice, "ForwardScatterHardwareShadowsSP", "SceneRenderer/offscreen.vert.spv",
                                           "SceneRenderer/forward_scatter_shadows.frag.spv"));
@@ -950,16 +1156,16 @@ void ShaderProgramManager::BuildShaderPrograms(RenderDevice* pRenderDevice)
             StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredHardwareShadowsCaptureVisibilitySP",
                                                     "SceneRenderer/deferred.vert.spv",
                                                     "SceneRenderer/hybrid_gi_shadows_capture_visibility.frag.spv"));
-            StoreForwardMaterialPrograms(*this, pRenderDevice, "ForwardHardwareShadowsCaptureSP",
-                                         "SceneRenderer/forward_material_shadows_capture.frag.spv");
+            StoreForwardRayShadowPrograms(*this, pRenderDevice, "ForwardHardwareShadowsCaptureSP",
+                                          "SceneRenderer/forward_material_shadows_capture.frag.spv");
             StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredHardwareShadowsCountsSP",
                                                     "SceneRenderer/deferred.vert.spv",
                                                     "SceneRenderer/hybrid_gi_shadows_counts.frag.spv"));
             StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "DeferredHardwareShadowsCountsVisibilitySP",
                                                     "SceneRenderer/deferred.vert.spv",
                                                     "SceneRenderer/hybrid_gi_shadows_counts_visibility.frag.spv"));
-            StoreForwardMaterialPrograms(*this, pRenderDevice, "ForwardHardwareShadowsCountsSP",
-                                         "SceneRenderer/forward_material_shadows_counts.frag.spv");
+            StoreForwardRayShadowPrograms(*this, pRenderDevice, "ForwardHardwareShadowsCountsSP",
+                                          "SceneRenderer/forward_material_shadows_counts.frag.spv");
             StoreProgram(ZEN_NEW() HybridGraphicsSP(pRenderDevice, "ForwardScatterHardwareShadowsCountsSP",
                                                     "SceneRenderer/offscreen.vert.spv",
                                                     "SceneRenderer/forward_scatter_shadows_counts.frag.spv"));

@@ -14,43 +14,49 @@ layout(location = 1) rayPayloadEXT RayShadowPayload shadowPayload;
 #ifndef RAY_SHADOW_HIT
 #    define RAY_SHADOW_HIT 0u
 #endif
-// Light fixtures (sg::SubMesh::castsShadows) never block visibility.
+// Trace a finite segment already clipped by HardwareRayInterval.
+vec3 TraceHardwareRayTransmittance(vec3 origin, vec3 direction, float end)
+{
+#ifdef HYBRID_COUNT_RAYS
+    ++issuedHardwareRays[issuedRayFeature];
+    ++traceBreakdown[issuedRayPurpose != 0u ? issuedRayPurpose : (issuedRayFeature == 3u ? 3u : 0u)];
+#endif
+    shadowPayload.transmittance = vec3(1.0);
+    shadowPayload.opticalDepth  = vec3(0.0);
+    shadowPayload.openSigma     = vec3(0.0);
+    shadowPayload.state         = 1u;
+    bool occluded               = false;
+    // Light fixtures (sg::SubMesh::castsShadows) never block visibility.
+#if defined(ZEN_INVOCATION_REORDER_EXT) || defined(ZEN_INVOCATION_REORDER_NV)
+    // Visibility needs no closest-hit or miss shader execution.
+    ZenHitObject hit;
+    ZenTraceHit(hit, sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                ZEN_RAY_MASK_SHADOW_CASTER, RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
+#    ifdef ZEN_REORDER_VISIBILITY
+    // ReSTIR's reservoir processing benefits from coherent visibility results.
+    ZenReorderHit(hit);
+#    endif
+    occluded = ZenHitIsHit(hit);
+#else
+    ZenTraceRay(sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                ZEN_RAY_MASK_SHADOW_CASTER, RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
+    occluded = (shadowPayload.state & 1u) != 0u;
+#endif
+#ifdef HYBRID_COUNT_RAYS
+    hardwareCandidates[issuedRayFeature] += shadowPayload.state >> 1u;
+#endif
+    return occluded
+             ? vec3(0.0)
+             : RayFinalizeTransmittance(shadowPayload.transmittance, shadowPayload.opticalDepth, shadowPayload.openSigma, end);
+}
+
 vec3 HardwareRayTransmittance(vec3 origin, vec3 direction, float maximumDistance)
 {
     float end;
     vec3  transmittance = vec3(1.0);
     if (HardwareRayInterval(origin, direction, maximumDistance, end))
     {
-#ifdef HYBRID_COUNT_RAYS
-        ++issuedHardwareRays[issuedRayFeature];
-        ++traceBreakdown[issuedRayPurpose != 0u ? issuedRayPurpose : (issuedRayFeature == 3u ? 3u : 0u)];
-#endif
-        shadowPayload.transmittance = vec3(1.0);
-        shadowPayload.opticalDepth  = vec3(0.0);
-        shadowPayload.openSigma     = vec3(0.0);
-        shadowPayload.state         = 1u;
-        bool occluded               = false;
-#if defined(ZEN_INVOCATION_REORDER_EXT) || defined(ZEN_INVOCATION_REORDER_NV)
-        // Visibility needs no closest-hit or miss shader execution.
-        ZenHitObject hit;
-        ZenTraceHit(hit, sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-                    ZEN_RAY_MASK_SHADOW_CASTER, RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
-#    ifdef ZEN_REORDER_VISIBILITY
-        // ReSTIR's reservoir processing benefits from coherent visibility results.
-        ZenReorderHit(hit);
-#    endif
-        occluded = ZenHitIsHit(hit);
-#else
-        ZenTraceRay(sceneAccelerationStructure, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-                    ZEN_RAY_MASK_SHADOW_CASTER, RAY_SHADOW_HIT, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
-        occluded = (shadowPayload.state & 1u) != 0u;
-#endif
-#ifdef HYBRID_COUNT_RAYS
-        hardwareCandidates[issuedRayFeature] += shadowPayload.state >> 1u;
-#endif
-        transmittance = occluded ? vec3(0.0)
-                                 : RayFinalizeTransmittance(shadowPayload.transmittance, shadowPayload.opticalDepth,
-                                                            shadowPayload.openSigma, end);
+        transmittance = TraceHardwareRayTransmittance(origin, direction, end);
     }
     return transmittance;
 }

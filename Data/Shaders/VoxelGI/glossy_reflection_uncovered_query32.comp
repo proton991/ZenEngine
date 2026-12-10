@@ -1,0 +1,10 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#define NATIVE_WORLD_CACHE
+#define NATIVE_GLOSSY_CACHE
+#define WRC_LIGHTING_WRITE
+#define HYBRID_HARDWARE_PROVIDER
+#define GLOSSY_RAY_QUERY
+#define GLOSSY_TRACE_UNCOVERED
+#include "glossy_reflection_query.glsl"

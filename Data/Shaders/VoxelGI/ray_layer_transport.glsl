@@ -19,13 +19,16 @@ RayLayer ReadRayLayer(HybridRayResult hit, vec3 direction, uint seed, out vec3 r
     return RayLayer(hit.position, hit.normal, optical, hitPayload.continuationTransmittance, hitPayload.material,
                     hitPayload.continuation);
 #else
-    Material material = LoadRayHitMaterial(hit.triangle.z);
-    float    coverage;
-    vec3     transmittance;
-    bool     continues = RayLayerContinuation(hit.triangle, hit.barycentrics, material, direction, coverage, transmittance);
-    uint     crossing  = RayLayerCrossing(continues, coverage, material, hit.triangle, direction);
-    radiance           = HardwareHitRadiance(hit, seed) * coverage;
-    vec3 optical       = crossing >= kRadianceEnter ? RayInterfaceNormal(hit, direction) : hit.normal;
+    float coverage;
+    vec3  transmittance;
+    bool  continues = RayLayerContinuation(hit.triangle, hit.barycentrics, direction, coverage, transmittance);
+    uint  crossing  = RayLayerCrossing(continues, coverage, hit.triangle, direction);
+#    ifdef GLOSSY_RAY_QUERY
+    hitPayload.continuation              = crossing;
+    hitPayload.continuationTransmittance = crossing == 0u ? vec3(0.0) : transmittance;
+#    endif
+    radiance        = HardwareHitRadiance(hit, seed) * coverage;
+    vec3 optical    = crossing >= kRadianceEnter ? RayInterfaceNormal(hit, direction) : hit.normal;
     return RayLayer(hit.position, hit.normal, optical, transmittance, hit.triangle.z, crossing);
 #endif
 }
@@ -46,7 +49,10 @@ vec3 TraceOpticalLayers(RayLayer layer,
     vec3           radiance = vec3(0);
     vec3           weight   = vec3(1);
     RayMediumState media;
-    BeginRayMedia(media);
+    if (kTraceSolidMedia)
+    {
+        BeginRayMedia(media);
+    }
     dispersive = false;
 #ifdef ZEN_GLOSSY_REFLECTION
     float travelled = firstDistance;
@@ -62,7 +68,7 @@ vec3 TraceOpticalLayers(RayLayer layer,
         }
         vec3 origin   = HybridTraceOrigin(layer.position, reflected ? layer.normal : -layer.normal, 0.0);
         uint nextSeed = seed ^ ((i + 1u) * 0x9e3779b9u);
-#ifdef HYBRID_RAY_PIPELINE
+#if defined(HYBRID_RAY_PIPELINE) || defined(GLOSSY_RAY_QUERY)
 #    ifdef ZEN_GLOSSY_REFLECTION
         bool directConeOnly = (rayShading.y & (kGlossyDirectCone | kGlossySampledRough)) == kGlossyDirectCone;
         rayShading.x        = directConeOnly ? floatBitsToUint(travelled) : nextSeed;
@@ -70,7 +76,11 @@ vec3 TraceOpticalLayers(RayLayer layer,
         rayShading.x = nextSeed;
 #    endif
 #endif
+#ifdef GLOSSY_RAY_QUERY
+        HybridRayResult hit = GlossyQueryTrace(origin, direction);
+#else
         HybridRayResult hit = HardwareTraceRay(origin, direction, 1e20, true);
+#endif
         if (!hit.hit)
         {
             if (hit.valid && skyScale > 0.0)
@@ -89,7 +99,10 @@ vec3 TraceOpticalLayers(RayLayer layer,
 #ifdef ZEN_GLOSSY_REFLECTION
         travelled += segment;
 #endif
-        weight *= RayMediumAttenuation(media.materials[media.depth], segment);
+        if (kTraceSolidMedia)
+        {
+            weight *= RayMediumAttenuation(media.materials[media.depth], segment);
+        }
         vec3 nextRadiance;
         layer     = ReadRayLayer(hit, direction, nextSeed, nextRadiance);
         radiance += weight * nextRadiance * surfaceScale;
@@ -110,23 +123,32 @@ vec3 TransmittedHitRadiance(RayLayer first,
                             float    skyLod,
                             bool     residualSky)
 {
-#ifdef HYBRID_RAY_PIPELINE
+#if defined(HYBRID_RAY_PIPELINE) || defined(GLOSSY_RAY_QUERY)
     uint firstFlags = hitPayload.skipNormalMap;
     uint firstSeed  = rayShading.x;
 #endif
     bool dispersive;
     vec3 result =
         TraceOpticalLayers(first, direction, firstDistance, seed, surfaceScale, skyScale, skyLod, residualSky, 1, dispersive);
-    if (dispersive)
+    if (kTraceSolidMedia && dispersive)
     {
         // All wavelengths share the first hit. Only dispersive paths require separate continuations.
-        bool unused;
-        result.r =
-            TraceOpticalLayers(first, direction, firstDistance, seed, surfaceScale, skyScale, skyLod, residualSky, 0, unused).r;
-        result.b =
-            TraceOpticalLayers(first, direction, firstDistance, seed, surfaceScale, skyScale, skyLod, residualSky, 2, unused).b;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            bool unused;
+            vec3 ch = TraceOpticalLayers(first, direction, firstDistance, seed, surfaceScale, skyScale, skyLod, residualSky,
+                                         pass == 0 ? 0 : 2, unused);
+            if (pass == 0)
+            {
+                result.r = ch.r;
+            }
+            else
+            {
+                result.b = ch.b;
+            }
+        }
     }
-#ifdef HYBRID_RAY_PIPELINE
+#if defined(HYBRID_RAY_PIPELINE) || defined(GLOSSY_RAY_QUERY)
     hitPayload.skipNormalMap = firstFlags;
     rayShading.x             = firstSeed;
 #endif

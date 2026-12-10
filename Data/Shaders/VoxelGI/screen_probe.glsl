@@ -131,6 +131,47 @@ layout(std430, set = 1, binding = 95) PREVIOUS_ACCESS buffer PreviousScreenProbe
 }
 previousProbeCDF[ZEN_SCREEN_PROBE_HISTORY_FRAMES - 1];
 #endif
+#if defined(SCREEN_PROBE_ACTIVE_WRITE)
+layout(std430, set = 1, binding = 178) buffer ScreenProbeActiveArgs
+{
+    uvec4 activeProbeArgs[4];
+};
+layout(std430, set = 1, binding = 179) writeonly buffer ScreenProbeActiveList
+{
+    uint activeProbeList[];
+};
+#elif defined(SCREEN_PROBE_BATCH_WRITE)
+layout(std430, set = 1, binding = 178) buffer ScreenProbeActiveArgs
+{
+    uvec4 activeProbeArgs[4];
+};
+layout(std430, set = 1, binding = 179) readonly buffer ScreenProbeActiveList
+{
+    uint activeProbeList[];
+};
+layout(std430, set = 1, binding = 180) writeonly buffer ScreenProbeActiveBatches
+{
+    uint activeBatchList[];
+};
+#elif defined(SCREEN_PROBE_ACTIVE_READ)
+layout(std430, set = 1, binding = 178) readonly buffer ScreenProbeActiveArgs
+{
+    uvec4 activeProbeArgs[4];
+};
+layout(std430, set = 1, binding = 179) readonly buffer ScreenProbeActiveList
+{
+    uint activeProbeList[];
+};
+#elif defined(SCREEN_PROBE_BATCH_READ)
+layout(std430, set = 1, binding = 178) readonly buffer ScreenProbeActiveArgs
+{
+    uvec4 activeProbeArgs[4];
+};
+layout(std430, set = 1, binding = 180) readonly buffer ScreenProbeActiveBatches
+{
+    uint activeBatchList[];
+};
+#endif
 #ifdef SCREEN_PROBE_COMPUTE
 uint ProbeGroupIndex()
 {
@@ -344,14 +385,23 @@ float ProbeLightProjection(float cosine)
 }
 float ProbePlaneAgreement(vec3 position, vec3 normal, vec3 anchor, vec3 anchorNormal)
 {
+    float cosine = dot(normal, anchorNormal);
+    if (cosine <= 0.25)
+    {
+        return 0.0;
+    }
     vec3  delta      = position - anchor;
     float minimum    = screenProbe.control.x * .00002;
     float tolerance2 = max(minimum * minimum, dot(delta, delta) * .0016);
     float plane      = max(abs(dot(delta, normal)), abs(dot(delta, anchorNormal)));
-    float cosine     = max(dot(normal, anchorNormal), 0.0);
-    float fourth     = (cosine * cosine) * (cosine * cosine);
-    float eighth     = fourth * fourth;
-    return (eighth * eighth) * exp2(-plane * plane / tolerance2);
+    float ratio      = plane * plane / tolerance2;
+    if (ratio > 24.0)
+    {
+        return 0.0;
+    }
+    float fourth = (cosine * cosine) * (cosine * cosine);
+    float eighth = fourth * fourth;
+    return (eighth * eighth) * exp2(-ratio);
 }
 float ProbePlaneWeight(vec3 position, vec3 normal, ScreenProbe probe)
 {

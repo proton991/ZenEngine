@@ -110,8 +110,9 @@ bool ForwardGPUDraws::Prepare(RenderDevice& device, const RenderScene& scene, Fo
             m_contents.reserve(draws.items.size());
             for (const ForwardDrawItem& item : draws.items)
             {
-                m_contents.push_back({Vec4(item.center, 1.0f),
-                                      glm::uvec4(item.draw.nodeIndex, item.draw.materialIndex, item.draw.firstIndex, 0)});
+                const uint32_t materialIdentity = item.draw.materialIndex | (item.draw.restingDecal ? 0x80000000u : 0u);
+                m_contents.push_back(
+                    {Vec4(item.center, 1.0f), glm::uvec4(item.draw.nodeIndex, materialIdentity, item.draw.firstIndex, 0)});
             }
             PrepareClusters(scene);
             m_triangles.MarkDirty(0, static_cast<uint32_t>(m_contents.size() * sizeof(ForwardTriangleData)));

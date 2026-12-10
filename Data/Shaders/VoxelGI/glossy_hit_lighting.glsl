@@ -59,8 +59,15 @@ vec3 GlossyHitDiffuseSky(HybridRayResult hit, vec3 normal, vec3 origin)
 // meets a dielectric belongs to the cached multi-interface transport.
 float GlossyDirectSkyVisibility(vec3 origin, vec3 direction)
 {
-    float end;
     float visible = 1.0;
+#ifdef GLOSSY_RAY_QUERY
+    rayQueryEXT query;
+    if (HardwareTraverse(query, origin, direction, 1e20, false, ZEN_RAY_MASK_ALL))
+    {
+        visible = float(rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT);
+    }
+#else
+    float end;
     if (HardwareRayInterval(origin, direction, 1e20, end))
     {
         shadowPayload.state = 1u;
@@ -70,6 +77,7 @@ float GlossyDirectSkyVisibility(vec3 origin, vec3 direction)
                     ZEN_RAY_MASK_ALL, 0u, 0u, RAY_SHADOW_MISS, origin, 0.0, direction, end, 1);
         visible = float((shadowPayload.state & 1u) == 0u);
     }
+#endif
     return visible;
 }
 vec3 GlossyHitLighting(HybridRayResult hit,
@@ -82,14 +90,14 @@ vec3 GlossyHitLighting(HybridRayResult hit,
                        vec3            cachedDirect)
 {
     bool sampledRough = (hitPayload.skipNormalMap & kGlossySampledRough) != 0u;
-    // Local-light visibility depends on the secondary surface hit by the sampled GGX direction.
-    // Directional lights and compact sky sources use the separate deterministic cone.
+    // The paired cone integrates distant sources and the supported part of finite highlights.
+    // The sampled endpoint supplies the complementary local-light contribution.
     bool  evaluateLights = !sampledRough || (hitPayload.skipNormalMap & kGlossyDirectCone) != 0u
-                        || ((hitPayload.skipNormalMap & kGlossySampleLocalLights) != 0u && worldCache.lightCount.x != 0u);
+                        || ((hitPayload.skipNormalMap & (kGlossySampleLocalLights | kGlossyPairedDirect)) != 0u && worldCache.lightCount.x != 0u);
     vec3  result  = evaluateLights ? SampledHitLights(hit, normal, seed, true, diffuseWeight, specular, cachedDirect) : vec3(0);
     float sky     = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
     bool  diffuse = any(greaterThan(diffuseWeight, vec3(0)));
-    vec3  view = -gl_WorldRayDirectionEXT;
+    vec3  view = -RAY_WORLD_DIRECTION;
     float nv   = dot(normal, view);
     if (any(greaterThan(specular.rgb, vec3(0))))
     {

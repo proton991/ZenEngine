@@ -92,15 +92,16 @@ vec2 RaySurfaceUV(uvec4 triangle, vec3 weights, int set)
 // transmissive and opaque hits are accepted so hit shading can evaluate reflection + continuation).
 bool RayCandidateAccepted(uvec4 triangle, vec2 barycentric)
 {
-    Material material = materialData[triangle.z];
-    bool     accepted = true;
-    if (material.surfaceProperties.y != 0.0)
+    uint matIndex = triangle.z;
+    vec4 surfProp = materialData[matIndex].surfaceProperties;
+    bool accepted = true;
+    if (surfProp.y != 0.0)
     {
         uvec3 vertexIndices = RayVertexIndices(triangle);
-        vec4  albedo        = RaySampleBaseAlbedo(material, vertexIndices, barycentric);
-        if (material.surfaceProperties.y == 1.0)
+        vec4  albedo        = RaySampleBaseAlbedoIndex(matIndex, surfProp.w > 0.5, vertexIndices, barycentric);
+        if (surfProp.y == 1.0)
         {
-            accepted = albedo.a >= material.surfaceProperties.x;
+            accepted = albedo.a >= surfProp.x;
         }
         else
         {

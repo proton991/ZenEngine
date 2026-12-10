@@ -94,7 +94,7 @@ void main()
         uvec4 triangle    = TraceLightOccluder(light.positionRange.xyz, normalize(direction));
         if (triangle.x != 0xffffffffu && RayCandidateHardOpaque(triangle))
         {
-            result = LightOccluderTriangle(triangle);
+            result = LocalLightOccluderTriangle(triangle, light.positionRange.xyz);
         }
     }
     lightOccluders[LightOccluderIndex(lightIndex, face, pixel)] = result;

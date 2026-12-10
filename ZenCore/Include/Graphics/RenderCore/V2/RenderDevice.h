@@ -25,6 +25,7 @@
 #include "RenderSubmissionHistory.h"
 #include "ResourceRetirement.h"
 #include <mutex>
+#include <functional>
 
 // The engine's RHI device: RenderDevice publishes its executor here. ZenRHI keeps no process-wide device.
 extern zen::DynamicRHI* GDynamicRHI;
@@ -32,10 +33,14 @@ extern zen::DynamicRHI* GDynamicRHI;
 namespace zen::sg
 {
 class Scene;
+class Texture;
 }
 
 namespace zen::rc
 {
+// Receives a source binding and its temporary resident view during texture upload.
+using SceneTextureVisitor = std::function<void(const sg::Texture&, const sg::Texture&)>;
+
 class RenderDevice;
 class RenderGraph;
 class RendererServer;
@@ -303,7 +308,9 @@ public:
 
     RHITexture* LoadTexture2D(const std::string& file, bool requireMipmap = false);
 
-    void LoadSceneTextures(const sg::Scene* pScene, HeapVector<RHITextureView*>& outTextures);
+    void LoadSceneTextures(const sg::Scene*             pScene,
+                           HeapVector<RHITextureView*>& outTextures,
+                           const SceneTextureVisitor&   visitTexture = {});
 
     // Main-thread resource setup only. Successful qualification is cached for this
     // device; failed attempts publish no parameters and may be retried.

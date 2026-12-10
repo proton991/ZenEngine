@@ -123,9 +123,16 @@ void HybridGIRenderer::Prepare(const RenderView& view, RenderScene& scene)
 
 void HybridGIRenderer::BindReceiverInputs(RDGPassDescBase& pass) const
 {
-    pass.BindValue("uPreviousCamera", m_uniforms.previousProjectionView);
-    pass.BindStorageBuffer("PreviousVertices",
-                           m_valid && m_previousVertices ? m_previousVertices.Get() : m_recordedVertices.Get());
+    RHIBuffer* const previousVertices = m_valid && m_previousVertices ? m_previousVertices.Get() : m_recordedVertices.Get();
+    struct PreviousCameraData
+    {
+        Mat4       previousProjectionView;
+        glm::uvec4 flags;
+    };
+    const PreviousCameraData previousCamera{m_uniforms.previousProjectionView,
+                                            glm::uvec4(previousVertices == m_recordedVertices.Get() ? 1u : 0u, 0u, 0u, 0u)};
+    pass.BindValue("uPreviousCamera", previousCamera);
+    pass.BindStorageBuffer("PreviousVertices", previousVertices);
 }
 
 HybridReceiverDraw HybridGIRenderer::ReceiverDraw(uint32_t node, uint32_t material) const

@@ -10,27 +10,37 @@
 #define SCREEN_REPROJECT_SLOTS 4u
 #define SCREEN_REPROJECT_SLOT  gl_LocalInvocationID.y
 #define SCREEN_PROBE_COMPUTE
+#define SCREEN_PROBE_ACTIVE_READ
 #include "screen_probe.glsl"
 const uint kIntegrateProbesPerGroup = 4u;
-// Pack four 16-lane probes per 64-thread workgroup so warps execute at full occupancy.
+// Pack four 16-lane probes per 64-thread workgroup. Each 16-lane probe is a contiguous half-subgroup,
+// so intra-probe reductions run via subgroupShuffleXor with zero shared memory and zero barriers
+// (shrinking total SMEM from 12.1 KB to ~1.8 KB so occupancy stays high even in a 16/32 KB carveout).
 layout(local_size_x = ZEN_SCREEN_PROBE_RAYS, local_size_y = kIntegrateProbesPerGroup) in;
-shared vec4  sum[kIntegrateProbesPerGroup][ZEN_SCREEN_PROBE_RAYS][8];
+shared vec4  sumOut[kIntegrateProbesPerGroup][8];
 shared float batchWeight[kIntegrateProbesPerGroup][2];
 shared float frameAlpha[kIntegrateProbesPerGroup][2];
 const uint   kStatistics = 8u, kSource = 10u;
 shared vec4  pastIrradiance[kIntegrateProbesPerGroup][2];
-// The trace already returns the directional first moment of every lane. Keep
-// separate angular sectors: a single mean can point between two bright surfaces.
-shared vec4  observedDirection[kIntegrateProbesPerGroup][ZEN_SCREEN_PROBE_RAYS];
-shared uint  observedSector[kIntegrateProbesPerGroup][ZEN_SCREEN_PROBE_RAYS];
 shared uvec2 currentLobes[kIntegrateProbesPerGroup][3];
+
+vec4 SubgroupSum16(vec4 v)
+{
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
 #ifdef SCREEN_PROBE_INTEGRATE_HITS
 #    include "screen_probe_hits.glsl"
 #    include "screen_probe_moments.glsl"
 // This lane's recorded samples as the packed moments of both signals.
 void ProbeAccumulateHits(ScreenProbe probe, uint index, uint ray, uint batches, mat3 basis, out uvec4 packed[2])
 {
-    mat4x3 moments[2] = {mat4x3(0), mat4x3(0)};
+    mat4x3 skyMoments    = mat4x3(0);
+    mat4x3 bounceMoments = mat4x3(0);
     for (uint batch = 0u; batch < batches; ++batch)
     {
         uint address   = ProbeRecordAddress(ProbeRecordSlot(index, ray, batch));
@@ -38,24 +48,21 @@ void ProbeAccumulateHits(ScreenProbe probe, uint index, uint ray, uint batches, 
         vec4 sampleRay = ProbeHitSample(address);
         if ((flags & kHitTransmittedSky) != 0u)
         {
-            ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, ProbeUnpackRGBE(probeHits[address + 1u]), false, true);
-            ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, ProbeUnpackRGBE(probeHits[address + 2u]), true, true);
+            ProbeAddSample(skyMoments, bounceMoments, basis, probe.normal.xyz, sampleRay,
+                           ProbeUnpackRGBE(probeHits[address + 1u]), false, true);
+            ProbeAddSample(skyMoments, bounceMoments, basis, probe.normal.xyz, sampleRay,
+                           ProbeUnpackRGBE(probeHits[address + 2u]), true, true);
         }
         else
         {
-            ProbeAddSample(moments, basis, probe.normal.xyz, sampleRay, ProbeHitRadiance(address), (flags & kHitSurface) != 0u,
-                           (flags & kHitValid) != 0u);
+            ProbeAddSample(skyMoments, bounceMoments, basis, probe.normal.xyz, sampleRay, ProbeHitRadiance(address),
+                           (flags & kHitSurface) != 0u, (flags & kHitValid) != 0u);
         }
     }
-    for (uint signal = 0u; signal < 2u; ++signal)
-    {
-        packed[signal] = ProbePackMoments(moments[signal], batches);
-    }
+    packed[0] = ProbePackMoments(skyMoments, batches);
+    packed[1] = ProbePackMoments(bounceMoments, batches);
 }
 #endif
-// Each lane's nearest qualifying surface: direction along the probe plane and distance (1e30: none).
-shared vec4 nearSurface[kIntegrateProbesPerGroup][ZEN_SCREEN_PROBE_RAYS];
-shared vec4 resolvedNearest[kIntegrateProbesPerGroup];
 // Screen distance in pixels the near-surface search reaches: twice the young filter's widest radius (192 pixels in
 // screen_probe_filter.glsl), so a junction is found for every neighbour that footprint can reach.
 const float kProbeNearSurfaceReach = 384.0;
@@ -123,43 +130,15 @@ vec4 ProbeNearSurfaceSample(ScreenProbe probe, uint lane)
     }
     return nearest;
 }
-void ProbeObserveDirection(uint slot, uint lane, mat3 basis)
-{
-    vec4  sh                      = .2126 * sum[slot][lane][4] + .7152 * sum[slot][lane][5] + .0722 * sum[slot][lane][6];
-    float weight                  = HybridLuminance(sum[slot][lane][7].rgb);
-    vec3  mean                    = sh.x > 0.0 ? .5773502692 * sh.yzw / sh.x : vec3(0);
-    vec2  tangent                 = vec2(dot(basis[0], mean), dot(basis[1], mean));
-    vec3  sector                  = vec3(tangent.x, -.5 * tangent.x + .8660254 * tangent.y, -.5 * tangent.x - .8660254 * tangent.y);
-    observedSector[slot][lane]    = sector.x >= max(sector.y, sector.z) ? 0u : sector.y >= sector.z ? 1u : 2u;
-    observedDirection[slot][lane] = vec4(mean * weight, weight);
-}
-void ProbeFitLobe(uint slot, ScreenProbe probe, uint sector, bool history)
-{
-    vec4 observed = vec4(0);
-    for (uint lane = 0u; lane < uint(ZEN_SCREEN_PROBE_RAYS); ++lane)
-    {
-        if (observedSector[slot][lane] == sector)
-        {
-            observed += observedDirection[slot][lane];
-        }
-    }
-    if (history)
-    {
-        uint      a      = floatBitsToUint(PreviousProbeLighting(probe.source.x, kSource)[1u + sector]);
-        uint      b      = floatBitsToUint(PreviousProbeLighting(probe.source.x, kSource + 1u)[1u + sector]);
-        ProbeLobe prior  = ProbeReadLobe(a, b);
-        vec4      moment = vec4(prior.axis * prior.concentration, 1.0) * prior.weight;
-        observed         = mix(moment, observed, frameAlpha[slot][1]);
-    }
-    currentLobes[slot][sector] = ProbeWriteLobe(observed);
-}
+
 void main()
 {
-    uint        slot     = gl_LocalInvocationID.y;
-    uint        lane     = gl_LocalInvocationID.x;
-    uint        index    = ProbeGroupIndex() * kIntegrateProbesPerGroup + slot;
-    bool        inBounds = index < screenProbe.grid.w;
-    ScreenProbe probe    = inBounds ? probes[index] : ScreenProbe(vec4(0), vec4(0, 0, 1, 0), uvec4(0xffffffffu, 0u, 0u, 0u));
+    uint        slot      = gl_LocalInvocationID.y;
+    uint        lane      = gl_LocalInvocationID.x;
+    uint        activeIdx = ProbeGroupIndex() * kIntegrateProbesPerGroup + slot;
+    bool        inBounds  = activeIdx < activeProbeArgs[0].w;
+    uint        index     = inBounds ? activeProbeList[activeIdx] : 0u;
+    ScreenProbe probe     = inBounds ? probes[index] : ScreenProbe(vec4(0), vec4(0, 0, 1, 0), uvec4(0xffffffffu, 0u, 0u, 0u));
     bool        valid    = inBounds && probe.position.w != 0.0;
     if (inBounds && !valid && lane < uint(ZEN_SCREEN_PROBE_LIGHTING_VECTORS))
     {
@@ -169,79 +148,99 @@ void main()
     bool history      = valid && probe.source.x != 0xffffffffu && screenProbe.control.z != 0.0;
     bool relocated    = history && any(notEqual(probe.position.xyz, PreviousProbe(probe.source.x).position.xyz));
     bool reuseNearest = history && !relocated && hybrid.resolution.w != 0u && (probe.source.x >> 30u) == 0u;
-    if (valid && !reuseNearest)
+
+    vec4 myNearest = (valid && !reuseNearest) ? ProbeNearSurfaceSample(probe, lane) : vec4(0, 0, 0, 1e30);
+    for (uint mask = 8u; mask > 0u; mask >>= 1u)
     {
-        nearSurface[slot][lane] = ProbeNearSurfaceSample(probe, lane);
+        vec4 other = subgroupShuffleXor(myNearest, mask);
+        if (other.w < myNearest.w)
+        {
+            myNearest = other;
+        }
     }
-    barrier();
-    if (valid && lane == 0u)
+    vec4 nearest = vec4(0);
+    if (valid)
     {
         if (reuseNearest)
         {
             float surface   = PreviousProbeLighting(probe.source.x, kSource).x;
             uint  direction = floatBitsToUint(PreviousProbeLighting(probe.source.x, kSource + 1u).x);
-            resolvedNearest[slot] = vec4(DecodeGBufferNormal(unpackUnorm2x16(direction)), surface);
+            nearest         = vec4(DecodeGBufferNormal(unpackUnorm2x16(direction)), surface);
         }
         else
         {
-            vec4 nearest = nearSurface[slot][0];
-            for (uint other = 1u; other < uint(ZEN_SCREEN_PROBE_RAYS); ++other)
-            {
-                nearest = nearSurface[slot][other].w < nearest.w ? nearSurface[slot][other] : nearest;
-            }
-            resolvedNearest[slot] = nearest.w < 1e29 && dot(nearest.xyz, nearest.xyz) > 0.0
-                                      ? vec4(normalize(nearest.xyz), nearest.w)
-                                      : vec4(probe.normal.xyz, 0.0);
+            nearest = myNearest.w < 1e29 && dot(myNearest.xyz, myNearest.xyz) > 0.0
+                        ? vec4(normalize(myNearest.xyz), myNearest.w)
+                        : vec4(probe.normal.xyz, 0.0);
         }
     }
-    barrier();
-    vec4 nearest = valid ? resolvedNearest[slot] : vec4(0);
-    uint batches = 1u;
+
+    uint  batches     = 1u;
+    vec4  myObsDir    = vec4(0);
+    uint  myObsSector = 0u;
+    uvec4 packedSignals[2];
+    packedSignals[0] = uvec4(0u);
+    packedSignals[1] = uvec4(0u);
+    mat3 basis       = mat3(1.0);
     if (valid)
     {
-        batches    = ProbeScheduledBatches(index);
-        mat3 basis = HybridBasis(probe.normal.xyz);
+        batches = ProbeScheduledBatches(index);
+        basis   = HybridBasis(probe.normal.xyz);
 #ifdef SCREEN_PROBE_INTEGRATE_HITS
-        uvec4 packedSignals[2];
         ProbeAccumulateHits(probe, index, lane, batches, basis, packedSignals);
 #else
-        uint  address          = (index * uint(ZEN_SCREEN_PROBE_RAYS) + lane) * 4u;
-        uvec4 packedSignals[2] = {floatBitsToUint(vec4(screenRays[address], screenRays[address + 1u])),
-                                  floatBitsToUint(vec4(screenRays[address + 2u], screenRays[address + 3u]))};
+        uint address     = (index * uint(ZEN_SCREEN_PROBE_RAYS) + lane) * 4u;
+        packedSignals[0] = floatBitsToUint(vec4(screenRays[address], screenRays[address + 1u]));
+        packedSignals[1] = floatBitsToUint(vec4(screenRays[address + 2u], screenRays[address + 3u]));
 #endif
-        for (uint signal = 0u; signal < 2u; ++signal)
+    }
+
+    // Reduce signal 0 then signal 1 sequentially across the 16-lane half-subgroup (zero reduction barriers).
+    const float invRays = 1.0 / float(ZEN_SCREEN_PROBE_RAYS);
+    for (uint signal = 0u; signal < 2u; ++signal)
+    {
+        vec4 v0 = vec4(0), v1 = vec4(0), v2 = vec4(0), v3 = vec4(0);
+        if (valid)
         {
             uvec4 packed = packedSignals[signal];
             vec3  energy = ProbeUnpackRGBE(packed.x);
             vec3  x = HybridUnpackSignedRGBE(packed.y), y = HybridUnpackSignedRGBE(packed.z), z = ProbeUnpackRGBE(packed.w);
-            for (uint channel = 0u; channel < 3u; ++channel)
+            v0 = vec4(.2820947918 * energy.r, .4886025119 * (basis * vec3(x.r, y.r, z.r))) * invRays;
+            v1 = vec4(.2820947918 * energy.g, .4886025119 * (basis * vec3(x.g, y.g, z.g))) * invRays;
+            v2 = vec4(.2820947918 * energy.b, .4886025119 * (basis * vec3(x.b, y.b, z.b))) * invRays;
+            vec3  irradiance = z * (invRays / HYBRID_PI);
+            float luminance  = dot(irradiance, vec3(.2126, .7152, .0722));
+            v3               = vec4(irradiance, luminance * luminance);
+            if (signal == 1u)
             {
-                vec3 directionMoment = basis * vec3(x[channel], y[channel], z[channel]);
-                sum[slot][lane][signal * 4u + channel] =
-                    vec4(.2820947918 * energy[channel], .4886025119 * directionMoment) / float(ZEN_SCREEN_PROBE_RAYS);
+                vec4  sh      = .2126 * v0 + .7152 * v1 + .0722 * v2;
+                float weight  = luminance;
+                vec3  mean    = sh.x > 0.0 ? .5773502692 * sh.yzw / sh.x : vec3(0);
+                vec2  tangent = vec2(dot(basis[0], mean), dot(basis[1], mean));
+                vec3  sector =
+                    vec3(tangent.x, -.5 * tangent.x + .8660254 * tangent.y, -.5 * tangent.x - .8660254 * tangent.y);
+                myObsSector = sector.x >= max(sector.y, sector.z) ? 0u : sector.y >= sector.z ? 1u : 2u;
+                myObsDir    = vec4(mean * weight, weight);
             }
-            vec3  irradiance                  = z / (HYBRID_PI * float(ZEN_SCREEN_PROBE_RAYS));
-            float luminance                   = dot(irradiance, vec3(.2126, .7152, .0722));
-            sum[slot][lane][signal * 4u + 3u] = vec4(irradiance, luminance * luminance);
         }
-        ProbeObserveDirection(slot, lane, basis);
+        v0 = SubgroupSum16(v0);
+        v1 = SubgroupSum16(v1);
+        v2 = SubgroupSum16(v2);
+        v3 = SubgroupSum16(v3);
+        if (valid && lane == 0u)
+        {
+            sumOut[slot][signal * 4u + 0u] = v0;
+            sumOut[slot][signal * 4u + 1u] = v1;
+            sumOut[slot][signal * 4u + 2u] = v2;
+            sumOut[slot][signal * 4u + 3u] = v3;
+        }
     }
-    // ProbeHistoryFootprint executes uniform workgroup barriers and also synchronizes sum[]/observed*.
+
+    // ProbeHistoryFootprint executes uniform workgroup barriers and also synchronizes sumOut[].
     ProbeHistoryFootprint(probe, nearest, lane, valid && relocated);
     if (valid && relocated)
     {
         history = pastWeightSum[slot] > 1e-4;
-    }
-    for (uint stride = uint(ZEN_SCREEN_PROBE_RAYS / 2); stride != 0u; stride /= 2u)
-    {
-        if (valid && lane < stride)
-        {
-            for (uint item = 0u; item < 8u; ++item)
-            {
-                sum[slot][lane][item] += sum[slot][lane + stride][item];
-            }
-        }
-        barrier();
     }
     if (valid && lane < 2u)
     {
@@ -262,8 +261,8 @@ void main()
         // `maturity` counts the frames this probe has been observed, up to its lifetime cap; the spatial filter,
         // gather and pixel history read that age. The blend only uses the configured history window.
         float maturity  = history && (lane == 0u || hybrid.bounce.y != 0u) ? min(statistics.z + 1.0, probe.normal.w) : 1.0;
-        float luminance = dot(sum[slot][0][lane * 4u + 3u].rgb, vec3(.2126, .7152, .0722));
-        float variance  = max((float(ZEN_SCREEN_PROBE_RAYS) * sum[slot][0][lane * 4u + 3u].w - luminance * luminance)
+        float luminance = dot(sumOut[slot][lane * 4u + 3u].rgb, vec3(.2126, .7152, .0722));
+        float variance  = max((float(ZEN_SCREEN_PROBE_RAYS) * sumOut[slot][lane * 4u + 3u].w - luminance * luminance)
                                   / float(ZEN_SCREEN_PROBE_RAYS - 1),
                               0.0);
         // A window that shortened on an observed change made its probe's noise jump for a few frames, which showed
@@ -292,9 +291,21 @@ void main()
                  mix(statistics.w, variance, alpha));
     }
     barrier();
-    if (valid && lane < 3u)
+    for (uint sector = 0u; sector < 3u; ++sector)
     {
-        ProbeFitLobe(slot, probe, lane, history);
+        vec4 observed = SubgroupSum16(valid && myObsSector == sector ? myObsDir : vec4(0.0));
+        if (valid && lane == sector)
+        {
+            if (history)
+            {
+                uint      a      = floatBitsToUint(PreviousProbeLighting(probe.source.x, kSource)[1u + sector]);
+                uint      b      = floatBitsToUint(PreviousProbeLighting(probe.source.x, kSource + 1u)[1u + sector]);
+                ProbeLobe prior  = ProbeReadLobe(a, b);
+                vec4      moment = vec4(prior.axis * prior.concentration, 1.0) * prior.weight;
+                observed         = mix(moment, observed, frameAlpha[slot][1]);
+            }
+            currentLobes[slot][sector] = ProbeWriteLobe(observed);
+        }
     }
     barrier();
     if (valid)
@@ -309,7 +320,7 @@ void main()
         if (lane < 8u)
         {
             uint signal = lane / 4u;
-            vec4 result = sum[slot][0][lane];
+            vec4 result = sumOut[slot][lane];
             if (history)
             {
                 vec4  previous = relocated ? ((lane & 3u) == 3u ? pastIrradiance[slot][signal] : ProbePastValue(probe, lane))

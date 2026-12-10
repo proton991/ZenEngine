@@ -44,6 +44,8 @@ public:
     void Destroy();
 
     bool        IsReady() const;
+    bool        HasNonOpaqueShadowCasters() const;
+    bool        HasNonOpaqueGeometries() const;
     uint64_t    GetGeneration() const;
     uint64_t    GetMemoryBytes() const;
     const char* GetReason() const
@@ -84,6 +86,7 @@ private:
         uint32_t refits{0};
         bool     needsBuild{true};
         bool     update{false}; // In-place refit of `structure`; otherwise a full build.
+        bool     hasNonOpaque{false};
     };
 
     struct Generation
@@ -100,6 +103,8 @@ private:
         uint64_t                                     indexIdentity{0};
         uint64_t                                     generation{0};
         uint32_t                                     slot{0};
+        bool                                         hasNonOpaqueShadowCasters{false};
+        bool                                         hasNonOpaqueGeometries{false};
         HeapVector<uint8_t>                          geometryMetadataPayload;
         HeapVector<uint8_t>                          instanceMetadataPayload;
     };

@@ -1,6 +1,11 @@
 #define SCREEN_CDF_WRITE
 #define SCREEN_REPROJECT_LANES 64u
 #define SCREEN_PROBE_COMPUTE
+#ifdef SCREEN_PROBE_SAMPLE_HITS
+#    define SCREEN_PROBE_BATCH_WRITE
+#else
+#    define SCREEN_PROBE_ACTIVE_READ
+#endif
 #include "screen_probe.glsl"
 #ifdef SCREEN_PROBE_SAMPLE_HITS
 #    include "gi_common.glsl"
@@ -13,6 +18,8 @@
 layout(local_size_x = 64) in;
 shared float weights[64];
 shared float retainedFrames[2];
+shared uint  sSelectedLights[8];
+shared float sStrongestLights[8];
 shared vec4  sharedLightDirPower[MAX_SCENE_LIGHTS + 1];
 shared float sharedLightScore[MAX_SCENE_LIGHTS + 1];
 shared uvec2 sharedLocalLightMask;
@@ -75,32 +82,29 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge, out
     uint batches = hybrid.rejection.y != 0.0 && young ? ZEN_SCREEN_PROBE_MAX_BATCHES : ProbeMatureBatches();
     return batches;
 }
-void ProbeRankLight(inout uint selected[8], inout float strongest[8], float importance, uint candidate)
+void ProbeRankLight(float importance, uint candidate)
 {
     for (uint slot = 0u; slot < 8u; ++slot)
     {
-        if (importance > strongest[slot])
+        if (importance > sStrongestLights[slot])
         {
-            float displacedWeight = strongest[slot];
-            uint  displaced       = selected[slot];
-            strongest[slot]       = importance;
-            selected[slot]        = candidate;
-            importance            = displacedWeight;
-            candidate             = displaced;
+            float displacedWeight  = sStrongestLights[slot];
+            uint  displaced        = sSelectedLights[slot];
+            sStrongestLights[slot] = importance;
+            sSelectedLights[slot]  = candidate;
+            importance             = displacedWeight;
+            candidate              = displaced;
         }
     }
 }
 
-void ProbeWriteLights(uint index, uint batches, float coldAge, uint selected[8])
+void ProbeWriteLights(uint index, uint batches, float coldAge)
 {
     // Each of the final words carries four six-bit light indices.
-    for (uint word = 0u; word < 2u; ++word)
-    {
-        uint first = word * 4u;
-        uint indices =
-            selected[first] | (selected[first + 1u] << 6u) | (selected[first + 2u] << 12u) | (selected[first + 3u] << 18u);
-        ProbeStoreCDF(index, 32u + word, indices | (word == 1u ? (batches << 24u) : ProbePackColdAge(coldAge)));
-    }
+    uint word0 = sSelectedLights[0] | (sSelectedLights[1] << 6u) | (sSelectedLights[2] << 12u) | (sSelectedLights[3] << 18u);
+    uint word1 = sSelectedLights[4] | (sSelectedLights[5] << 6u) | (sSelectedLights[6] << 12u) | (sSelectedLights[7] << 18u);
+    ProbeStoreCDF(index, 32u, word0 | ProbePackColdAge(coldAge));
+    ProbeStoreCDF(index, 33u, word1 | (batches << 24u));
 }
 
 void ProbePrepareLocalLights(ScreenProbe probe, uint lane)
@@ -116,11 +120,11 @@ void ProbePrepareLocalLights(ScreenProbe probe, uint lane)
         SceneLight light = lane == uint(sceneUbo.lightInfo.x) ? sceneUbo.cameraLight : sceneUbo.lights[lane];
         if (light.directionType.w > .5 && light.colorIntensity.w > 0.0)
         {
-            vec3  delta      = light.positionRange.xyz - probe.position.xyz;
-            float dist2      = max(dot(delta, delta), 1e-12);
-            vec3  dir        = delta * inversesqrt(dist2);
-            float power      = HybridLuminance(light.colorIntensity.rgb) * light.colorIntensity.w / dist2;
-            float importance = power * ProbeLightProjection(dot(probe.normal.xyz, dir));
+            vec3  delta               = light.positionRange.xyz - probe.position.xyz;
+            float dist2               = max(dot(delta, delta), 1e-12);
+            vec3  dir                 = delta * inversesqrt(dist2);
+            float power               = HybridLuminance(light.colorIntensity.rgb) * light.colorIntensity.w / dist2;
+            float importance          = power * ProbeLightProjection(dot(probe.normal.xyz, dir));
             sharedLightDirPower[lane] = vec4(dir, power);
             sharedLightScore[lane]    = importance;
             atomicOr(sharedLocalLightMask[lane >> 5u], 1u << (lane & 31u));
@@ -131,31 +135,33 @@ void ProbePrepareLocalLights(ScreenProbe probe, uint lane)
 
 void ProbeRefreshLights(uint index, uint batches, float coldAge)
 {
-    float strongest[8];
-    uint  selected[8];
     for (uint slot = 0u; slot < 8u; ++slot)
     {
-        strongest[slot] = 0.0;
-        selected[slot]  = 0u;
+        sSelectedLights[slot]  = 0u;
+        sStrongestLights[slot] = 0.0;
     }
-    for (uint word = 0u; word < 2u; ++word)
+    if ((sharedLocalLightMask.x | sharedLocalLightMask.y) != 0u)
     {
-        uint mask = sharedLocalLightMask[word];
-        while (mask != 0u)
+        for (uint word = 0u; word < 2u; ++word)
         {
-            uint bit  = uint(findLSB(mask));
-            mask     &= mask - 1u;
-            uint i    = (word << 5u) + bit;
-            ProbeRankLight(selected, strongest, sharedLightScore[i], i + 1u);
+            uint mask = sharedLocalLightMask[word];
+            while (mask != 0u)
+            {
+                uint bit  = uint(findLSB(mask));
+                mask     &= mask - 1u;
+                uint i    = (word << 5u) + bit;
+                ProbeRankLight(sharedLightScore[i], i + 1u);
+            }
         }
     }
-    ProbeWriteLights(index, batches, coldAge, selected);
+    ProbeWriteLights(index, batches, coldAge);
 }
 void main()
 {
-    uint index = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
-    if (index < screenProbe.grid.w)
+    uint activeIdx = ProbeGroupIndex(), lane = gl_LocalInvocationID.x;
+    if (activeIdx < activeProbeArgs[0].w)
     {
+        uint        index = activeProbeList[activeIdx];
         ScreenProbe probe = probes[index];
         if (probe.position.w == 0.0)
         {
@@ -210,14 +216,14 @@ void main()
                 if (probe.source.x != 0xffffffffu)
                 {
                     vec3 radiance = vec3(0), mean = vec3(0);
+                    vec4 shDir    = ProbeSH(direction);
                     for (uint signal = 0u; signal < 2u; ++signal)
                     {
                         for (uint channel = 0u; channel < 3u; ++channel)
                         {
-                            vec4  coefficients  = PreviousProbeLighting(probe.source.x, signal * 4u + channel);
-                            float incoming      = max(dot(coefficients, ProbeSH(direction)), 0.0);
-                            radiance[channel]  += incoming;
-                            mean[channel]      += max(coefficients.x * .2820947918, 0.0);
+                            vec4 coefficients  = PreviousProbeLighting(probe.source.x, signal * 4u + channel);
+                            radiance[channel] += max(dot(coefficients, shDir), 0.0);
+                            mean[channel]     += max(coefficients.x * .2820947918, 0.0);
                         }
                     }
                     // Guide the broad component with the probe's incident-radiance SH.
@@ -242,8 +248,7 @@ void main()
                     }
                 }
                 value         += .25 * prior + 1e-6;
-                weights[lane]  = value * max(dot(probe.normal.xyz, direction), .02) / ProbeOctDensity(direction);
-                barrier();
+                float w = value * max(dot(probe.normal.xyz, direction), .02) / ProbeOctDensity(direction);
                 if (lane < 3u)
                 {
                     // Freeze the fitted distributions on the same independently scrambled
@@ -269,13 +274,42 @@ void main()
                     ProbeStoreCDF(index, 34u + lane, words.x);
                     ProbeStoreCDF(index, 37u + lane, words.y);
                 }
-                // Inclusive scan; every lane reads the old prefix before any lane overwrites it.
-                for (uint offset = 1u; offset < 64u; offset *= 2u)
+                if (gl_SubgroupSize == 32u)
                 {
-                    float addend = lane >= offset ? weights[lane - offset] : 0.0;
+                    // Constant-shift 32-lane Hillis-Steele scan: 5 SHFL.UP instructions + 2 barriers instead of 12 barriers.
+                    uint  sgLane = gl_SubgroupInvocationID;
+                    float up     = subgroupShuffleUp(w, 1u);
+                    if (sgLane >= 1u)  w += up;
+                    up = subgroupShuffleUp(w, 2u);
+                    if (sgLane >= 2u)  w += up;
+                    up = subgroupShuffleUp(w, 4u);
+                    if (sgLane >= 4u)  w += up;
+                    up = subgroupShuffleUp(w, 8u);
+                    if (sgLane >= 8u)  w += up;
+                    up = subgroupShuffleUp(w, 16u);
+                    if (sgLane >= 16u) w += up;
+                    if (lane < 32u)
+                    {
+                        weights[lane] = w;
+                    }
                     barrier();
-                    weights[lane] += addend;
+                    if (lane >= 32u)
+                    {
+                        weights[lane] = w + weights[31];
+                    }
                     barrier();
+                }
+                else
+                {
+                    weights[lane] = w;
+                    barrier();
+                    for (uint stride = 1u; stride < 64u; stride <<= 1u)
+                    {
+                        float add = lane >= stride ? weights[lane - stride] : 0.0;
+                        barrier();
+                        weights[lane] += add;
+                        barrier();
+                    }
                 }
                 // Hold the proposal fixed over a scrambled temporal block. Re-estimating it
                 // from earlier samples in this block would correlate their inverse PDF with
@@ -299,40 +333,37 @@ void main()
         {
             vec3  axis;
             float lobe;
-            guideWeights[lane] = ProbeLoadLightGuide(uvec2(sharedCDF[32u], sharedCDF[33u]), lane, probe.position.xyz,
-                                                     probe.normal.xyz, axis, lobe);
-            guideAxes[lane]    = axis;
-            guideLobes[lane]   = lobe;
-        }
-        if (lane < 3u)
-        {
-            guideLearned[lane] = ProbeColdAge(index) > kProbeColdFrames
-                                   ? ProbeReadLobe(sharedCDF[34u + lane], sharedCDF[37u + lane])
-                                   : ProbeLobe(vec3(0, 0, 1), 0.0, 0.0);
-        }
-        barrier();
-        if (lane == 0u)
-        {
-            float sum = 0.0;
-            for (uint i = 0u; i < 8u; ++i)
+            float w = ProbeLoadLightGuide(uvec2(sharedCDF[32u], sharedCDF[33u]), lane, probe.position.xyz,
+                                          probe.normal.xyz, axis, lobe);
+            guideAxes[lane]  = axis;
+            guideLobes[lane] = lobe;
+            float sum        = w;
+            sum             += subgroupShuffleXor(sum, 1u);
+            sum             += subgroupShuffleXor(sum, 2u);
+            sum             += subgroupShuffleXor(sum, 4u);
+            guideWeights[lane] = w / max(sum, 1e-20);
+            if (lane == 0u)
             {
-                sum += guideWeights[i];
+                guideWeightSum = sum;
             }
-            guideWeightSum = sum;
-            for (uint i = 0u; i < 8u; ++i)
-            {
-                guideWeights[i] /= max(sum, 1e-20);
-            }
+        }
+        else if (lane == 8u)
+        {
             float learnedSum = 0.0;
-            if (ProbeColdAge(index) > kProbeColdFrames)
+            bool  mature     = ProbeColdAge(index) > kProbeColdFrames;
+            for (uint i = 0u; i < 3u; ++i)
             {
+                ProbeLobe lb    = mature ? ProbeReadLobe(sharedCDF[34u + i], sharedCDF[37u + i])
+                                         : ProbeLobe(vec3(0, 0, 1), 0.0, 0.0);
+                guideLearned[i] = lb;
+                learnedSum     += lb.weight;
+            }
+            if (mature)
+            {
+                float invLearned = 1.0 / max(learnedSum, 1e-20);
                 for (uint i = 0u; i < 3u; ++i)
                 {
-                    learnedSum += guideLearned[i].weight;
-                }
-                for (uint i = 0u; i < 3u; ++i)
-                {
-                    guideLearned[i].weight /= max(learnedSum, 1e-20);
+                    guideLearned[i].weight *= invLearned;
                 }
             }
             guideLearnedWeight = learnedSum;
@@ -361,6 +392,15 @@ void main()
                 {
                     ProbeWriteResolved(address, vec3(0), false, false);
                 }
+            }
+        }
+        if (lane == 0u && batches > 0u)
+        {
+            uint batchBase = atomicAdd(activeProbeArgs[3].w, batches);
+            atomicMax(activeProbeArgs[3].y, batchBase + batches);
+            for (uint b = 0u; b < batches; ++b)
+            {
+                activeBatchList[batchBase + b] = (index << 3u) | b;
             }
         }
 #endif
