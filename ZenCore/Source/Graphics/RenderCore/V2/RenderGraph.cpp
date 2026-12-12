@@ -2473,7 +2473,7 @@ ShaderProgram* RenderGraph::ValidatePassDescription(const RDGPassDescBase& desc,
 
     if (valid)
     {
-        const RHIFlags<RHIShaderStageFlagBits> stages = program->GetShader()->GetCreateInfo().stageFlags;
+        const RHIFlags<RHIShaderStageFlagBits> stages = program->GetShader()->GetStageFlags();
 
         constexpr int64_t rayStages = int64_t(RHIShaderStageFlagBits::eRayGeneration) | int64_t(RHIShaderStageFlagBits::eMiss)
                                     | int64_t(RHIShaderStageFlagBits::eClosestHit) | int64_t(RHIShaderStageFlagBits::eAnyHit)
@@ -2513,10 +2513,10 @@ bool RenderGraph::ValidateGraphicsVariants(RDGGraphicsPassDesc& desc, const Shad
         if (valid)
         {
             RHIShader* shader = program->GetShader();
-            valid = CheckPass(variant.cullMode < RHIPolygonCullMode::eMax
-                                  && shader->GetCreateInfo().stageFlags == base.GetShader()->GetCreateInfo().stageFlags
-                                  && shader->GetSRDTable()->size() == bindings.size(),
-                              RDGErrorCode::eShader, desc.passTag, "Incompatible graphics pipeline variant");
+            valid             = CheckPass(variant.cullMode < RHIPolygonCullMode::eMax
+                                              && shader->GetStageFlags() == base.GetShader()->GetStageFlags()
+                                              && shader->GetSRDTable()->size() == bindings.size(),
+                                          RDGErrorCode::eShader, desc.passTag, "Incompatible graphics pipeline variant");
             for (uint32_t set = 0; valid && set < bindings.size(); ++set)
             {
                 valid = CheckPass((*shader->GetSRDTable())[set].size() == bindings[set].size(), RDGErrorCode::eBinding,
@@ -2843,7 +2843,7 @@ RDGShaderPassCmdRecorder RenderGraph::AddGraphicsPass(RDGGraphicsPassDesc desc)
 
             node->selfStages.SetFlags(RHIPipelineStageFlagBits::eVertexShader, RHIPipelineStageFlagBits::eFragmentShader);
 
-            const RHIFlags<RHIShaderStageFlagBits> shaderStages = shader->GetShader()->GetCreateInfo().stageFlags;
+            const RHIFlags<RHIShaderStageFlagBits> shaderStages = shader->GetShader()->GetStageFlags();
 
             if (shaderStages.HasFlag(RHIShaderStageFlagBits::eTesselationControl))
             {

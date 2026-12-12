@@ -9,6 +9,13 @@
 7. Do not throw exceptions for error handling. Use status results, logs and assertions as appropriate, and stop invalid execution paths explicitly.
 8. Keep tests focused on observable behavior, important invariants, and concrete regressions. Extend an existing test when it covers the same behavior. Add a case or test at another layer only when it can catch a distinct failure. Skip trivial checks and assertions that merely restate the implementation.
 
+# Graphics design and ownership
+
+- Keep rendering policy and graph dependencies in RenderCore. ZenRHI Core owns portable recording and the executor's scheduling contract. The Vulkan backend owns native translation, synchronization, submission and retirement. Fix a rule where its owner can enforce it for every caller.
+- Prefer a small change to an existing component. Introduce a helper, type, file or template when it clarifies a responsibility, protects an invariant or removes shared logic. Keep the public API focused on caller needs and backend details private.
+- Distinguish a recording's lifetime, native acceptance and GPU completion. Define who may mutate or release each resource in both inline and threaded modes. Check rejection, cancellation and teardown before changing ownership or synchronization.
+- Target desktop GPUs. Use the RTX 5080 as a reference and respect the device's advertised limits. Review changes for work distribution, bandwidth, resource formats, queue overlap and synchronization. Compare CPU costs, GPU time, frame latency, VRAM and output quality separately when evaluating performance.
+
 # Rendering & GI engineering principles
 
 - Do not use brute-force fixes (such as high-spp inline ray loops in forward/fragment shaders or uncovered-pixel fallbacks) to hide GI or reflection variance/aliasing. Keep real-time tracing bounded-ray (e.g. 1–2 spp/frame) and converge through proper importance sampling, analytic/residual separation, and spatiotemporal denoising.
