@@ -6,25 +6,20 @@
 #include "ZenRHI/RHIFrameState.h"
 #include "ZenRHI/RHIResource.h"
 #include "Graphics/RenderCore/V2/RenderFrameState.h"
-#include "Graphics/RenderCore/V2/PipelineCacheMetrics.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RDGPassCompiler.h"
+#include "ZenRender/RDG/RDGContext.h"
 #include "Graphics/RenderCore/V2/StagingUploadQueue.h"
 #include "ZenFoundation/Templates/HashMap.h"
 #include "ZenFoundation/Templates/HeapVector.h"
 #include "ZenFoundation/Templates/LRUCache.h"
 #include "ZenFoundation/Templates/SmallVector.h"
-#include "ZenFoundation/Templates/ObjectPool.h"
 #include "ZenFoundation/Templates/Queue.h"
 #include "ZenFoundation/Templates/VectorView.h"
 #include "ZenRHI/RHICommandList.h"
-#include "RenderGraph/RenderGraph.h"
 #include "RenderCoreDefs.h"
+#include "ShaderProgram.h"
 #include "ZenFoundation/Utils/UniquePtr.h"
 #include "ZenRHI/RHICommandListExecutor.h"
 #include "RenderConfig.h"
-#include "RenderSubmissionHistory.h"
-#include "ResourceRetirement.h"
-#include <mutex>
 #include <functional>
 
 // The engine's RHI device: RenderDevice publishes its executor here. ZenRHI keeps no process-wide device.
@@ -34,7 +29,7 @@ namespace zen::sg
 {
 class Scene;
 class Texture;
-}
+} // namespace zen::sg
 
 namespace zen::rc
 {
@@ -48,33 +43,10 @@ struct RenderingSettings;
 class TextureManager;
 class SkyboxRenderer;
 
-template <RHICommandContextType Context> struct CommandListPoolPolicy
+struct RenderFrame : RDGFrameRetirement
 {
-    static RHICommandList* Create()
-    {
-        return RHICommandList::Create(GDynamicRHI->GetCommandContext(Context));
-    }
-
-    static void Reset(RHICommandList* list)
-    {
-        list->Reset();
-    }
-
-    static void Destroy(RHICommandList* list)
-    {
-        list->Reset();
-        ZEN_DELETE(list);
-    }
-};
-
-struct RenderFrame
-{
-    HeapVector<RHIBuffer*>   buffersPendingFree;
-    HeapVector<RHITexture*>  texturesPendingFree;
-    HeapVector<RHIPipeline*> pipelinesPendingFree;
-    HeapVector<RHIResource*> resourcesPendingRelease;
-    ResourceRetirement       retirement;
-    RHISubmissionTicket      submission;
+    HeapVector<RHIBuffer*>  buffersPendingFree;
+    HeapVector<RHITexture*> texturesPendingFree;
 };
 
 struct RenderDeviceFeatures
@@ -87,7 +59,7 @@ struct RenderDeviceFeatures
 // (including alignment padding), upload ranges and texture-view ranges are caller contracts.
 // Null/false/status results describe supported allocation/submission failures; they do not
 // make unchecked content valid. Keep content rejection in the loader or renderer boundary.
-class RenderDevice : private RHIDestructionListener
+class RenderDevice
 {
 public:
     explicit RenderDevice(RHIAPIType       APIType,
@@ -141,12 +113,12 @@ public:
 
     const RHIQueueCapabilities& GetQueueCapabilities() const
     {
-        return m_queueCapabilities;
+        return m_context->GetQueueCapabilities();
     }
 
     AsyncComputeStatus GetAsyncComputeStatus() const
     {
-        return m_asyncComputeStatus;
+        return m_context->GetAsyncComputeStatus();
     }
 
     AsyncComputeMode GetAsyncComputeMode() const
@@ -168,7 +140,6 @@ public:
     // Drain scene users and make the fixed texture/sampler heap slots reusable.
     bool PrepareForSceneReplacement();
 
-    RDGAsyncComputeEligibility ResolveAsyncComputeEligibility(const RenderGraph& graph, const RDGPassNode& node) const;
 
     // A retirement output permits queued standalone handoff on threaded, timeline-capable backends.
     // Without it, standalone execution waits for native acceptance as before.
@@ -190,15 +161,21 @@ public:
 
     bool IsResourceRetired(const ResourceRetirement& requirement) const;
 
-    // Copy declarations precede graph compilation/device binding. Use the active
-    // RenderDevice's RHI facade for capability validation at declaration time.
-    static RHIQueueCopyCapabilities GetQueueCopyCapabilities(RHICommandContextType queue);
+    const DynamicRHI& GetRHI() const
+    {
+        return *m_pRHIExecutor;
+    }
+
+    uint64_t GetFrameNumber() const
+    {
+        return ToValue(GRenderFrameState.GetFrameNumber());
+    }
 
     static RHITextureCopyCapabilities GetTextureCopyCapabilities(DataFormat format);
 
     bool AreSubmissionsBlocked() const
     {
-        return m_submissionBlocked || (m_pRHIExecutor != nullptr && m_pRHIExecutor->AreSubmissionsBlocked());
+        return m_submissionBlocked || (m_context && m_context->AreSubmissionsBlocked());
     }
 
     void InvalidateRDGPassCompilerForResize();
@@ -211,12 +188,6 @@ public:
     void InvalidateExternalTextureState(RHITexture* pTexture);
 
     void InvalidateExternalBufferState(RHIBuffer* pBuffer);
-
-    RHIRenderingLayout* AcquireRenderingLayout();
-
-    void ReleaseRenderingLayout(RHIRenderingLayout* pLayout);
-
-    void DestroyRenderingLayout(RHIRenderingLayout* pLayout);
 
     RHITexture* CreateTextureColorRT(const TextureFormat& texFormat, TextureUsageHint usageHint, NameID texName);
 
@@ -277,20 +248,19 @@ public:
 
     const PipelineCacheMetrics& GetPipelineCacheMetrics() const
     {
-        return m_pipelineMetrics;
+        return m_context->GetPipelineCacheMetrics();
     }
 
-    RDGPassCompiler& GetRDGPassCompiler(RHIPipeline* pPipeline)
+    RDGContext& GetRDGContext() const
     {
-        return m_rdgPassCompiler;
+        return *m_context;
     }
 
     RDGMetrics& GetRDGMetrics()
     {
-        return m_rdgExecutor.GetMetrics();
+        return m_context->GetMetrics();
     }
 
-    void DeferDestroyPipeline(RHIPipeline* pPipeline);
 
     // Retire one already-owned reference after submitted work on both queues completes.
     void DeferReleaseResource(RHIResource* resource);
@@ -368,59 +338,6 @@ public:
     }
 
 private:
-    struct PendingSubmission
-    {
-        RHISubmissionTicket ticket;
-        // Selected from GRenderFrameState at dispatch; this frame storage never moves.
-        RenderFrame*                      frame{nullptr};
-        RHIViewport*                      viewport{nullptr};
-        HeapVector<RDGDeferredExtraction> extractions;
-        NameID                            graphName;
-        uint32_t                          computePassCount{0};
-    };
-
-    // Without a pending frame, a viewport is presented synchronously and pPresented, when
-    // supplied, receives the outcome.
-    RHISubmissionResult SubmitRecordedGraph(RenderGraph&        graph,
-                                            RHICommandList&     commands,
-                                            RHIViewport*        viewport,
-                                            PendingSubmission*  pending,
-                                            bool*               pPresented,
-                                            ResourceRetirement* retirement);
-
-    bool ExecuteScheduledGraph(RDGExecutor::ExecutionPlan& plan,
-                               RHIViewport*                viewport   = nullptr,
-                               PendingSubmission*          pending    = nullptr,
-                               ResourceRetirement*         retirement = nullptr);
-
-    RHISubmissionResult SubmitRecordedGroups(RenderGraph&                graph,
-                                             const RDGSchedule&          schedule,
-                                             RenderSubmissionUpdate&     update,
-                                             VectorView<RHICommandList*> lists,
-                                             RHIViewport*                viewport,
-                                             PendingSubmission*          pending,
-                                             bool*                       pPresented,
-                                             ResourceRetirement*         retirement);
-
-    bool PrepareGraphSubmission(const RenderGraph& graph, RHICommandList& commands, RenderSubmissionUpdate& update);
-
-    bool PrepareScheduledSubmissionHistory(const RenderGraph&      graph,
-                                           const RDGSchedule&      schedule,
-                                           RenderSubmissionUpdate& update,
-                                           bool                    serializeReads = false);
-
-    void LogTransferSubmission(const RenderGraph& graph, RHICommandContextType queue, uint64_t serial);
-
-    void LogAsyncComputeSubmission(NameID graphName, uint32_t computePassCount, const RHIBatchResult& result);
-
-    void CompleteSubmission(PendingSubmission& pending, const RHIBatchResult& result);
-
-    void CollectDestroyedResourceHistory();
-
-    // Runs where the release's cleanup runs (the RHI worker in threaded mode); CollectDestroyedResourceHistory applies
-    // the IDs on the render thread.
-    void OnResourceDestroyed(uint64_t stableId) override;
-
     void ProcessDeferredViewportResize();
 
     bool IsViewportRecreationPending(const RHIViewport* viewport) const;
@@ -435,10 +352,6 @@ private:
     void BeginFrame();
 
     void EndFrame();
-
-    void AcquireScheduledCmdLists(const RDGSchedule& schedule, HeapVector<RHICommandList*>& lists);
-
-    void ReleaseScheduledCmdLists(VectorView<RHICommandList*> lists);
 
     void ProcessPendingFreeResources(RenderFrameSlot frameSlot, bool ignoreCompletionGate = false);
 
@@ -466,71 +379,8 @@ private:
     //                         const RHIOffset3D& textureSize,
     //                         const uint8_t* pData);
 
-    // Canonical field values, never raw struct padding or a hash used as identity.
-    // Inline storage covers all graphics state plus common specialization overrides.
-    struct PipelineKey
-    {
-        SmallVector<uint32_t, 64 + 20 * MAX_NUM_COLOR_ATTACHMENTS> words;
-        size_t                                                     hash{0};
-
-        void AddWord(uint32_t value);
-
-        template <typename T> void Add(T value);
-
-        void AddStencil(const RHIStencilOpState& op);
-
-        void AddAttachment(const RHIRenderTarget& target);
-
-        bool operator==(const PipelineKey& other) const
-        {
-            return words.size() == other.words.size() && std::equal(words.begin(), words.end(), other.words.begin());
-        }
-    };
-    struct PipelineKeyHasher
-    {
-        size_t operator()(const PipelineKey& key) const
-        {
-            return key.hash;
-        }
-    };
-    using PipelineCache = LRUCache<PipelineKey, RHIPipeline*, PipelineKeyHasher>;
-
-    // Consecutive creation failures of one key. The first failure retries on the next request;
-    // later ones double a frame delay, so a persistent rejection is not recompiled every frame.
-    struct PipelineFailure
-    {
-        uint32_t consecutive{0};
-        uint64_t retryFrame{0};
-    };
-    using PipelineFailureCache = LRUCache<PipelineKey, PipelineFailure, PipelineKeyHasher>;
-
-    bool IsPipelineRetryDeferred(const PipelineKey& key);
-
-    void RecordPipelineFailure(const PipelineKey& key);
-
-    static PipelineKey MakePipelineKey(RHIShader*                                             shader,
-                                       const RHIGfxPipelineStates*                            states    = nullptr,
-                                       const RHIRenderingLayout*                              layout    = nullptr,
-                                       const HashMap<uint32_t, RHIShaderSpecializationValue>& constants = {});
-
-    static PipelineKey MakePipelineKey(const RHIRayTracingPipelineCreateInfo& info);
-
-    friend struct PipelineCacheTestAccess;
     friend struct RDGSubmissionTestAccess;
     friend struct RDGExecutionPlanTestAccess;
-
-    // The compiler uses its own executor's timing option, including standalone executors.
-    RHIPipeline* GetOrCreateGfxPipeline(const RHIGfxPipelineStates&                            states,
-                                        RHIShader*                                             shader,
-                                        const RHIRenderingLayout*                              layout,
-                                        const HashMap<uint32_t, RHIShaderSpecializationValue>& constants,
-                                        bool                                                   timed);
-
-    RHIPipeline* GetOrCreateComputePipeline(RHIShader* shader, bool timed);
-
-    RHIPipeline* GetOrCreateRayTracingPipeline(const RHIRayTracingPipelineCreateInfo& info, bool timed);
-
-    template <typename CreateInfo> RHIPipeline* GetOrCreateDispatchPipeline(const CreateInfo& info, bool timed);
 
     static size_t CalcSamplerHash(const RHISamplerCreateInfo& info);
 
@@ -538,19 +388,12 @@ private:
 
     size_t PadStorageBufferSize(size_t originalSize);
 
-    const RHIAPIType              m_APIType;
-    const uint32_t                m_numFrames;
-    const RHIExecutionMode        m_executionMode;
-    AsyncComputeMode              m_asyncComputeMode;
-    RHIQueueCapabilities          m_queueCapabilities;
-    AsyncComputeStatus            m_asyncComputeStatus{AsyncComputeStatus::eDisabled};
-    RHICommandListExecutor*       m_pRHIExecutor{nullptr};
-    HeapVector<PendingSubmission> m_pendingSubmissions;
-    // Render-thread submission history; the graph never queries backend queue progress.
-    RenderSubmissionHistory m_submissionHistory;
-    std::vector<uint64_t>   m_destroyedResourceIds;
-    std::mutex              m_pendingDestroyedMutex;
-    std::vector<uint64_t>   m_pendingDestroyedResourceIds;
+    const RHIAPIType        m_APIType;
+    const uint32_t          m_numFrames;
+    const RHIExecutionMode  m_executionMode;
+    AsyncComputeMode        m_asyncComputeMode;
+    RHICommandListExecutor* m_pRHIExecutor{nullptr};
+    UniquePtr<RDGContext>   m_context;
     // Each viewport waits on its own surface; the others keep presenting.
     HeapVector<RHIViewport*> m_recreateViewports;
 
@@ -562,21 +405,11 @@ private:
     HeapVector<RenderFrame> m_frames;
 
 
-    ObjectPool<RHICommandList, CommandListPoolPolicy<RHICommandContextType::eGraphics>>     m_graphicsCmdListPool;
-    ObjectPool<RHICommandList, CommandListPoolPolicy<RHICommandContextType::eAsyncCompute>> m_computeCmdListPool;
-    ObjectPool<RHICommandList, CommandListPoolPolicy<RHICommandContextType::eTransfer>>     m_transferCmdListPool;
-    RHICommandList* m_pImmediateTransferCmdList{nullptr};
-    bool            m_loggedTransferSubmission{false};
-    bool            m_loggedGraphicsTransferSubmission{false};
-    bool            m_loggedAsyncComputeSubmission{false};
-
     StagingBufferManager m_stagingBufferManager;
 
     StagingUploadQueue* m_pUploadQueue{nullptr};
 
-    RDGExecutor            m_rdgExecutor;
     uint64_t               m_frameSubmissionWaitNS{0};
-    RDGPassCompiler        m_rdgPassCompiler;
     UniquePtr<RenderGraph> m_frameRDG;
 
     RendererServer* m_pRendererServer{nullptr};
@@ -586,14 +419,6 @@ private:
 
     DeletionQueue m_deletionQueue;
 
-    static constexpr size_t kPipelineCacheCapacity = 256;
-    PipelineCache           m_pipelineCache;
-    PipelineCacheMetrics    m_pipelineMetrics;
-
-    static constexpr size_t   kFailedPipelineCapacity = 64;
-    static constexpr uint32_t kMaxPipelineRetryShift  = 8;
-    PipelineFailureCache      m_failedPipelines{kFailedPipelineCapacity};
-
     HashMap<size_t, RHISampler*> m_samplerCache;
 
     // HashMap<RHITexture*, RHITexture*> m_textureMap;
@@ -602,8 +427,7 @@ private:
     HeapVector<RHIViewport*> m_viewports;
     RHIViewport*             m_pMainViewport{nullptr};
 
-    HeapVector<RHIRenderingLayout*> m_renderingLayoutPool;
-    HeapVector<GraphicsPass*>       m_gfxPassPool;
+    HeapVector<GraphicsPass*> m_gfxPassPool;
 
     bool m_resolvingStagingFlush{false};
     bool m_frameActive{false};
@@ -611,7 +435,5 @@ private:
     bool m_submissionBlocked{false};
     // Set on the first device-memory pressure; frames then keep one fewer frame in flight.
     bool m_memoryLimitedFrames{false};
-
-    friend class RDGPassCompiler;
 };
 } // namespace zen::rc

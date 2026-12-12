@@ -18,7 +18,7 @@ GENERATED_DIRECTORIES = {"build", "out"}
 def main():
     failures = []
     count = 0
-    for directory in ("ZenFoundation", "ZenRHI", "ZenCore", "ZenApp", "ZenEditor", "ZenTest", "ZenSample", "ZenUI"):
+    for directory in ("ZenFoundation", "ZenRHI", "ZenRender", "ZenCore", "ZenApp", "ZenEditor", "ZenTest", "ZenSample", "ZenUI"):
         base = ROOT / directory
         if not base.is_dir():
             continue

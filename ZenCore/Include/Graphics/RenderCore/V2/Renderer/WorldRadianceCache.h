@@ -1,7 +1,7 @@
 #pragma once
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 #include "Graphics/RenderCore/V2/RenderCoreDefs.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RDGResourceManager.h"
+#include "ZenRender/RDG/RDGResourceManager.h"
 #include "Math/Math.h"
 #include "Graphics/RenderCore/V2/SceneLighting.h"
 

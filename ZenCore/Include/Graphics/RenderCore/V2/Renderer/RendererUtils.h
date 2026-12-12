@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Graphics/RenderCore/V2/RenderGraph/RDGPassCompiler.h"
+#include "ZenRender/RDG/RDGPass.h"
 #include "ZenRHI/RHIDeviceDesc.h"
 #include "Graphics/RenderCore/V2/RenderScene.h"
 #include "ZenFoundation/Templates/HeapVector.h"

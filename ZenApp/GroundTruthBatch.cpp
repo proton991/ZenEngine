@@ -27,7 +27,7 @@ bool CaptureGroundTruthEnvironment(rc::RenderDevice& device, RHITexture* source,
     bool        valid    = output != nullptr && readback != nullptr && sampler != nullptr;
     if (valid)
     {
-        rc::RenderGraph graph("GroundTruthEnvironment");
+        rc::RenderGraph graph(device.GetRDGContext(), "GroundTruthEnvironment");
         valid = graph.Begin();
         rc::RDGComputePassDesc pass;
         pass.SetShaderProgramName("CaptureHybridEnvironmentSP");

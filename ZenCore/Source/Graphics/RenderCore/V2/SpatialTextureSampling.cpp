@@ -66,7 +66,7 @@ bool MeasureSpatialTextureSampling(RenderDevice& device, SpatialTextureRounding&
         valid = texture != nullptr && texture->GetDefaultView() != nullptr && output != nullptr && readback != nullptr
              && sampler != nullptr;
     }
-    RenderGraph graph("spatial_sampling_qualification");
+    RenderGraph graph(device.GetRDGContext(), "spatial_sampling_qualification");
     if (valid)
     {
         // Independent red/green ramps distinguish X/Y coordinate rounding.

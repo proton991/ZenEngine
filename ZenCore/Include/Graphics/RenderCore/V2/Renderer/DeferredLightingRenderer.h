@@ -2,7 +2,7 @@
 #include "Math/Math.h"
 #include "Graphics/RenderCore/V2/RenderView.h"
 #include "ZenFoundation/Utils/UniquePtr.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 #include "Graphics/RenderCore/V2/Renderer/DebugVisualization.h"
 #include "Graphics/RenderCore/V2/FrameBufferRing.h"
 #include "Graphics/RenderCore/V2/Renderer/SceneCulling.h"

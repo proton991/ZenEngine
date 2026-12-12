@@ -1,6 +1,6 @@
 #pragma once
 #include "Math/Math.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 #include "Graphics/RenderCore/V2/SceneLighting.h"
 #include "Graphics/RenderCore/V2/RenderScene.h"
 #include "SceneGraph/AABB.h"

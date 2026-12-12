@@ -1,7 +1,7 @@
 #pragma once
 #include "Runtime/RuntimeLogEntry.h"
 #include "ImGui/LightingBackendControls.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RDGMetrics.h"
+#include "ZenRender/RDG/RDGMetrics.h"
 #include "ZenRHI/RHIGPUMemoryStats.h"
 
 namespace zen::ui

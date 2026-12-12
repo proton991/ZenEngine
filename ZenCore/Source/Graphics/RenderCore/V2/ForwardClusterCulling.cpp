@@ -3,7 +3,7 @@
 #include "Graphics/RenderCore/V2/Renderer/ForwardGPUDraws.h"
 #include "Graphics/RenderCore/V2/Renderer/ForwardDepthSort.h"
 #include "Graphics/RenderCore/V2/RenderDevice.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 #include "Graphics/Shared/ForwardHiZ.h"
 #include <algorithm>
 #include <bit>

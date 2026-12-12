@@ -1,4 +1,5 @@
 #pragma once
+#include "ZenRender/RDG/RDGAsyncCompute.h"
 #include "Math/Math.h"
 #include "ZenRHI/RHICommon.h"
 #include "ZenRHI/RHIThread.h"
@@ -14,35 +15,9 @@ namespace zen::rc
 {
 using AsyncComputeMode = platform::AsyncComputeMode;
 
-enum class AsyncComputeStatus
-{
-    eAvailable,
-    eDisabled,
-    eComputeUnavailable,
-    eSharedGraphicsQueue,
-    eDependenciesUnavailable
-};
-
 inline AsyncComputeStatus ResolveAsyncComputeStatus(AsyncComputeMode mode, const RHIQueueCapabilities& capabilities)
 {
-    AsyncComputeStatus status = AsyncComputeStatus::eAvailable;
-    if (mode == AsyncComputeMode::eDisabled)
-    {
-        status = AsyncComputeStatus::eDisabled;
-    }
-    else if (!capabilities.computeSupported)
-    {
-        status = AsyncComputeStatus::eComputeUnavailable;
-    }
-    else if (capabilities.AreQueuesShared(RHICommandContextType::eGraphics, RHICommandContextType::eAsyncCompute))
-    {
-        status = AsyncComputeStatus::eSharedGraphicsQueue;
-    }
-    else if (!capabilities.asyncSubmissionDependencies)
-    {
-        status = AsyncComputeStatus::eDependenciesUnavailable;
-    }
-    return status;
+    return ResolveAsyncComputeStatus(mode != AsyncComputeMode::eDisabled, capabilities);
 }
 
 inline const char* GetAsyncComputeStatusReason(AsyncComputeStatus status)

@@ -18,3 +18,7 @@
 	path = ZenRHI
 	url = https://github.com/proton991/ZenRHI.git
 	branch = main
+[submodule "ZenRender"]
+	path = ZenRender
+	url = https://github.com/proton991/ZenRender.git
+	branch = main

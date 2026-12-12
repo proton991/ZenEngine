@@ -325,7 +325,9 @@ void RenderGraphView::DrawToolbar(RenderGraphCaptureState& state)
     const ImU32                     statusColor = state.IsStale()  ? ImGui::GetColorU32(GetEditorPalette().warning)
                                                 : state.IsFrozen() ? RenderGraphStyle::Brand
                                                                    : RenderGraphStyle::Queues[1];
-    const char*                     mode        = snapshot.mode == rc::RDGDebugExecutionMode::Grouped ? "Grouped" : "Graphics";
+    const char*                     mode        = snapshot.mode == rc::RDGDebugExecutionMode::Grouped  ? "Grouped"
+                                                : snapshot.mode == rc::RDGDebugExecutionMode::Transfer ? "Transfer"
+                                                                                                       : "Graphics";
     const std::string               tooltip =
         fmt::format("{} | build {}\nAccepted for submission\n{}", snapshot.graph, snapshot.generation, state.GetAlgorithm());
     const float padding     = std::round(ImGui::GetFontSize() * 0.55f) * 2;
@@ -527,6 +529,22 @@ void RenderGraphView::DrawInspector(const rc::RDGDebugSnapshot& snapshot)
             ImGui::SameLine();
             StatusChip(nullptr, queue.c_str(), RenderGraphStyle::Queues[1], 0.2f);
         }
+        ImGui::SeparatorText("Retention");
+        ImGui::TextDisabled("Build %llu   %s", static_cast<unsigned long long>(snapshot.generation),
+                            snapshot.queued ? "Queued at capture" : "Accepted at capture");
+        if (!pass.instanceLabel.empty())
+        {
+            ImGui::TextWrapped("%s", pass.instanceLabel.c_str());
+        }
+        const rc::RDGDebugPass* cause = &pass;
+        for (size_t depth = 0;
+             depth < snapshot.passes.size() && cause->retainedBy >= 0 && size_t(cause->retainedBy) < snapshot.passes.size();
+             ++depth)
+        {
+            cause = &snapshot.passes[cause->retainedBy];
+            ImGui::TextWrapped("Required by #%d %s", cause->id, cause->name.c_str());
+        }
+        ImGui::TextWrapped("%s", rc::RetentionName(cause->retention));
         ImGui::SeparatorText("Resources");
         if (ImGui::BeginTable("PassResources", 4,
                               ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_Resizable
@@ -554,6 +572,24 @@ void RenderGraphView::DrawInspector(const rc::RDGDebugSnapshot& snapshot)
                 ImGui::TableNextColumn();
                 ImGui::TextColored(writes ? GetEditorPalette().brand : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s",
                                    mode);
+                if (ImGui::IsItemHovered())
+                {
+                    ImGui::BeginTooltip();
+                    for (const rc::RDGContentAccess& content : pass.contents)
+                    {
+                        if (content.resourceId == access.resourceId)
+                        {
+                            ImGui::Text("%s%s%s", rc::ContentEffectName(content.intent),
+                                        content.requiresPriorContents ? ", needs prior contents" : "",
+                                        content.discardAfter ? ", discarded after use" : "");
+                        }
+                    }
+                    if (access.finalStateOnly)
+                    {
+                        ImGui::TextUnformatted("Required final state");
+                    }
+                    ImGui::EndTooltip();
+                }
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(resource != nullptr && resource->type == rc::RDGResourceType::eTexture
                                            ? FormatName(resource->texture.format)

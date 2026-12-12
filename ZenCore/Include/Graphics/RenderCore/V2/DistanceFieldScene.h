@@ -1,9 +1,10 @@
 #pragma once
+#include "RenderCoreDefs.h"
 
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 #include "Graphics/Shared/DistanceFieldScene.h"
 #include "Graphics/Shared/DistanceFieldScheduler.h"
-#include "Graphics/RenderCore/V2/ResourceRetirement.h"
+#include "ZenRender/RDG/ResourceRetirement.h"
 #include "Graphics/RenderCore/V2/VoxelResourcePlanning.h"
 #include "Math/Math.h"
 #include "Math/AABB.h"

@@ -1,5 +1,6 @@
 #pragma once
 #include "Math/Math.h"
+#include "ZenRender/RDG/RDGFormats.h"
 #include "Utils/Errors.h"
 #include "ZenRHI/DynamicRHI.h"
 
@@ -67,31 +68,9 @@ inline RenderFrameResult ScriptedFrameResult(RenderFrameResult result, bool scri
     return scripted && result == RenderFrameResult::eSuspended ? RenderFrameResult::eDeclined : result;
 }
 
-enum class TextureDimension : uint32_t
-{
-    e1D   = 0,
-    e2D   = 1,
-    e3D   = 2,
-    eCube = 3,
-    eMax  = 4
-};
-
 struct TextureUsageHint
 {
     bool copyUsage : 1;
-};
-
-struct TextureFormat
-{
-    DataFormat       format{DataFormat::eUndefined};
-    TextureDimension dimension{TextureDimension::e2D};
-    SampleCount      sampleCount{SampleCount::e1};
-    uint32_t         width{0};
-    uint32_t         height{0};
-    uint32_t         depth{0};
-    uint32_t         arrayLayers{1};
-    uint32_t         mipmaps{1};
-    bool             mutableFormat{false};
 };
 
 struct TextureViewFormat

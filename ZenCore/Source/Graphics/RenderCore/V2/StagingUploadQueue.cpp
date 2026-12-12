@@ -1,7 +1,7 @@
 #include "Graphics/RenderCore/V2/StagingUploadQueue.h"
 #include "Graphics/RenderCore/V2/RenderDevice.h"
 #include "ZenRHI/DynamicRHI.h"
-#include "RDGCopyValidation.h"
+#include "ZenRender/RDG/RDGCopyValidation.h"
 #include "Utils/Errors.h"
 
 #include <cstring>
@@ -259,7 +259,7 @@ void StagingBufferManager::DestroyBuffer(RHIBuffer* buffer)
 }
 
 StagingUploadQueue::StagingUploadQueue(RenderDevice* pRenderDevice, StagingBufferManager* pStagingMgr) :
-    m_pRenderDevice(pRenderDevice), m_pStagingMgr(pStagingMgr), m_uploadRDG("staging_upload")
+    m_pRenderDevice(pRenderDevice), m_pStagingMgr(pStagingMgr), m_uploadRDG(pRenderDevice->GetRDGContext(), "staging_upload")
 {
     VERIFY_EXPR_MSG(pRenderDevice != nullptr && pStagingMgr != nullptr, "Invalid upload queue dependencies");
 
@@ -400,7 +400,7 @@ bool StagingUploadQueue::EnqueueTexture(RHITexture*                            p
             if (!result.Check(info.usageFlags.HasFlag(RHITextureUsageFlagBits::eTransferDst)
                                   && (!generateMipmaps || info.usageFlags.HasFlag(RHITextureUsageFlagBits::eTransferSrc)),
                               RDGErrorCode::eBinding, "Texture upload lacks required transfer creation usage")
-                || (generateMipmaps && !ValidateMipmapCapabilities(result, info)))
+                || (generateMipmaps && !ValidateMipmapCapabilities(m_pRenderDevice->GetRHI(), result, info)))
             {
                 LOGE("Texture upload '{}' [{}]: {}", pTexture->GetResourceTag().data(), uint32_t(result.code), result.message);
             }
@@ -413,7 +413,7 @@ bool StagingUploadQueue::EnqueueTexture(RHITexture*                            p
                     if (!ValidateTextureCopyBox(result, pTexture->GetBaseInfo(), pTexture->GetResourceTag(),
                                                 region.textureSubresources, region.textureOffset, region.textureSize)
                         || !ValidateBufferTextureFootprint(result, dataSize, info, region)
-                        || !ValidateBufferTextureCopyCapabilities(result, info, region, queues))
+                        || !ValidateBufferTextureCopyCapabilities(m_pRenderDevice->GetRHI(), result, info, region, queues))
                     {
                         LOGE("Texture upload '{}' region {} [{}]: {} (payload bytes: {})", pTexture->GetResourceTag().data(), i,
                              uint32_t(result.code), result.message, dataSize);

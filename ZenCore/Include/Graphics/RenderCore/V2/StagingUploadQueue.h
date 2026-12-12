@@ -2,8 +2,8 @@
 
 #include "Utils/Errors.h"
 #include "ZenRHI/RHIResource.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
-#include "Graphics/RenderCore/V2/ResourceRetirement.h"
+#include "ZenRender/RDG/RenderGraph.h"
+#include "ZenRender/RDG/ResourceRetirement.h"
 #include "ZenFoundation/Templates/HeapVector.h"
 #include "ZenFoundation/Templates/VectorView.h"
 #include <algorithm>

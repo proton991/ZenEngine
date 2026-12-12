@@ -5,7 +5,7 @@
 #include "Graphics/RenderCore/V2/SceneRendering.h"
 #include "Graphics/RenderCore/V2/ScenePresentation.h"
 #include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RDGMetrics.h"
+#include "ZenRender/RDG/RDGMetrics.h"
 
 namespace zen::editor
 {

@@ -6,8 +6,8 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_ROOTS = ("ZenFoundation", "ZenRHI", "ZenCore", "ZenTest", "ZenSample", "ZenUI", "ZenApp", "ZenEditor", "Data/Shaders")
-SUBPROJECTS = ("ZenFoundation", "ZenRHI", "ZenSample", "ZenTest")
+SOURCE_ROOTS = ("ZenFoundation", "ZenRHI", "ZenRender", "ZenCore", "ZenTest", "ZenSample", "ZenUI", "ZenApp", "ZenEditor", "Data/Shaders")
+SUBPROJECTS = ("ZenFoundation", "ZenRHI", "ZenRender", "ZenSample", "ZenTest")
 # GLSL is formatted as C++: shared includes plus every glslang stage suffix.
 SOURCE_SUFFIXES = {".h", ".hpp", ".cpp", ".inl", ".glsl", ".vert", ".tesc", ".tese", ".geom", ".frag", ".comp",
                    ".mesh", ".task", ".rgen", ".rint", ".rahit", ".rchit", ".rmiss", ".rcall"}

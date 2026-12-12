@@ -1,6 +1,8 @@
 # ZenEngine
 
-The sample projects and the remaining component test suites live in Git submodules, [ZenSample](https://github.com/proton991/ZenSample)
+The engine uses [ZenRHI](https://github.com/proton991/ZenRHI) and
+[ZenRender](https://github.com/proton991/ZenRender) as Git submodules.
+Samples and integration tests live in [ZenSample](https://github.com/proton991/ZenSample)
 and [ZenTest](https://github.com/proton991/ZenTest). Clone with `--recurse-submodules`,
 or run `git submodule update --init --recursive` in an existing checkout.
 By default, configuration fast-forwards each enabled submodule to the branch recorded in `.gitmodules`.
@@ -113,9 +115,13 @@ flowchart TB
         direction LR
         RS["<b>RendererServer</b> · per-view frame orchestration"]
         R["<b>Renderers</b><br/>Skybox/IBL · Deferred + Forward HDR · Scene shadows · Voxelizers · Voxel GI"]
-        RDG["<b>RenderGraph</b><br/>versions · barriers · transient pooling · culling · queue scheduling"]
-        RD["<b>RenderDevice</b><br/>frames in flight · staging uploads · textures · retirement · submission history"]
-        RS --> R --> RDG --> RD
+        RD["<b>RenderDevice</b><br/>frames in flight · staging uploads · textures · presentation"]
+        RS --> R --> RD
+    end
+    subgraph ZR["ZenRender::RDG"]
+        RDG["<b>RenderGraph</b><br/>versions · barriers · culling · queue planning"]
+        CTX["<b>RDGContext</b><br/>transient pooling · pipeline cache · submission history"]
+        RDG --> CTX
     end
     subgraph RHI["RHI · backend-agnostic"]
         direction LR
@@ -131,11 +137,14 @@ flowchart TB
         CO["Core<br/>containers · allocators · smart pointers · threads"]
         SG ~~~ PL ~~~ CO
     end
-    App --> UI --> RC --> RHI --> VK
+    App --> UI --> RC --> ZR --> RHI --> VK
     VK ~~~ F
 ```
 
-ZenCore contains the renderer, scene and platform code. It links ZenFoundation and ZenRHI.
+ZenCore contains the engine renderer, scene and platform code. Applications can also use
+[ZenRender](https://github.com/proton991/ZenRender) with their own ZenRHI device and executor.
+ZenEngine links only `ZenRender::RDG`. The [typed renderer](https://github.com/proton991/ZenRender/blob/main/docs/Renderer.md)
+is available separately for applications that compose features.
 
 ### What each layer provides
 
@@ -146,11 +155,11 @@ ZenCore contains the renderer, scene and platform code. It links ZenFoundation a
 | **SceneGraph & AssetLib** | `SceneGraph/`, `AssetLib/`, `Systems/` | Node/component scene (transform, mesh, material, light, camera, texture, sampler); fastgltf + simdjson glTF importer with transactional failure; Draco/meshopt decoding; skin, morph and `KHR_animation_pointer` animation; PNG/JPEG/WebP/BasisU textures; model catalog for the UI browser; scene centering and normalization. See [glTF scene import](Doc/GLTFSceneImport.md). |
 | **ZenRHI** | `ZenRHI/include/ZenRHI/` | Backend-agnostic buffers, textures, views, samplers and pipelines; deferred `RHICommandList` recording; an executor that runs inline or on a dedicated RHI thread; per-queue submission serials and explicit dependencies; global bindless handles; reflected, batched shader parameters; GPU pass timing, GPU memory statistics and device-loss diagnostics. See [RHI contracts](ZenRHI/include/ZenRHI/README.md). |
 | **VulkanRHI** | `ZenRHI/src/Vulkan/` | Vulkan 1.2 with `VK_KHR_dynamic_rendering`, volk loading, VMA allocation, graphics/compute/transfer queue selection with concurrent sharing, timeline semaphores (fence fallback), a lifetime tracker for deferred destruction, descriptor pools plus a set-0 bindless heap, a uniform ring allocator, a native pipeline cache, and swapchain recreation with `swapchain_maintenance1` support. |
-| **RenderGraph** | `RenderCore/V2/RenderGraph/` | Graphics/compute/transfer passes with name-reflected bindings; automatic resource versions, barriers and layout transitions; content guarantees; pass culling; transient pooling and allocation reuse; queue preferences compiled into submission groups with cross-queue waits; imports and deferred extractions; metrics and an independent barrier validator. See [RDG metrics](Doc/RDGMetrics.md). |
-| **RenderDevice** | `RenderCore/V2/` | Frames in flight and frame slots, the per-frame graph, a staging upload queue on async transfer, texture manager, scene resource ownership, GPU-safe resource retirement, and cross-graph submission history. |
+| **ZenRender** | `ZenRender/include/ZenRender/RDG/` | Graphics, compute, ray tracing and transfer passes. The graph validates bindings and versions, culls unused work and plans queue dependencies. A shared context handles transient resources, pipelines, submission history and retirement. See [RDG metrics](Doc/RDGMetrics.md). |
+| **RenderDevice** | `RenderCore/V2/` | Frame slots, the per-frame graph, staging uploads, texture management, scene resource ownership and viewport coordination. |
 | **Renderers** | `RenderCore/V2/Renderer/` | `RendererServer` (view selection and runtime GI reconfiguration), `SkyboxRenderer` (irradiance, prefiltered environment, BRDF LUT, skybox), `DeferredLightingRenderer` (G-buffer, deferred lighting, forward HDR path with transmission/scattering, tone map, light markers), `SceneShadowRenderer` (point/spot/directional shadow maps shared by lighting and GI), `GeometryVoxelizer`/`ComputeVoxelizer`, `VoxelGIRenderer`. |
 | **ZenUI** | `ZenUI/` | Dear ImGui adapter, neutral RDG UI renderer, and ZenApp session diagnostics. The standalone overlay is optional via `ZEN_BUILD_RUNTIME_UI`. |
-| **Samples & tools** | `ZenTest/`, `tests/integration/`, `tools/` | Unit, native-window, editor and Vulkan integration suites; ZenApp Nsight profiling and offline analysis of archived captures. |
+| **Samples & tools** | `ZenSample/`, `ZenTest/`, `tools/` | Sample clients, unit and integration suites, ZenApp Nsight profiling and offline analysis of archived captures. |
 
 ### Anatomy of a Voxel GI frame
 
@@ -324,20 +333,20 @@ Legacy demo runners and their special capture switches have been retired; see
 
 ### Dependencies
 
-Most third-party sources are downloaded automatically by CMake FetchContent into
-`External/<dependency-name>`. Git submodules are not needed, but the first configure needs
-network access. Every archive has a pinned revision and SHA-256 checksum in
+Initialize the Zen repositories with `git submodule update --init --recursive`.
+Configure with `-DZEN_UPDATE_SUBPROJECTS=OFF` to keep the pinned revisions.
+CMake FetchContent downloads third-party sources into
+`External/<dependency-name>` on the first configure. Every archive has a pinned revision and SHA-256 checksum in
 [`External/CMakeLists.txt`](External/CMakeLists.txt). Downloaded source folders are ignored
 by Git, and build and download state stays in the selected build tree.
 
-ZenAssetProcessor uses the GitHub SSH repository and moving `origin/main` branch
-through [External/ZenAssetProcessor.cmake](External/ZenAssetProcessor.cmake).
-Its checkout and update state stay in the selected build directory. A sibling
-checkout remains available through the explicit source-directory override.
+Use `-DZEN_RENDER_SOURCE_DIR=<path>` to select a different ZenRender checkout.
+[External/ZenRender.cmake](External/ZenRender.cmake) defines package selection and version checks.
 
 | Dependency | Revision/version | Used by |
 | --- | --- | --- |
-| ZenAssetProcessor | `origin/main` (unpinned) | Source import/cooking and `.zenasset` package reading |
+| ZenRender | Root submodule | Render graph and pipeline caching |
+| ZenAssetProcessor | Root submodule | Source import/cooking and `.zenasset` package reading |
 | GLFW | 3.5.1 | Window/input integration |
 | GLM | 1.0.3 | Engine math |
 | GLI | `3542f8830178061e0661f5df1e89d36ba7d7b0ab` | Texture loading; current upstream commit |
@@ -360,8 +369,9 @@ The standalone `span` dependency was replaced by C++20 `std::span` behind the ex
 | --- | --- |
 | ZenFoundation | `ZenFoundationTests` covers containers, allocation, ownership, locking and thread-pool lifecycle. |
 | ZenRHI | `ZenRHICoreTests` covers recording, execution and completion. `ZenRHIVulkanTests` covers CPU-side Vulkan contracts. `ZenRHIVulkanIntegrationTests` exercises real GPU resources, pipelines, queue submission and swapchains. |
-| ZenEngine | `tests/integration` owns cross-component tests for RenderCore, engine shaders, windows, the editor and asset consumers. |
-| ZenTest and ZenAssetProcessor | Their own builds register the remaining component tests and processor-only checks, respectively. |
+| ZenRender | `ZenRenderTests` covers graph compilation, lifetime, handoff, diagnostics and pipeline warmup. Optional modules add feature and renderer tests. |
+| ZenTest | `RenderCore/` and `AppEditor/` exercise interaction with engine shaders, upload paths, windows and the editor. `Playgrounds/` provides visual and performance checks. |
+| ZenAssetProcessor | The processor build registers its own component tests. |
 
 The [local split verification record](Doc/LibrarySplitVerification.md) maps the original suites to their owners and records the runs.
 
@@ -400,6 +410,7 @@ Use $skill-installer to install https://github.com/proton991/ZenEngine/tree/main
 | Topic | Documents |
 | --- | --- |
 | RHI | [Binding and lifetime contracts](ZenRHI/include/ZenRHI/README.md) · [Error handling](Doc/RHIErrorHandlingPlan.md) · [Improvement plan](Doc/RHIImprovementPlan.md) |
+| ZenRender | [Architecture](Doc/ZenRenderPlan.md) · [Integration and verification](Doc/ZenRenderVerification.md) · [Using the graph](https://github.com/proton991/ZenRender/blob/main/docs/RDG.md) |
 | RenderCore | [Render graph design](Doc/DevLogs/RenderGraphDesign.md) · [RDG/RenderCore analysis](Doc/RDGRenderCoreAnalysisAndPlan.md) · [RDG metrics](Doc/RDGMetrics.md) |
 | Threading and queues | [RenderCore/RHI threading](Doc/RenderCoreRHIThreadingPlan.md) · [Async compute](Doc/AsyncComputeImplementationPlan.md) · [Synchronization simplification](Doc/SynchronizationSimplificationPlan.md) |
 | Global illumination | [Voxel GI plan](Doc/VoxelGIImplementationPlan.md) · [Verification](Doc/VoxelGIVerification.md) · [Performance](Doc/VoxelGIPerformance.md) · [Voxelization calibration](Doc/VoxelizationCalibration.md) |

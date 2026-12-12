@@ -99,7 +99,7 @@ void SkyboxRenderer::PrepareTextures()
 
 bool SkyboxRenderer::PrepareEnvironment(const EnvTexture& environment)
 {
-    RenderGraph graph("EnvironmentPreprocess");
+    RenderGraph graph(m_pRenderDevice->GetRDGContext(), "EnvironmentPreprocess");
     bool        ready = graph.Begin();
     if (ready)
     {

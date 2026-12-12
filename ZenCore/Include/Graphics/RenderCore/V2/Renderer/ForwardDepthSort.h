@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ZenRHI/RHICommon.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RDGDefs.h"
+#include "ZenRender/RDG/RDGDefs.h"
 
 namespace zen::rc
 {

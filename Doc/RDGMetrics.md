@@ -1,12 +1,12 @@
 # RDG metrics
 
-RenderCore V2's `RDGExecutor` owns an `RDGMetrics` collector. Both frame graphs and
-standalone graphs reach it through the existing `Execute()` path. No renderer changes
-are needed. The default sink writes through spdlog at info level.
+ZenRender exposes an `RDGMetrics` collector through `RDGContext::GetMetrics()`.
+All graphs submitted through the same context share it. ZenEngine exposes that
+collector through `RenderDevice::GetRDGMetrics()`. The default sink logs at info level.
 
 The first execution is sampled, then sampling is considered every 120 executions,
 with at least five seconds between automatic reports. Frame/mixed graphs and
-transfer-only graphs have separate streams **on the executor**, so creating a new
+transfer-only graphs have separate streams **on the context**, so creating a new
 upload graph or changing its name does not reset throttling. Transfer-only reports
 contain totals; individual transfer nodes and their diagnostic details are hidden by
 default. Transfer nodes in mixed graphs also contribute to totals.
@@ -45,7 +45,6 @@ When collection and validation are enabled, access/barrier validation history is
 updated on every execution, including unsampled graphs. Only reports are sampled.
 Disabling either collection or validation clears history; re-enabling starts from
 current import state. Changing cadence or detail limits preserves continuous history.
-`RDGExecutor::GetMetrics()` exposes the same interface for standalone executors.
 
 To send structured samples to a file, UI, or another collector:
 
@@ -62,7 +61,7 @@ const zen::rc::RDGMetricsSnapshot& last = metrics.GetLastSnapshot();
 
 The last snapshot survives graph rebuilds and graph destruction; it owns its labels
 and stores stable resource IDs rather than resource pointers. It changes at the next
-capture. Configuration, execution, and sink access belong on the executor's thread.
+capture. Configure the collector, submit graphs and access the sink on the render owner thread.
 Sinks run synchronously; a slow sink can still stall a captured frame.
 
 ## Portable GPU pass timing
@@ -72,7 +71,7 @@ without Nsight or debug-label extensions. The existing CPU sink remains immediat
 GPU-complete reports use a separate sink on the executor's caller thread:
 
 ```cpp
-auto options = metrics.GetOptions();
+zen::rc::RDGMetricsOptions options = metrics.GetOptions();
 options.gpuTimings = true;
 options.nodeTimings = true;
 options.includeTransferNodes = true;
@@ -169,18 +168,17 @@ them together as separate phases. These are CPU timings, with no GPU queries or 
 
 Phase 6D adds pipeline-cache counters and CPU attribution. Counters remain available
 when preparation timing is off; `pipeline_cpu_us=disabled` distinguishes that state
-from measured zero creation time on a cache hit. A standalone executor uses its own
-timing option, independently of the device executor's configuration. These pipeline
+from measured zero creation time on a cache hit. Each context has its own
+timing configuration. These pipeline
 times are subsets of `pass_setup_cpu_us.pipeline`, not additional execution stages.
 
-`RenderDevice::GetPipelineCacheMetrics()` returns device-lifetime counters, including
+`RDGContext::GetPipelineCacheMetrics()` returns context-lifetime counters, including
 direct cache requests and failed graph preparations. Copy the struct and use
-`current.Since(previous)` for an interval. `invalidations` counts resize cache clears;
-`invalidatedEntries` counts entries removed by them. These clears normally happen
-outside graph execution and are therefore visible in device totals. Shader replacement
-creates a new native identity and thus a cache miss; it does not eagerly purge old
-entries. The existing 256-entry LRU and completion-aware retirement bound and release
-them. `timedRequests` reports how many requests contributed CPU measurements, since
+`current.Since(previous)` for an interval. `invalidations` counts full and shader-specific
+invalidation calls. `invalidatedEntries` counts the resident entries removed by them.
+Shader replacement creates a new identity. `InvalidateShaderPipelines` discards the
+old shader's variants. A 256-entry LRU bounds the resident cache. Retired pipelines
+remain protected through completion. `timedRequests` reports how many requests contributed CPU measurements, since
 lifetime counters can span changes to timing options. The counters are cumulative and
 are not rolled back when graph recording fails; no thread synchronization is added.
 
@@ -360,8 +358,8 @@ and is removed on notified retirement. Scratch storage scales with node barriers
 ## Tests
 
 ```sh
-cmake --build build/arm64-apple-clang-debug --target RenderCoreTest ZenCore -j 4
-./bin/RenderCoreTest
+cmake --build build/x64-windows-msvc-release --target ZenRenderTests RenderCoreUnitTest
+ctest --test-dir build/x64-windows-msvc-release -L unit -R "^(ZenRenderTests|RenderCoreUnitTest)$" --output-on-failure
 ```
 
 Tests cover cadence, explicit captures, disablement, throttling across short-lived

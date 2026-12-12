@@ -11,7 +11,7 @@
 
 # Graphics design and ownership
 
-- Keep rendering policy and graph dependencies in RenderCore. ZenRHI Core owns portable recording and the executor's scheduling contract. The Vulkan backend owns native translation, synchronization, submission and retirement. Fix a rule where its owner can enforce it for every caller.
+- Keep rendering policy and pass declarations in RenderCore. ZenRender owns graph dependency analysis, queue planning and graph resource lifetimes. ZenRHI Core owns portable recording and the executor's scheduling contract. The Vulkan backend owns native translation, synchronization, submission and retirement. Fix a rule where its owner can enforce it for every caller.
 - Prefer a small change to an existing component. Introduce a helper, type, file or template when it clarifies a responsibility, protects an invariant or removes shared logic. Keep the public API focused on caller needs and backend details private.
 - Distinguish a recording's lifetime, native acceptance and GPU completion. Define who may mutate or release each resource in both inline and threaded modes. Check rejection, cancellation and teardown before changing ownership or synchronization.
 - Target desktop GPUs. Use the RTX 5080 as a reference and respect the device's advertised limits. Review changes for work distribution, bandwidth, resource formats, queue overlap and synchronization. Compare CPU costs, GPU time, frame latency, VRAM and output quality separately when evaluating performance.
@@ -38,14 +38,14 @@
 - Run tests through CTest labels (`unit`, `gpu`, `visual`, `perf`, `policy`) or the unified orchestrator `build/venv/Scripts/python.exe ZenTest/Runner/zen_test.py`.
 - Use `zen_test.py run --tier visual --playground all` (`PG01`–`PG07`) for rendering/GI correctness checks and `zen_test.py run --tier perf` (`PG08`) for micro-bench GPU/VRAM budgets.
 - Run `zen_test.py run --tier pr` before landing rendering or RenderCore changes. Set `ZENTEST_GPU_FULL_MATRIX=1` to expand GPU tests across inline/threaded and async-compute matrix variants.
-- Keep pure RHI/Vulkan tests in `ZenRHI/tests/`, engine/RenderCore/App/Editor tests in `ZenTest/RenderCore/` and `ZenTest/AppEditor/`, and visual/perf playgrounds in `ZenTest/Playgrounds/`.
+- Keep pure RHI/Vulkan tests in `ZenRHI/tests/`, standalone graph tests in `ZenRender/tests/`, engine/RenderCore/App/Editor tests in `ZenTest/RenderCore/` and `ZenTest/AppEditor/`, and visual/perf playgrounds in `ZenTest/Playgrounds/`.
 
 # Submodule workflow
 
 - Develop each submodule in its checkout under the ZenEngine root. Switch to its development branch before committing and push the branch to the submodule's own remote.
 - Track the intended upstream branch in `.gitmodules`. Update ZenEngine's submodule pointers to the latest published commits on those branches.
-- All sessions build from these checkouts. Keep unfinished experiments in a worktree or a separate checkout selected with `ZEN_FOUNDATION_SOURCE_DIR` or `ZEN_RHI_SOURCE_DIR`.
-- Push in dependency order: ZenFoundation, then ZenRHI and ZenAssetProcessor, then ZenTest, then the ZenEngine commit that moves their submodule pointers.
+- All sessions build from these checkouts. Keep unfinished experiments in a worktree or a separate checkout selected with `ZEN_FOUNDATION_SOURCE_DIR`, `ZEN_RHI_SOURCE_DIR` or `ZEN_RENDER_SOURCE_DIR`.
+- Push ZenFoundation first, followed by ZenRHI and ZenAssetProcessor, then ZenRender, then dependent ZenTest and ZenSample updates. Push the ZenEngine commit that moves their submodule pointers last.
 
 # Releases
 

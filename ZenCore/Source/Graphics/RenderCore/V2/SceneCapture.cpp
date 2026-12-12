@@ -53,7 +53,7 @@ bool CaptureSceneFrame(rc::RenderDevice& device, RHITexture* source, const std::
 
     if (valid)
     {
-        rc::RenderGraph graph("SceneCapture");
+        rc::RenderGraph graph(device.GetRDGContext(), "SceneCapture");
 
         valid = graph.Begin();
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "Graphics/RenderCore/V2/RenderGraph/RDGDebugSnapshot.h"
+#include "ZenRender/RDG/RDGDebugSnapshot.h"
 #include <chrono>
 
 namespace zen::editor

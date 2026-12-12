@@ -1,6 +1,6 @@
 #pragma once
 #include "Graphics/Shared/VoxelGI.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 #include "Math/Math.h"
 #include "Graphics/RenderCore/V2/SceneRayQuery.h"
 #include "Graphics/RenderCore/V2/DistanceFieldScene.h"

@@ -1,7 +1,7 @@
 #pragma once
 #include "ZenRHI/RHIAccelerationStructure.h"
 #include "Graphics/RenderCore/V2/RenderCoreDefs.h"
-#include "Graphics/RenderCore/V2/ResourceRetirement.h"
+#include "ZenRender/RDG/ResourceRetirement.h"
 #include "ZenFoundation/Utils/SharedPtr.h"
 #include <string>
 

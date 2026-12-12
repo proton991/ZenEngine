@@ -5,7 +5,7 @@
 #include "Graphics/RenderCore/V2/Renderer/RenderOverlay.h"
 #include "Platform/NativeWindow.h"
 #include "Runtime/SceneClock.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RDGMetrics.h"
+#include "ZenRender/RDG/RDGMetrics.h"
 #include "Runtime/RuntimeState.h"
 
 namespace zen::runtime

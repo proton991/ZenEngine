@@ -1,7 +1,7 @@
 #pragma once
 #include "VoxelizerBase.h"
 #include "../RenderDevice.h"
-#include "../RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 #include "SceneGraph/AABB.h"
 
 #ifdef ZEN_MACOS

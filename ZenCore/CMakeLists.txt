@@ -31,12 +31,6 @@ set(ZEN_CORE_HEADERS
 
     Include/Graphics/Types/Frustum.h
 
-    Include/Graphics/RenderCore/V2/RenderGraph/RDGDefs.h
-    Include/Graphics/RenderCore/V2/RenderGraph/RDGSchedule.h
-    Include/Graphics/RenderCore/V2/RenderGraph/RDGMetrics.h
-    Include/Graphics/RenderCore/V2/RenderGraph/RDGPassCompiler.h
-    Include/Graphics/RenderCore/V2/RenderGraph/RDGResourceManager.h
-    Include/Graphics/RenderCore/V2/RenderGraph/RenderGraph.h
 
     Include/Graphics/RenderCore/V2/Renderer/RendererServer.h
     Include/Graphics/RenderCore/V2/Renderer/RenderOverlay.h
@@ -52,7 +46,6 @@ set(ZEN_CORE_HEADERS
     Include/Graphics/RenderCore/V2/FrameBufferRing.h
     Include/Graphics/RenderCore/V2/RenderObject.h
     Include/Graphics/RenderCore/V2/RenderDevice.h
-    Include/Graphics/RenderCore/V2/RenderSubmissionHistory.h
     Include/Graphics/RenderCore/V2/RenderConfig.h
     Include/Graphics/RenderCore/V2/ComputeDispatch.h
     Include/Graphics/RenderCore/V2/VoxelResourcePlanning.h
@@ -112,11 +105,6 @@ set(ZEN_CORE_SOURCES
     Source/AssetLib/SceneModelCatalog.cpp
 
     Source/Graphics/RenderCore/V2/RendererServer.cpp
-    Source/Graphics/RenderCore/V2/RenderGraph.cpp
-    Source/Graphics/RenderCore/V2/RDGMetrics.cpp
-    Source/Graphics/RenderCore/V2/RDGDebugSnapshot.cpp
-    Source/Graphics/RenderCore/V2/RDGPassCompiler.cpp
-    Source/Graphics/RenderCore/V2/RDGResourceManager.cpp
     Source/Graphics/RenderCore/V2/SceneLighting.cpp
     Source/Graphics/RenderCore/V2/VoxelResourcePlanning.cpp
     Source/Graphics/RenderCore/V2/VoxelGISettings.cpp
@@ -128,7 +116,6 @@ set(ZEN_CORE_SOURCES
     Source/Graphics/RenderCore/V2/RenderObject.cpp
     Source/Graphics/RenderCore/V2/RenderDevice.cpp
     Source/Graphics/RenderCore/V2/SpatialTextureSampling.cpp
-    Source/Graphics/RenderCore/V2/RenderSubmissionHistory.cpp
     Source/Graphics/RenderCore/V2/StagingUploadQueue.cpp
     Source/Graphics/RenderCore/V2/DeferredLightingRenderer.cpp
     Source/Graphics/RenderCore/V2/ForwardDrawCache.cpp
@@ -195,7 +182,7 @@ target_sources(ZenCore PRIVATE ${ZEN_CORE_HEADERS} ${ZEN_CORE_SOURCES})
 # RenderCoreTest compiles this subset against its fake backend. The list stays here so that an
 # engine refactor can update it without a ZenTest change.
 add_library(ZenRenderCoreTestSources INTERFACE)
-target_link_libraries(ZenRenderCoreTestSources INTERFACE ZenRHI::Core ZenFoundation::Foundation ZenAsset::Reader zen_asset_kernels)
+target_link_libraries(ZenRenderCoreTestSources INTERFACE ZenRender::RDG ZenRHI::Core ZenFoundation::Foundation ZenAsset::Reader zen_asset_kernels)
 target_include_directories(ZenRenderCoreTestSources INTERFACE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/Source")
 target_sources(ZenRenderCoreTestSources INTERFACE
     Source/AssetLib/AssetHash.cpp
@@ -206,15 +193,9 @@ target_sources(ZenRenderCoreTestSources INTERFACE
     Source/Graphics/RenderCore/V2/SpatialTextureSampling.cpp
     Source/Graphics/RenderCore/V2/RenderObject.cpp
     Source/Graphics/RenderCore/V2/FrameBufferRing.cpp
-    Source/Graphics/RenderCore/V2/RenderSubmissionHistory.cpp
     Source/Graphics/RenderCore/V2/ShaderProgram.cpp
     Source/Graphics/RenderCore/V2/TextureManager.cpp
-    Source/Graphics/RenderCore/V2/RenderGraph.cpp
-    Source/Graphics/RenderCore/V2/RDGMetrics.cpp
-    Source/Graphics/RenderCore/V2/RDGDebugSnapshot.cpp
     Source/Graphics/RenderCore/V2/StagingUploadQueue.cpp
-    Source/Graphics/RenderCore/V2/RDGPassCompiler.cpp
-    Source/Graphics/RenderCore/V2/RDGResourceManager.cpp
     Source/Graphics/RenderCore/V2/SceneLighting.cpp
     Source/Graphics/RenderCore/V2/RenderingSettings.cpp
     Source/Graphics/RenderCore/V2/VoxelResourcePlanning.cpp
@@ -237,7 +218,7 @@ target_sources(ZenRenderCoreTestSources INTERFACE
     Source/Graphics/RenderCore/V2/SkyboxRenderer.cpp
     Source/Graphics/RenderCore/V2/RenderSceneResources.cpp
 )
-target_link_libraries(ZenCore PUBLIC ZenRHI::ZenRHI ZenFoundation::Foundation)
+target_link_libraries(ZenCore PUBLIC ZenRender::RDG ZenRHI::ZenRHI ZenFoundation::Foundation)
 target_include_directories(ZenCore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/Include
     ${VULKAN_INCLUDE_DIR}

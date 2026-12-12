@@ -1,7 +1,8 @@
 #pragma once
+#include "Graphics/RenderCore/V2/RenderCoreDefs.h"
 #include "Math/Math.h"
 #include "Graphics/RenderCore/V2/RenderView.h"
-#include "Graphics/RenderCore/V2/RenderGraph/RenderGraph.h"
+#include "ZenRender/RDG/RenderGraph.h"
 
 namespace zen::rc
 {
