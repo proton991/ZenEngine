@@ -110,6 +110,7 @@ public:
 
 private:
     void              SelectPass(int32_t id);
+    bool              MatchesSearch(const rc::RDGDebugPass& pass) const;
     void              DrawCanvas(const rc::RDGDebugSnapshot& snapshot);
     void              DrawInspector(const rc::RDGDebugSnapshot& snapshot);
     void              DrawEdgeDetails(const rc::RDGDebugSnapshot& snapshot, const RenderGraphEdge& edge);

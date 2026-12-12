@@ -2,6 +2,8 @@
 #include "ZenFoundation/Templates/HashMap.h"
 #include <algorithm>
 #include <cmath>
+#include <spdlog/fmt/fmt.h>
+#include <string_view>
 
 namespace zen::editor
 {
@@ -31,9 +33,13 @@ uint64_t Fingerprint(const rc::RDGDebugSnapshot& snapshot, bool culled, bool hid
         HashValue(hash, pass.order);
         HashValue(hash, uint64_t(pass.queue));
         HashValue(hash, pass.group);
-        for (unsigned char c : pass.name)
+        for (std::string_view text : {std::string_view(pass.instanceLabel), std::string_view(pass.name)})
         {
-            HashValue(hash, c);
+            HashValue(hash, text.size());
+            for (unsigned char c : text)
+            {
+                HashValue(hash, c);
+            }
         }
     }
     for (const rc::RDGDependency& edge : snapshot.dependencies)
@@ -606,8 +612,10 @@ bool RenderGraphLayout::Update(const rc::RDGDebugSnapshot& snapshot, bool showCu
         size_t                         shown   = 0;
         for (const rc::RDGDebugPass& pass : snapshot.passes)
         {
-            const std::string name = std::to_string(uint32_t(pass.type)) + ":" + pass.name;
-            keys.push_back(std::to_string(occurrences[name]++) + ":" + name);
+            // Count repeated names within an instance so conditional features cannot steal another pass's selection.
+            const std::string name =
+                fmt::format("{}:{}:{}{}", uint32_t(pass.type), pass.instanceLabel.size(), pass.instanceLabel, pass.name);
+            keys.push_back(fmt::format("{}:{}", occurrences[name]++, name));
             passLanes.push_back(Lane(pass));
             const bool visible  = (pass.live || showCulled) && !(hideHost && IsRenderGraphHostPass(pass.name));
             shown              += visible;

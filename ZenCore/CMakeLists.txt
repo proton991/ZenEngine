@@ -84,6 +84,42 @@ set(ZEN_CORE_HEADERS
     Include/Platform/ConfigLoader.h
 )
 
+set(ZEN_SCENE_FEATURE_SOURCES
+    Source/Graphics/RenderCore/V2/Features/SceneInputs.h
+    Source/Graphics/RenderCore/V2/Features/GBufferDrawGroups.h
+    Source/Graphics/RenderCore/V2/Features/WorkspaceFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/WorkspaceFeature.h
+    Source/Graphics/RenderCore/V2/Features/SkyboxFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/SkyboxFeature.h
+    Source/Graphics/RenderCore/V2/Features/SceneCullingFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/SceneCullingFeature.h
+    Source/Graphics/RenderCore/V2/Features/GBufferFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GBufferFeature.h
+    Source/Graphics/RenderCore/V2/Features/ShadowFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/ShadowFeature.h
+    Source/Graphics/RenderCore/V2/Features/LightingFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/LightingFeature.h
+    Source/Graphics/RenderCore/V2/Features/ForwardFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/ForwardFeature.h
+    Source/Graphics/RenderCore/V2/Features/ToneMappingFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/ToneMappingFeature.h
+    Source/Graphics/RenderCore/V2/Features/GI/GIFeatures.h
+    Source/Graphics/RenderCore/V2/Features/GI/VoxelizerBase.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/VoxelGIRenderer.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/HybridGIRenderer.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/WorldRadianceCache.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/ScreenProbeGI.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/GlossyReflections.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/VisibilityFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/VoxelizationFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/VoxelRadianceFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/WorldRadianceCacheFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/ScreenProbeFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/GlossyReflectionsFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/ScreenProbeGatherFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/GI/PixelGatherFeature.cpp
+)
+
 set(ZEN_CORE_SOURCES
     Source/Graphics/RenderCore/V2/DebugVisualization.cpp
     Source/Graphics/RenderCore/V2/RenderingSettings.cpp
@@ -105,6 +141,14 @@ set(ZEN_CORE_SOURCES
     Source/AssetLib/SceneModelCatalog.cpp
 
     Source/Graphics/RenderCore/V2/RendererServer.cpp
+    Source/Graphics/RenderCore/V2/ScenePipeline.cpp
+    Source/Graphics/RenderCore/V2/ScenePipeline.h
+    ${ZEN_SCENE_FEATURE_SOURCES}
+    Source/Graphics/RenderCore/V2/Features/DebugFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/DebugFeature.h
+    Source/Graphics/RenderCore/V2/Features/PresentationFeature.cpp
+    Source/Graphics/RenderCore/V2/Features/PresentationFeature.h
+    Source/Graphics/RenderCore/V2/Features/GI/ComputeVoxelizer.cpp
     Source/Graphics/RenderCore/V2/SceneLighting.cpp
     Source/Graphics/RenderCore/V2/VoxelResourcePlanning.cpp
     Source/Graphics/RenderCore/V2/VoxelGISettings.cpp
@@ -124,16 +168,9 @@ set(ZEN_CORE_SOURCES
     Source/Graphics/RenderCore/V2/ForwardClusterCulling.cpp
     Source/Graphics/RenderCore/V2/TextureManager.cpp
     Source/Graphics/RenderCore/V2/SkyboxRenderer.cpp
-    Source/Graphics/RenderCore/V2/ComputeVoxelizer.cpp
-    Source/Graphics/RenderCore/V2/VoxelizerBase.cpp
-    Source/Graphics/RenderCore/V2/HybridGIRenderer.cpp
-    Source/Graphics/RenderCore/V2/WorldRadianceCache.cpp
-    Source/Graphics/RenderCore/V2/ScreenProbeGI.cpp
-    Source/Graphics/RenderCore/V2/GlossyReflections.cpp
     Source/Graphics/RenderCore/V2/SceneRayQuery.cpp
     Source/Graphics/RenderCore/V2/SceneOpacityMicromap.cpp
     Source/Graphics/RenderCore/V2/DistanceFieldScene.cpp
-    Source/Graphics/RenderCore/V2/VoxelGIRenderer.cpp
     Source/Graphics/RenderCore/V2/SceneShadowRenderer.cpp
     Source/Graphics/RenderCore/V2/ShaderProgram.cpp
 
@@ -182,9 +219,10 @@ target_sources(ZenCore PRIVATE ${ZEN_CORE_HEADERS} ${ZEN_CORE_SOURCES})
 # RenderCoreTest compiles this subset against its fake backend. The list stays here so that an
 # engine refactor can update it without a ZenTest change.
 add_library(ZenRenderCoreTestSources INTERFACE)
-target_link_libraries(ZenRenderCoreTestSources INTERFACE ZenRender::RDG ZenRHI::Core ZenFoundation::Foundation ZenAsset::Reader zen_asset_kernels)
+target_link_libraries(ZenRenderCoreTestSources INTERFACE ZenRender::Renderer ZenRHI::Core ZenFoundation::Foundation ZenAsset::Reader zen_asset_kernels)
 target_include_directories(ZenRenderCoreTestSources INTERFACE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/Source")
 target_sources(ZenRenderCoreTestSources INTERFACE
+    ${ZEN_SCENE_FEATURE_SOURCES}
     Source/AssetLib/AssetHash.cpp
     Source/AssetLib/ImageAsset.cpp
     Source/AssetLib/SurfaceGeometry.cpp
@@ -200,12 +238,6 @@ target_sources(ZenRenderCoreTestSources INTERFACE
     Source/Graphics/RenderCore/V2/RenderingSettings.cpp
     Source/Graphics/RenderCore/V2/VoxelResourcePlanning.cpp
     Source/Graphics/RenderCore/V2/VoxelGISettings.cpp
-    Source/Graphics/RenderCore/V2/VoxelizerBase.cpp
-    Source/Graphics/RenderCore/V2/VoxelGIRenderer.cpp
-    Source/Graphics/RenderCore/V2/HybridGIRenderer.cpp
-    Source/Graphics/RenderCore/V2/WorldRadianceCache.cpp
-    Source/Graphics/RenderCore/V2/ScreenProbeGI.cpp
-    Source/Graphics/RenderCore/V2/GlossyReflections.cpp
     Source/Graphics/RenderCore/V2/SceneRayQuery.cpp
     Source/Graphics/RenderCore/V2/SceneOpacityMicromap.cpp
     Source/Graphics/RenderCore/V2/DistanceFieldScene.cpp
@@ -218,7 +250,7 @@ target_sources(ZenRenderCoreTestSources INTERFACE
     Source/Graphics/RenderCore/V2/SkyboxRenderer.cpp
     Source/Graphics/RenderCore/V2/RenderSceneResources.cpp
 )
-target_link_libraries(ZenCore PUBLIC ZenRender::RDG ZenRHI::ZenRHI ZenFoundation::Foundation)
+target_link_libraries(ZenCore PUBLIC ZenRender::Renderer ZenRHI::ZenRHI ZenFoundation::Foundation)
 target_include_directories(ZenCore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/Include
     ${VULKAN_INCLUDE_DIR}

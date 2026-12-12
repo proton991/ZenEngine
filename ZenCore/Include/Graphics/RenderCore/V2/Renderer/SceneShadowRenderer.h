@@ -4,13 +4,11 @@
 #include "Graphics/RenderCore/V2/SceneLighting.h"
 #include "Graphics/RenderCore/V2/RenderScene.h"
 #include "SceneGraph/AABB.h"
-#include "Graphics/RenderCore/V2/Renderer/DebugVisualization.h"
 
 namespace zen::rc
 {
 class RenderDevice;
 class RenderScene;
-struct SceneMeshDraw;
 
 constexpr uint32_t MaxSceneShadowFaces = (MaxSceneLights + 1) * 6;
 
@@ -43,10 +41,6 @@ public:
     // At the current resolution, face-count changes must fit alongside any in-flight maps.
     bool Preflight(uint32_t resolution, uint32_t faces) const;
 
-    DebugOutputDescription BuildDebugView(const RenderScene& scene, const RenderView& view, const DebugSelection& selection);
-
-    void BuildRenderGraph(const RenderScene& scene);
-
     void BindLightingInputs(RDGPassDescBase& pass) const;
 
     void OnRenderGraphExecuted(RenderFrameResult result);
@@ -54,6 +48,8 @@ public:
     void Destroy();
 
 private:
+    friend struct ShadowFeature;
+
     struct FaceData
     {
         Mat4 viewProjection{1.0f};
@@ -61,8 +57,6 @@ private:
     };
 
     void PrepareLight(const GPULight& light, uint32_t index, const sg::AABB& bounds);
-
-    void BuildFace(const RenderScene& scene, uint32_t layer, const HeapVector<SceneMeshDraw>& draws);
 
     RenderDevice*                         m_device;
     RHITexture*                           m_depth{nullptr};

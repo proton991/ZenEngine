@@ -37,13 +37,12 @@ public:
     // Configure a newly initialized producer before allocating any volume resources.
     bool Configure(uint32_t resolution, bool averagedReflectance, uint64_t reflectanceBudgetBytes);
 
-    virtual void BuildRenderGraph(const RenderView& view);
+    virtual void BuildVisualizationGraph(RenderGraph&, RDGTexture, const RenderView&) {}
 
-    virtual void BuildVoxelizationGraph() {}
-
-    virtual void BuildVisualizationGraph(const RenderView&) {}
-
-    DebugOutputDescription BuildDebugView(const RenderView& view, const DebugSelection& selection);
+    DebugOutputDescription BuildDebugView(RenderGraph&          graph,
+                                          RDGTexture            color,
+                                          const RenderView&     view,
+                                          const DebugSelection& selection);
 
     uint64_t GetGeometryRevision() const
     {
@@ -124,6 +123,7 @@ public:
     Vec3 GetSceneMinPoint() const;
 
 protected:
+    friend struct VoxelizationFeature;
     // Start every initial/repeated voxelization from empty accumulation volumes.
     bool BeginVoxelization(RenderGraph& graph, RDGQueuePreference queuePreference = RDGQueuePreference::eDefault);
 
@@ -136,7 +136,7 @@ protected:
 
     void PrepareReflectance();
 
-    void ResolveSurface(RDGQueuePreference queuePreference);
+    void ResolveSurface(RenderGraph& graph, RDGQueuePreference queuePreference);
 
     RHITexture* CreateVolume(DataFormat format, NameID name, uint32_t mipCount = 1);
 

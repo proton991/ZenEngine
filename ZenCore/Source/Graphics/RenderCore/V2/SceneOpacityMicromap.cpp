@@ -387,11 +387,11 @@ void SceneOpacityMicromap::Attach(RHIAccelerationStructureGeometry& geometry) co
     geometry.pOpacityIndexBuffer = m_mapping;
 }
 
-void SceneOpacityMicromap::Record(RenderScene& scene, RHIBuffer* scratch, uint64_t scratchOffset)
+void SceneOpacityMicromap::Record(RenderGraph& graph, RenderScene& scene, RHIBuffer* scratch, uint64_t scratchOffset)
 {
     if (!m_built && !m_recorded)
     {
-        RenderGraph& graph = *m_device->GetCurrentFrameRDG();
+
         if (!m_cached)
         {
             ShaderProgramManager& programs = ShaderProgramManager::GetInstance();

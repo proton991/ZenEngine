@@ -8,6 +8,7 @@
 namespace zen::rc
 {
 class RenderDevice;
+class RenderGraph;
 class RenderScene;
 
 // Immutable coverage for one indexed primitive. Generations can share it while
@@ -24,11 +25,11 @@ public:
                                                    uint32_t                                material,
                                                    const SharedPtr<SceneOpacityMicromap>&  previous = {});
     void                                   Attach(RHIAccelerationStructureGeometry& geometry) const;
-    void                                   Record(RenderScene& scene, RHIBuffer* scratch, uint64_t scratchOffset);
-    void                                   OnExecuted(RenderFrameResult result);
-    void                                   PollCache();
-    uint64_t                               GetBufferBytes() const;
-    uint64_t                               GetScratchBytes() const
+    void     Record(RenderGraph& graph, RenderScene& scene, RHIBuffer* scratch, uint64_t scratchOffset);
+    void     OnExecuted(RenderFrameResult result);
+    void     PollCache();
+    uint64_t GetBufferBytes() const;
+    uint64_t GetScratchBytes() const
     {
         return m_built ? 0 : m_sizes.buildScratchSize;
     }

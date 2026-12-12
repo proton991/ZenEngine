@@ -1,12 +1,10 @@
 #pragma once
 #include "Graphics/RenderCore/V2/RenderCoreDefs.h"
 #include "Math/Math.h"
-#include "Graphics/RenderCore/V2/RenderView.h"
 #include "ZenRender/RDG/RenderGraph.h"
 
 namespace zen::rc
 {
-class RenderScene;
 class RenderDevice;
 
 class SkyboxRenderer
@@ -16,7 +14,8 @@ public:
 
     void Init();
 
-    void BuildRenderGraph(const RenderView& view);
+    // Append pending work to the scene graph or preprocess separately during precache.
+    void RecordPendingEnvironment(RenderGraph& graph, const EnvTexture& environment);
 
     bool PrepareEnvironment(const EnvTexture& environment);
 
@@ -29,11 +28,6 @@ public:
 
     void CancelEnvironmentPreprocessing(const EnvTexture* environment);
 
-    void SetRenderScene(RenderScene* pRenderScene)
-    {
-        m_pScene = pRenderScene;
-    }
-
 private:
     enum CubmapTarget
     {
@@ -41,8 +35,6 @@ private:
         PREFILTERED_MAP = 1,
 
     };
-
-    void RecordPendingEnvironment(RenderGraph& graph, const EnvTexture& environment);
 
     void PrepareTextures();
 
@@ -56,8 +48,6 @@ private:
     };
 
     RenderDevice* m_pRenderDevice{nullptr};
-
-    RenderScene* m_pScene{nullptr};
 
     // Each environment owns independent one-time work until execution or cancellation.
     HeapVector<EnvTexture*> m_pendingPreprocessEnvironments;

@@ -164,15 +164,14 @@ bool WorldRadianceCache::Prepare(VoxelGIRenderer&       voxelGI,
     return ready;
 }
 
-void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
-                                const VoxelGISettings&     settings,
-                                RenderScene&               scene,
-                                const HybridGIUniformData& receiver,
-                                RHISampler*                sampler)
+void WorldRadianceCache::Record(RenderGraph&           graph,
+                                VoxelGIRenderer&       voxelGI,
+                                const VoxelGISettings& settings,
+                                RenderScene&           scene,
+                                const HybridReceivers& receiver)
 {
     VERIFY_EXPR(m_capacity != 0);
     const glm::uvec2        tiles      = m_tiles;
-    RenderGraph&            graph      = *m_device->GetCurrentFrameRDG();
     const uint32_t          bits       = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32;
     const uint32_t          cellGroups = (m_capacity + 255u) / 256u;
     const SceneUniformData& lighting   = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
@@ -198,9 +197,9 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     // empty cache; light edits never do.
     const uint32_t lightingPolicy  = uint32_t(settings.analyticLighting) | (uint32_t(settings.emissiveLighting) << 1u)
                                    | (uint32_t(settings.shadows) << 2u) | (uint32_t(settings.screenProbeGI) << 3u);
-    m_needsClear       |= m_lightingPolicy != UINT32_MAX && m_lightingPolicy != lightingPolicy;
-    m_lightingPolicy    = lightingPolicy;
-    m_recordedGeometry  = scene.GetGeometryRevision();
+    m_needsClear                  |= m_lightingPolicy != UINT32_MAX && m_lightingPolicy != lightingPolicy;
+    m_lightingPolicy               = lightingPolicy;
+    m_recordedGeometry             = scene.GetGeometryRevision();
     // Pack only enabled finite sources for cell-footprint selection. Far from
     // a local light the camera-selected distance level remains the limiting one.
     m_frameData.lightCount.x = 0;
@@ -262,7 +261,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     start.BindValue("uSceneData", lighting);
     voxelGI.BindLightingInputs(start, false);
     voxelGI.BindEnvironmentSamplingInputs(start);
-    BindHybridReceiverGuides(start, sampler, receiver);
+    receiver.Bind(start);
     start.BindStorageBuffer("WorldCachePaths", paths, RDGContentGuarantee::eFullWrite);
     start.BindStorageBuffer("WorldCacheSegments", segments, RDGContentGuarantee::eFullWrite);
     graph.AddComputePass(std::move(start)).RecordPassCommands([tiles](RDGPassCmdEncoder& encoder) {
@@ -281,7 +280,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
             trace.SetShaderProgramName(NameID(fmt::format("WorldCacheTraceHits{}SP", bits)));
             trace.SetPassTag("WorldCacheTraceHits");
             Bind(trace);
-            BindHybridReceiverGuides(trace, sampler, receiver);
+            receiver.Bind(trace);
             trace.BindValue("uSceneData", lighting);
             voxelGI.BindHardwareRayInputs(trace, false);
             voxelGI.BindLightingInputs(trace, true);
@@ -296,7 +295,7 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
         shade.SetShaderProgramName(shadeProgram);
         shade.SetPassTag("WorldCacheShade");
         Bind(shade);
-        BindHybridReceiverGuides(shade, sampler, receiver);
+        receiver.Bind(shade);
         shade.BindValue("uSceneData", lighting);
         shade.BindStorageBuffer("WorldCachePaths", paths);
         shade.BindStorageBuffer("WorldCacheSegments", segments);
@@ -326,9 +325,8 @@ void WorldRadianceCache::Record(VoxelGIRenderer&           voxelGI,
     m_recorded = true;
 }
 
-RDGTexture WorldRadianceCache::RecordDebug(const HybridGIUniformData& receiver, RHISampler* sampler, glm::uvec2 extent) const
+RDGTexture WorldRadianceCache::RecordDebug(RenderGraph& graph, const HybridReceivers& receiver, glm::uvec2 extent) const
 {
-    RenderGraph&   graph = *m_device->GetCurrentFrameRDG();
     RDGTextureDesc desc;
     desc.name                = "world_cache_irradiance";
     desc.texFormat.dimension = TextureDimension::e2D;
@@ -343,7 +341,7 @@ RDGTexture WorldRadianceCache::RecordDebug(const HybridGIUniformData& receiver, 
         NameID(fmt::format("WorldCacheDebug{}SP", m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32)));
     pass.SetPassTag("WorldCacheDebug");
     Bind(pass);
-    BindHybridReceiverGuides(pass, sampler, receiver);
+    receiver.Bind(pass);
     pass.BindStorageImage("worldIrradiance", output, RDGContentGuarantee::eFullWrite);
     const glm::uvec2 groups = (extent + glm::uvec2(7)) / 8u;
     graph.AddComputePass(std::move(pass)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {

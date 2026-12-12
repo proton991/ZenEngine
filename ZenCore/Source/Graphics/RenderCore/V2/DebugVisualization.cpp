@@ -2,7 +2,10 @@
 
 namespace zen::rc
 {
-RDGGraphicsPassDesc MakeDebugVisualizationPass(const RenderView& view, NameID shader, const DebugVisualizationData& data)
+RDGGraphicsPassDesc MakeDebugVisualizationPass(const RenderView&             view,
+                                               RDGTexture                    color,
+                                               NameID                        shader,
+                                               const DebugVisualizationData& data)
 {
     RDGGraphicsPassDesc pass;
 
@@ -24,7 +27,7 @@ RDGGraphicsPassDesc MakeDebugVisualizationPass(const RenderView& view, NameID sh
 
     pass.SetRenderArea(0, 0, view.width, view.height);
 
-    pass.AddColorOutput(view.color, RHIRenderTargetLoadOp::eClear);
+    pass.AddColorOutput(color, RHIRenderTargetLoadOp::eClear);
 
     pass.BindValue("uDebugData", data);
 

@@ -17,6 +17,7 @@ namespace zen::rc
 {
 class RenderScene;
 class RenderDevice;
+class RenderGraph;
 
 void BindSceneRayGeometry(RDGPassDescBase& pass, RenderDevice& device, RenderScene& scene, bool forwardMaterialBound);
 
@@ -38,7 +39,7 @@ public:
 
     explicit SceneRayQuery(RenderDevice* device) : m_device(device) {}
 
-    bool BuildRenderGraph(RenderScene& scene, uint64_t budgetBytes = 0);
+    bool BuildRenderGraph(RenderGraph& graph, RenderScene& scene, uint64_t budgetBytes = 0);
     void BindInputs(RDGPassDescBase& pass, RenderScene& scene, bool forwardMaterialBound = false) const;
     void OnRenderGraphExecuted(RenderFrameResult result);
     void Destroy();
@@ -124,7 +125,7 @@ private:
                      bool                    lightFixtures,
                      HeapVector<glm::uvec4>& metadata);
     bool UpdateInput(RHIBuffer*& buffer, HeapVector<uint8_t>& payload, NameID name, uint32_t size, const void* data);
-    void RecordBuilds(RenderScene& scene);
+    void RecordBuilds(RenderGraph& graph, RenderScene& scene);
     // Callers bracket releases with GetMemoryBytes()/RetireReleasedMemory().
     void              Release(Generation& generation);
     void              ReleaseGenerations();

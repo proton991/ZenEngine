@@ -1,8 +1,22 @@
 #pragma once
 #include "Math/Math.h"
+#include "ZenRender/RDG/RDGDefs.h"
 
 namespace zen::rc
 {
+// Handles belong to one graph. Hybrid receivers add surface identity, motion and position.
+struct GBufferTextures
+{
+    RDGTexture normal;
+    RDGTexture albedo;
+    RDGTexture roughness;
+    RDGTexture emissiveOcclusion;
+    RDGTexture depth;
+    RDGTexture receiver;
+    RDGTexture motion;
+    RDGTexture position;
+};
+
 struct GBufferUniformData
 {
     Mat4 inverseViewProjection;

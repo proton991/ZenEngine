@@ -177,12 +177,10 @@ public:
 
     bool Init();
 
-    // Select/build the provider before shadow-map preparation; call once per frame before BuildRenderGraph.
+    // Select/build the provider before shadow-map preparation; call once per frame before voxel radiance injection.
     // Also records bounded distance-field construction, whether or not this frame composes GI; every
     // call needs OnVisibilityGraphExecuted with the frame's result.
-    bool BuildRayQueryGraph();
-
-    void BuildRenderGraph(SceneShadowRenderer* shadows = nullptr);
+    bool BuildRayQueryGraph(RenderGraph& graph);
 
     void OnRenderGraphExecuted(RenderFrameResult result);
 
@@ -351,7 +349,7 @@ public:
     }
     void BindRayTotals(RDGPassDescBase& pass) const;
     // Records the readback; DeferredLightingRenderer calls it after the frame's last shadow pass.
-    void ReadRayTotals();
+    void ReadRayTotals(RenderGraph& graph);
     bool WereRayTotalsRecorded() const
     {
         return m_rayTotalsRecorded;
@@ -367,21 +365,22 @@ public:
     }
 
 private:
+    friend struct VoxelRadianceFeature;
     void LoadSettings();
 
-    void BuildMipChain(const HeapVector<RHITextureView*>& views, NameID program, const char* tag);
+    void BuildMipChain(RenderGraph& graph, const HeapVector<RHITextureView*>& views, NameID program, const char* tag);
 
     bool PrepareMipViews(RHITexture* texture, HeapVector<RHITextureView*>& views);
 
-    void PrepareRadianceHistory(bool update);
+    void PrepareRadianceHistory(RenderGraph& graph, bool update);
 
     // Sizes the light-visibility caches for this frame; inactive caches are header-only placeholders.
     void PrepareLightCache(bool requested);
 
     void BindFrameData(RDGPassDescBase& pass) const;
 
-    void      BuildEnvironmentDistribution();
-    void      BuildLightOccluders();
+    void      BuildEnvironmentDistribution(RenderGraph& graph);
+    void      BuildLightOccluders(RenderGraph& graph);
     bool      PrepareNativeDynamicGeometry();
     RDGBuffer m_lightOccluders;
 

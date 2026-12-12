@@ -1,8 +1,10 @@
 # ZenRender integration record
 
+This record covers the initial extraction through ZenEngine `ec2d4682`. The [scene feature integration](ZenRenderFeatures.md) describes the subsequent switch to `ZenRender::Renderer`.
+
 The [architecture plan](ZenRenderPlan.md) describes the starting code and the extraction sequence. See the [graph guide](https://github.com/proton991/ZenRender/blob/5658903/docs/RDG.md) and [typed renderer guide](https://github.com/proton991/ZenRender/blob/5658903/docs/Renderer.md) for the application APIs.
 
-## Integrated revisions
+## Initial revisions
 
 ZenEngine uses [ZenRHI `71aa6dc`](https://github.com/proton991/ZenRHI/commit/71aa6dc), [ZenRender `5658903`](https://github.com/proton991/ZenRender/commit/5658903) and [ZenTest `cf90514`](https://github.com/proton991/ZenTest/commit/cf90514). The default install exports only `ZenRender::RDG`. The engine consumes that target directly. The engine scene renderer still chooses its passes, materials and GI algorithms.
 

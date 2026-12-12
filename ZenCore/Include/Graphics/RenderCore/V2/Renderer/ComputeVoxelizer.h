@@ -20,9 +20,7 @@ public:
 
     void Init(uint32_t resolution = 0) final;
 
-    void BuildVoxelizationGraph() final;
-
-    void BuildVisualizationGraph(const RenderView& view) final;
+    void BuildVisualizationGraph(RenderGraph& graph, RDGTexture color, const RenderView& view) final;
 
     void OnRenderGraphExecuted(RenderFrameResult result) final;
 

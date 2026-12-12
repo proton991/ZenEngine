@@ -744,9 +744,9 @@ bool SceneRayQuery::Prepare(RenderScene& scene, uint64_t budgetBytes)
     return valid;
 }
 
-void SceneRayQuery::RecordBuilds(RenderScene& scene)
+void SceneRayQuery::RecordBuilds(RenderGraph& graph, RenderScene& scene)
 {
-    RenderGraph*                      graph = m_device->GetCurrentFrameRDG();
+
     RHIAccelerationStructureBuildInfo info;
     info.pScratchBuffer          = m_scratch;
     const uint64_t alignment     = m_device->GetGPUInfo().rayQuery.scratchAlignment;
@@ -758,7 +758,7 @@ void SceneRayQuery::RecordBuilds(RenderScene& scene)
         {
             if (micromap)
             {
-                micromap->Record(scene, m_scratch, info.scratchOffset);
+                micromap->Record(graph, scene, m_scratch, info.scratchOffset);
             }
         }
         m_statistics.built   += mesh.needsBuild && !mesh.update ? 1 : 0;
@@ -771,7 +771,7 @@ void SceneRayQuery::RecordBuilds(RenderScene& scene)
             info.pDestination           = mesh.structure;
             info.pSource                = mesh.update ? mesh.structure : nullptr;
             info.description.geometries = MakeVecView(mesh.geometries);
-            graph->AddTransferPass(mesh.update ? "UpdateSceneBLAS" : "BuildSceneBLAS").BuildAccelerationStructure(info);
+            graph.AddTransferPass(mesh.update ? "UpdateSceneBLAS" : "BuildSceneBLAS").BuildAccelerationStructure(info);
         }
     }
     info.description.geometries  = {};
@@ -780,7 +780,7 @@ void SceneRayQuery::RecordBuilds(RenderScene& scene)
     info.description.allowUpdate = false;
     info.pDestination            = m_pending.tlas;
     info.pSource                 = nullptr;
-    graph->AddTransferPass("BuildSceneTLAS").BuildAccelerationStructure(info);
+    graph.AddTransferPass("BuildSceneTLAS").BuildAccelerationStructure(info);
     m_pending.geometryRevision = scene.GetGeometryRevision();
     m_pending.surfaceRevision  = scene.GetSurfaceRevision();
     m_pending.vertexIdentity   = scene.GetVertexBuffer()->GetStableId();
@@ -902,7 +902,7 @@ bool SceneRayQuery::PrepareHitShading(RenderScene& scene, uint64_t budgetBytes)
     return ready;
 }
 
-bool SceneRayQuery::BuildRenderGraph(RenderScene& scene, uint64_t budgetBytes)
+bool SceneRayQuery::BuildRenderGraph(RenderGraph& graph, RenderScene& scene, uint64_t budgetBytes)
 {
     if (m_scene != &scene)
     {
@@ -943,7 +943,7 @@ bool SceneRayQuery::BuildRenderGraph(RenderScene& scene, uint64_t budgetBytes)
         ready = Prepare(scene, budgetBytes);
         if (ready)
         {
-            RecordBuilds(scene);
+            RecordBuilds(graph, scene);
         }
         else
         {

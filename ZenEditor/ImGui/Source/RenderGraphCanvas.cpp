@@ -572,7 +572,7 @@ void RenderGraphView::DrawCanvas(const rc::RDGDebugSnapshot& snapshot)
                 a, ImVec2(a.x + RenderGraphStyle::NodeWidth * scale, a.y + RenderGraphStyle::NodeHeight * scale)};
             if (bounds.Overlaps({origin, maximum}))
             {
-                const bool  emphasized = m_focus >= 0 ? m_focusNodes[pass.id] : m_search.PassFilter(pass.name.c_str());
+                const bool  emphasized = m_focus >= 0 ? m_focusNodes[pass.id] : MatchesSearch(pass);
                 const float alpha      = emphasized ? 1 : RenderGraphStyle::DimAlpha;
                 DrawNode(pass, a, scale, alpha);
             }

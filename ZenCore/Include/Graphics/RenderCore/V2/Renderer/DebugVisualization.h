@@ -29,7 +29,10 @@ struct DebugVisualizationData
     glm::uvec4 selection{0};                  // interpretation, layer, axis, slice
 };
 
-RDGGraphicsPassDesc MakeDebugVisualizationPass(const RenderView& view, NameID shader, const DebugVisualizationData& data);
+RDGGraphicsPassDesc MakeDebugVisualizationPass(const RenderView&             view,
+                                               RDGTexture                    color,
+                                               NameID                        shader,
+                                               const DebugVisualizationData& data);
 
 void AddDebugVisualizationPass(RenderGraph& graph, RDGGraphicsPassDesc pass);
 } // namespace zen::rc

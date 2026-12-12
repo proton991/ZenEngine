@@ -2,7 +2,7 @@
 
 **Architecture plan · 2026-12-12**
 
-Based on ZenEngine `d98bed19`, ZenRHI `707e843` and ZenTest `f2a16e6`. Source links are pinned to those revisions. See the [implementation and verification record](ZenRenderVerification.md) for what shipped and the current limitations.
+Based on ZenEngine `d98bed19`, ZenRHI `707e843` and ZenTest `f2a16e6`. Source links are pinned to those revisions. See the [extraction record](ZenRenderVerification.md) and [scene feature integration](ZenRenderFeatures.md) for what shipped and the current limitations.
 
 ## Decision and scope
 

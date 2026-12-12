@@ -2,6 +2,7 @@
 #include "Editor/ImGui/EditorTheme.h"
 #include "RenderGraphDrawing.h"
 #include <filesystem>
+#include <iterator>
 #include <spdlog/fmt/fmt.h>
 
 namespace zen::editor
@@ -242,6 +243,20 @@ void RenderGraphView::SelectPass(int32_t id)
     m_selectedKey = id >= 0 ? m_layout.keys[id] : std::string{};
 }
 
+bool RenderGraphView::MatchesSearch(const rc::RDGDebugPass& pass) const
+{
+    bool matches = true;
+    if (m_search.IsActive())
+    {
+        // Apply exclusions to both fields in a single filter evaluation.
+        fmt::memory_buffer text;
+        fmt::format_to(std::back_inserter(text), "{} {}", pass.name, pass.instanceLabel);
+        text.push_back('\0');
+        matches = m_search.PassFilter(text.data());
+    }
+    return matches;
+}
+
 void RenderGraphView::DrawToolbar(RenderGraphCaptureState& state)
 {
     const rc::RDGDebugSnapshot& snapshot = state.GetSnapshot();
@@ -303,14 +318,14 @@ void RenderGraphView::DrawToolbar(RenderGraphCaptureState& state)
     }
     ImGui::SameLine();
     ImGui::SetNextItemWidth(std::clamp(width * 0.17f, 80 * scale, 190 * scale));
-    if (ImGui::InputTextWithHint("##FindPass", "Find pass", m_search.InputBuf, sizeof(m_search.InputBuf)))
+    if (ImGui::InputTextWithHint("##FindPass", "Pass or feature", m_search.InputBuf, sizeof(m_search.InputBuf)))
     {
         m_search.Build();
         if (m_search.IsActive())
         {
             for (const rc::RDGDebugPass& pass : snapshot.passes)
             {
-                if (m_layout.positions[pass.id].x >= 0 && m_search.PassFilter(pass.name.c_str()))
+                if (m_layout.positions[pass.id].x >= 0 && MatchesSearch(pass))
                 {
                     SelectPass(pass.id);
                     m_focusSelection = true;
@@ -368,6 +383,7 @@ void RenderGraphView::DrawToolbar(RenderGraphCaptureState& state)
         ImGui::TextUnformatted("Solid edges: resources. Dashed edges: cross-queue waits.");
         ImGui::TextUnformatted("Dashed cards: host or culled passes. Badge: execution order.");
         ImGui::TextUnformatted("Trace highlights all upstream and downstream work.");
+        ImGui::TextUnformatted("Search by pass name or feature instance.");
         for (uint32_t lane = 0; lane < 4; ++lane)
         {
             StatusChip(nullptr, LaneName(lane), RenderGraphStyle::Queues[lane], 0.2f);
@@ -506,6 +522,10 @@ void RenderGraphView::DrawInspector(const rc::RDGDebugSnapshot& snapshot)
         const rc::RDGDebugPass& pass = snapshot.passes[m_selected];
         const uint32_t          lane = m_layout.passLanes[pass.id];
         ImGui::TextWrapped("%s", pass.name.c_str());
+        if (!pass.instanceLabel.empty())
+        {
+            ImGui::TextWrapped("Instance  %s", pass.instanceLabel.c_str());
+        }
         ImGui::TextDisabled("#%d  \xc2\xb7  order %s  \xc2\xb7  %s queue", pass.id,
                             pass.live ? std::to_string(pass.order).c_str() : "--", LaneName(lane));
         uint32_t waits = 0;
@@ -532,10 +552,6 @@ void RenderGraphView::DrawInspector(const rc::RDGDebugSnapshot& snapshot)
         ImGui::SeparatorText("Retention");
         ImGui::TextDisabled("Build %llu   %s", static_cast<unsigned long long>(snapshot.generation),
                             snapshot.queued ? "Queued at capture" : "Accepted at capture");
-        if (!pass.instanceLabel.empty())
-        {
-            ImGui::TextWrapped("%s", pass.instanceLabel.c_str());
-        }
         const rc::RDGDebugPass* cause = &pass;
         for (size_t depth = 0;
              depth < snapshot.passes.size() && cause->retainedBy >= 0 && size_t(cause->retainedBy) < snapshot.passes.size();

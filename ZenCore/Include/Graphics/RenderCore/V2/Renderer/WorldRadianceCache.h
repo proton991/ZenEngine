@@ -10,7 +10,7 @@ namespace zen::rc
 class RenderDevice;
 class RenderScene;
 class VoxelGIRenderer;
-struct HybridGIUniformData;
+struct HybridReceivers;
 struct VoxelGISettings;
 
 struct WorldCacheFrameData
@@ -33,17 +33,17 @@ public:
     explicit WorldRadianceCache(RenderDevice* device);
     ~WorldRadianceCache();
     bool Prepare(VoxelGIRenderer& voxelGI, const VoxelGISettings& settings, RenderScene& scene, glm::uvec2 extent, bool reset);
-    void Record(VoxelGIRenderer&           voxelGI,
-                const VoxelGISettings&     settings,
-                RenderScene&               scene,
-                const HybridGIUniformData& receiver,
-                RHISampler*                sampler);
+    void Record(RenderGraph&           graph,
+                VoxelGIRenderer&       voxelGI,
+                const VoxelGISettings& settings,
+                RenderScene&           scene,
+                const HybridReceivers& receiver);
     void Bind(RDGPassDescBase& pass) const;
     void BindLighting(RDGPassDescBase& pass) const;
     static void BindForwardLookup(RDGPassDescBase& pass, const WorldRadianceCache* cache, RHIBuffer* placeholder);
-    void OnRenderGraphExecuted(RenderFrameResult result);
-    void Destroy();
-    uint32_t GetCapacity() const
+    void        OnRenderGraphExecuted(RenderFrameResult result);
+    void        Destroy();
+    uint32_t    GetCapacity() const
     {
         return m_capacity;
     }
@@ -52,7 +52,7 @@ public:
         return m_recorded;
     }
     uint64_t   GetRequiredBytes() const;
-    RDGTexture RecordDebug(const HybridGIUniformData& receiver, RHISampler* sampler, glm::uvec2 extent) const;
+    RDGTexture RecordDebug(RenderGraph& graph, const HybridReceivers& receiver, glm::uvec2 extent) const;
 
 private:
     bool          Allocate(RenderScene& scene, bool reset, uint32_t records, uint64_t pathBytes, uint32_t unusedFrames);

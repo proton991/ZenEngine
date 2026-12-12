@@ -58,7 +58,16 @@ struct ReSTIRUniformData
 static_assert(sizeof(ReSTIRUniformData) == 32);
 
 void SetHybridRayTracingGroups(RDGRayTracingPassDesc& pass, uint32_t maxDepth);
-void BindHybridReceiverGuides(RDGPassDescBase& pass, RHISampler* sampler, const HybridGIUniformData& uniforms);
+
+// Borrowed only while declaring a pass. BindValue copies the uniform payload,
+// and graph handles identify the G-buffer selected for this view.
+struct HybridReceivers
+{
+    const HybridGIUniformData& uniforms;
+    const GBufferTextures&     surfaces;
+    RHISampler*                sampler;
+    void                       Bind(RDGPassDescBase& pass) const;
+};
 
 struct GICacheUniformData
 {
@@ -75,18 +84,20 @@ class HybridGIRenderer
 {
 public:
     explicit HybridGIRenderer(RenderDevice* device);
-    void                   Prepare(const RenderView& view, RenderScene& scene);
-    void                   BindReceiverInputs(RDGPassDescBase& pass) const;
-    HybridReceiverDraw     ReceiverDraw(uint32_t node, uint32_t material) const;
-    Mat4                   PreviousModel(uint32_t node) const;
-    bool                   BuildRenderGraph(const RenderView& view, VoxelGIRenderer& voxelGI);
-    void                   BindLightingInputs(RDGPassDescBase& pass) const;
+    void                      Prepare(const RenderView& view, RenderScene& scene);
+    void                      BindReceiverInputs(RDGPassDescBase& pass) const;
+    HybridReceiverDraw        ReceiverDraw(uint32_t node, uint32_t material) const;
+    Mat4                      PreviousModel(uint32_t node) const;
+    void                      BindLightingInputs(RDGPassDescBase& pass, const GBufferTextures& surfaces) const;
     const WorldRadianceCache& GetWorldCache() const
     {
         return m_worldCache;
     }
-    void                   BindForwardLightingInputs(RDGPassDescBase& pass) const;
-    DebugOutputDescription BuildDebugView(const RenderView& view, const DebugSelection& selection) const;
+    void                   BindForwardLightingInputs(RDGPassDescBase& pass, const GBufferTextures& surfaces) const;
+    DebugOutputDescription BuildDebugView(RenderGraph&          graph,
+                                          RDGTexture            color,
+                                          const RenderView&     view,
+                                          const DebugSelection& selection) const;
     void                   OnRenderGraphExecuted(RenderFrameResult result);
     void                   InvalidateHistory(const char* reason);
     // Set between recordings. Only the learned pixel-gather guide is affected.
@@ -147,9 +158,9 @@ public:
     {
         return m_worldCache.GetCapacity();
     }
-    bool InitializeScreenProbeHistories()
+    bool InitializeScreenProbeHistories(RenderGraph& graph)
     {
-        return m_screenProbes.InitializeHistories();
+        return m_screenProbes.InitializeHistories(graph);
     }
     uint32_t GetScreenProbeCount() const
     {
@@ -176,35 +187,48 @@ public:
     {
         return m_resetReason;
     }
-    // Why the last BuildRenderGraph recorded no GI, or nullptr when it recorded.
+    // Why the last gather preparation failed, or nullptr when it recorded.
     const char* GetFailureReason() const
     {
         return m_failureReason;
     }
 
 private:
+    friend struct WorldRadianceCacheFeature;
+    friend struct ScreenProbeFeature;
+    friend struct GlossyReflectionsFeature;
+    friend struct ScreenProbeGatherFeature;
+    friend struct PixelGatherFeature;
+
+    HybridReceivers Receivers() const
+    {
+        return {m_uniforms, m_surfaces, m_sampler};
+    }
+    GBufferTextures    m_surfaces;
     WorldRadianceCache m_worldCache;
     ScreenProbeGI      m_screenProbes;
     bool               m_probePath{false};
     void               DestroyPixelHistory();
-    bool               PrepareHistory(uint32_t width,
-                                      uint32_t height,
-                                      bool     reflections,
-                                      bool     reference,
-                                      uint32_t restirMask,
-                                      bool     relax,
-                                      bool     skyLight,
-                                      bool     guideEnabled,
-                                      bool     antiLag);
+    bool               PrepareHistory(RenderGraph& graph,
+                                      uint32_t     width,
+                                      uint32_t     height,
+                                      bool         reflections,
+                                      bool         reference,
+                                      uint32_t     restirMask,
+                                      bool         relax,
+                                      bool         skyLight,
+                                      bool         guideEnabled,
+                                      bool         antiLag);
     void               BindGuides(RDGPassDescBase& pass) const;
     void               BindTraceInputs(RDGDispatchPassDesc&         pass,
                                        VoxelGIRenderer&             voxelGI,
                                        const HybridTraceParameters& reuseData,
                                        bool                         worldField) const;
-    void               PrepareGuides();
+    void               PrepareGuides(RenderGraph& graph);
     // One ReSTIR resampling dispatch: signal 2 is temporal reuse, 0 and 1 are diffuse and reflection spatial reuse
     // at checkerboard stage `stage` (1 and 2; one parity-free stage without spatial reuse).
-    void RecordReSTIRResample(VoxelGIRenderer&         voxelGI,
+    void RecordReSTIRResample(RenderGraph&             graph,
+                              VoxelGIRenderer&         voxelGI,
                               const ReSTIRUniformData& restirData,
                               uint32_t                 stage,
                               uint32_t                 signal,
@@ -214,18 +238,19 @@ private:
                               RDGTexture               rawDiffuseDistance,
                               RDGTexture               rawReflection);
     // An empty rawSpecularSky keeps the escaped reflection environment out of the specular signal.
-    void RecordDenoiser(RDGTexture rawSky,
-                        RDGTexture rawBounce,
-                        RDGTexture rawSpecular,
-                        RDGTexture rawReflection,
-                        RDGTexture rawDiffuseDistance,
-                        RDGTexture rawSpecularSky);
-    void ReconstructOutput(VoxelGIRenderer& voxelGI);
+    void RecordDenoiser(RenderGraph& graph,
+                        RDGTexture   rawSky,
+                        RDGTexture   rawBounce,
+                        RDGTexture   rawSpecular,
+                        RDGTexture   rawReflection,
+                        RDGTexture   rawDiffuseDistance,
+                        RDGTexture   rawSpecularSky);
+    void ReconstructOutput(RenderGraph& graph, VoxelGIRenderer& voxelGI);
     bool PrepareOutputHistory(bool enabled, bool skyLight);
-    void StabilizeOutput();
+    void StabilizeOutput(RenderGraph& graph);
     // Replaces the output specular with its signed difference from the material's environment term.
-    void       RecordSpecularDifference(VoxelGIRenderer& voxelGI);
-    void       Dispatch(RDGComputePassDesc&& pass, bool fullResolution = false);
+    void       RecordSpecularDifference(RenderGraph& graph, VoxelGIRenderer& voxelGI);
+    void       Dispatch(RenderGraph& graph, RDGComputePassDesc&& pass, bool fullResolution = false);
     RDGTexture m_receiverGuides[6];
 
     enum HistoryTexture : uint32_t

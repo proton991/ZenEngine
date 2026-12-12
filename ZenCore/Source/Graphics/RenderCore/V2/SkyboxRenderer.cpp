@@ -1,10 +1,7 @@
 #include "Math/Math.h"
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/V2/Renderer/SkyboxRenderer.h"
-#include "Graphics/RenderCore/V2/Renderer/RendererUtils.h"
-#include "Graphics/RenderCore/V2/ShaderProgram.h"
-#include "Graphics/RenderCore/V2/RenderScene.h"
-#include "SceneGraph/Camera.h"
+#include "Graphics/RenderCore/V2/RenderDevice.h"
 #include "ZenFoundation/Templates/SmallVector.h"
 
 #define IRRADIANCE_DIM  64
@@ -265,55 +262,6 @@ void SkyboxRenderer::RecordPendingEnvironment(RenderGraph& graph, const EnvTextu
             graph.AddGraphicsPass(std::move(lut)).RecordPassCommands([](RDGPassCmdEncoder& encoder) { encoder.Draw(3, 1); });
         }
     }
-}
-
-void SkyboxRenderer::BuildRenderGraph(const RenderView& view)
-{
-    RenderGraph* pRDG = m_pRenderDevice->GetCurrentFrameRDG();
-
-    VERIFY_EXPR(pRDG != nullptr && m_pScene != nullptr);
-
-    RecordPendingEnvironment(*pRDG, m_pScene->GetEnvTexture());
-
-    RHIGfxPipelineStates pso{};
-
-    pso.primitiveType               = RHIDrawPrimitiveType::eTriangleList;
-
-    pso.rasterizationState          = {};
-
-    pso.rasterizationState.cullMode = RHIPolygonCullMode::eDisabled;
-
-    pso.depthStencilState = RHIGfxPipelineDepthStencilState::Create(true, false, RHIDepthCompareOperator::eLessOrEqual);
-
-    pso.multiSampleState  = {};
-
-    pso.colorBlendState.AddAttachment();
-
-    pso.dynamicStates.Enable(RHIDynamicState::eScissor, RHIDynamicState::eViewport);
-
-    RDGGraphicsPassDesc desc{};
-
-    desc.SetShaderProgramName("SkyboxRenderSP");
-
-    desc.AddColorOutput(view.GetColorTarget());
-
-    desc.AddDepthStencilOutput(view.GetDepthTarget(), RHIRenderTargetLoadOp::eClear, RHIRenderTargetStoreOp::eStore);
-
-    desc.SetPipelineStates(pso);
-
-    desc.SetRenderArea(0, 0, view.GetWidth(), view.GetHeight());
-
-    desc.SetPassTag("SkyboxDraw");
-
-    const EnvTexture& env = m_pScene->GetEnvTexture();
-
-    desc.BindSampledTexture("samplerEnv", env.pPrefilteredSampler, env.pSkybox->GetDefaultView());
-
-    desc.BindValue("uCameraData", m_pScene->GetCameraUniformData(), sizeof(sg::CameraUniformData));
-
-    desc.BindValue("uSceneData", m_pScene->GetSceneUniformData(), sizeof(SceneUniformData));
-
-    pRDG->AddGraphicsPass(std::move(desc)).RecordPassCommands([](RDGPassCmdEncoder& encoder) { encoder.Draw(3, 1); });
 }
 
 void SkyboxRenderer::OnRenderGraphExecuted(RenderFrameResult result)

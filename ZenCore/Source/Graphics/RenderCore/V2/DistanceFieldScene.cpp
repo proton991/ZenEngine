@@ -495,7 +495,7 @@ AABB DistanceFieldScene::LocalAuthority(const AABB& core) const
     return AABB(core.GetMin() - Vec3(guard), core.GetMax() + Vec3(guard));
 }
 
-bool DistanceFieldScene::CreateLocalPool(uint32_t slots)
+bool DistanceFieldScene::CreateLocalPool(RenderGraph& graph, uint32_t slots)
 {
     ReleaseLocalPool();
     bool           valid  = false;
@@ -558,10 +558,7 @@ bool DistanceFieldScene::CreateLocalPool(uint32_t slots)
             const HeapVector<uint8_t> zeros(std::max(cellBytes, hierarchyBytes), 0);
             valid = m_device->UpdateBuffer(m_poolCells, static_cast<uint32_t>(cellBytes), zeros.data())
                  && m_device->UpdateBuffer(m_poolHierarchy, static_cast<uint32_t>(hierarchyBytes), zeros.data());
-            m_device->GetCurrentFrameRDG()
-                ->AddTransferPass("FieldClearLocalPool")
-                .ClearTexture(m_poolAtlas, Color(0.0f))
-                .NeverCull();
+            graph.AddTransferPass("FieldClearLocalPool").ClearTexture(m_poolAtlas, Color(0.0f)).NeverCull();
         }
         if (!valid)
         {
@@ -641,7 +638,7 @@ void DistanceFieldScene::StartNextLocal(RenderScene& scene)
     }
 }
 
-void DistanceFieldScene::RecordLocalCopy()
+void DistanceFieldScene::RecordLocalCopy(RenderGraph& graph)
 {
     const uint32_t       side   = m_settings.localCellsPerAxis;
     const uint32_t       texels = m_settings.localAtlasTexelsPerAxis;
@@ -655,8 +652,7 @@ void DistanceFieldScene::RecordLocalCopy()
     region.size      = RHIOffset3D(static_cast<int32_t>(texels));
     region.srcSubresources.aspect.SetFlag(RHITextureAspectFlagBits::eColor);
     region.dstSubresources.aspect.SetFlag(RHITextureAspectFlagBits::eColor);
-    m_device->GetCurrentFrameRDG()
-        ->AddTransferPass("FieldPublishLocalVolume")
+    graph.AddTransferPass("FieldPublishLocalVolume")
         .CopyBuffer(m_local->cells, m_poolCells, {0, slot * cells, cells})
         .CopyBuffer(m_local->hierarchy, m_poolHierarchy, {0, slot * words, words})
         .CopyTexture(m_local->atlas, m_poolAtlas, MakeVecView(&region, 1))
@@ -1983,9 +1979,9 @@ void DistanceFieldScene::BindBuild(RDGPassDescBase& pass, const Generation& gene
     pass.BindStorageImage("distanceFieldBuildAtlas", generation.atlas->GetDefaultView());
 }
 
-void DistanceFieldScene::RecordSnapshot(Generation& generation)
+void DistanceFieldScene::RecordSnapshot(RenderGraph& graph, Generation& generation)
 {
-    RenderGraph& graph = *m_device->GetCurrentFrameRDG();
+
     for (uint32_t index = 0; !generation.geometry->snapshotSubmitted && index < kSnapshotBuffers; ++index)
     {
         RDGComputePassDesc pass;
@@ -2042,21 +2038,21 @@ void DistanceFieldScene::RecordSnapshot(Generation& generation)
     }
 }
 
-bool DistanceFieldScene::RecordBuild(Generation& generation)
+bool DistanceFieldScene::RecordBuild(RenderGraph& graph, Generation& generation)
 {
     // A throughput probe frame records no construction while the render-only interval settles.
     uint32_t   cycles = 0;
     const bool record = NextCycleCount(cycles);
     if (record)
     {
-        RecordBuildCycles(generation, cycles);
+        RecordBuildCycles(graph, generation, cycles);
     }
     return record;
 }
 
-void DistanceFieldScene::RecordBuildCycles(Generation& generation, uint32_t cycles)
+void DistanceFieldScene::RecordBuildCycles(RenderGraph& graph, Generation& generation, uint32_t cycles)
 {
-    RenderGraph&   graph      = *m_device->GetCurrentFrameRDG();
+
     const char*    programs[] = {"DistanceFieldBatchClearSP", "DistanceFieldJobsSP",    "DistanceFieldCoverageSP",
                                  "DistanceFieldCountSP",      "DistanceFieldScanSP",    "DistanceFieldScanSumsSP",
                                  "DistanceFieldAllocateSP",   "DistanceFieldCompactSP", "DistanceFieldEmitSP",
@@ -2137,7 +2133,7 @@ void DistanceFieldScene::RecordBuildCycles(Generation& generation, uint32_t cycl
     }
 }
 
-DistanceFieldScene::State DistanceFieldScene::BuildRenderGraph(RenderScene& scene)
+DistanceFieldScene::State DistanceFieldScene::BuildRenderGraph(RenderGraph& graph, RenderScene& scene)
 {
     if (!m_recorded)
     {
@@ -2208,7 +2204,7 @@ DistanceFieldScene::State DistanceFieldScene::BuildRenderGraph(RenderScene& scen
         const bool poolCurrent = m_poolAtlas != nullptr && m_poolSlots == m_slots.size();
         if (m_state == State::Ready && !poolCurrent)
         {
-            CreateLocalPool(static_cast<uint32_t>(m_slots.size()));
+            CreateLocalPool(graph, static_cast<uint32_t>(m_slots.size()));
         }
         const bool poolReady = m_poolAtlas != nullptr && m_poolSlots == m_slots.size();
         if (m_device->AreSubmissionsBlocked())
@@ -2231,17 +2227,17 @@ DistanceFieldScene::State DistanceFieldScene::BuildRenderGraph(RenderScene& scen
             }
             if (m_copySlot >= 0 && m_local && poolReady && !m_copyRecorded)
             {
-                RecordLocalCopy();
+                RecordLocalCopy(graph);
                 m_recorded = true;
             }
             if (m_pending && m_pending->stage != BuildStage::AwaitCompletion)
             {
                 if (m_pending->stage == BuildStage::Snapshot)
                 {
-                    RecordSnapshot(*m_pending);
+                    RecordSnapshot(graph, *m_pending);
                     m_recorded = true;
                 }
-                else if (RecordBuild(*m_pending))
+                else if (RecordBuild(graph, *m_pending))
                 {
                     m_recorded = true;
                 }

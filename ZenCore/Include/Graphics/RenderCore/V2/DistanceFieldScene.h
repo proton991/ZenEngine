@@ -144,7 +144,7 @@ public:
     // Call after successful RenderScene::Update, inside a begun render graph. Records
     // bounded GPU phase cycles (DistanceFieldSceneSettings::maxCyclesPerFrame). Every
     // recorded graph requires the callback.
-    State BuildRenderGraph(RenderScene& scene);
+    State BuildRenderGraph(RenderGraph& graph, RenderScene& scene);
     void  OnRenderGraphExecuted(RenderFrameResult result);
     // Call on frames that do not build the field, outside a recorded build. Drops any scene or
     // local build in flight and frees construction scratch once its submitted GPU work retires.
@@ -227,11 +227,11 @@ private:
     void     UpdateDynamicVolume(const RenderScene& scene);
     AABB     LocalAuthority(const AABB& core) const;
     void     StartNextLocal(RenderScene& scene);
-    void     RecordLocalCopy();
+    void     RecordLocalCopy(RenderGraph& graph);
     void     UpdateLocalVolumes(const RenderScene& scene);
     bool     LocalVolumeCurrent(const LocalSlot& slot, const RenderScene& scene) const;
     uint32_t BuildLocalTree(HeapVector<uint32_t>& slots, uint32_t first, uint32_t end, uint32_t node);
-    bool     CreateLocalPool(uint32_t slots);
+    bool     CreateLocalPool(RenderGraph& graph, uint32_t slots);
     void     ReleaseLocalPool();
     uint64_t GetLocalPoolBytes() const;
     void     Poll();
@@ -247,9 +247,9 @@ private:
                                 HeapVector<const BuildWorkspace*>&   workspaces) const;
     void     BindBuild(RDGPassDescBase& pass, const Generation& generation) const;
     void     BindGeometry(RDGPassDescBase& pass, const Generation& generation) const;
-    void     RecordSnapshot(Generation& generation);
-    bool     RecordBuild(Generation& generation);
-    void     RecordBuildCycles(Generation& generation, uint32_t cycles);
+    void     RecordSnapshot(RenderGraph& graph, Generation& generation);
+    bool     RecordBuild(RenderGraph& graph, Generation& generation);
+    void     RecordBuildCycles(RenderGraph& graph, Generation& generation, uint32_t cycles);
     void     UpdateStaleRegions(const RenderScene& scene);
 
     RenderDevice*                     m_device;

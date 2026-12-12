@@ -6,6 +6,7 @@
 #include "Graphics/RenderCore/V2/RenderingSettings.h"
 #include "Graphics/RenderCore/V2/Renderer/DebugVisualization.h"
 #include "Graphics/RenderCore/V2/Renderer/SceneCulling.h"
+#include "ZenRender/Renderer/Renderer.h"
 
 namespace zen
 {
@@ -166,14 +167,14 @@ private:
                                             RHIViewport*      presentation,
                                             RDGDebugSnapshot* capture,
                                             bool              precache);
-    void              BuildDiagnosticFrame(const RenderView& view);
 
     void DestroyVoxelGIResources();
     void CreateVoxelGIResources();
 
-    RHIViewport*  m_pPresentationViewport{nullptr};
-    RenderDevice* m_pRenderDevice{nullptr};
-    RenderScene*  m_pScene{nullptr};
+    RHIViewport*        m_pPresentationViewport{nullptr};
+    RenderDevice*       m_pRenderDevice{nullptr};
+    RenderScene*        m_pScene{nullptr};
+    UniquePtr<Renderer> m_renderer;
 
     DeferredLightingRenderer* m_pDeferredLightingRenderer{nullptr};
     SkyboxRenderer*           m_pSkyboxRenderer{nullptr};
@@ -190,8 +191,5 @@ private:
     DebugOutputDescription m_debugDescription;
     const char*            m_giSelectionReason{"not_selected"};
     bool                   m_giAutomaticTier{false}; // Keep the requested Auto policy across live edits.
-    bool                   m_frameShadows{false};
-    bool                   m_frameGI{false};
-    bool                   m_frameVisibility{false}; // BuildRayQueryGraph ran this frame.
 };
 } // namespace zen::rc

@@ -1,3 +1,4 @@
+#include "GIFeatures.h"
 #include "Math/Math.h"
 #include "Graphics/RenderCore/V2/Renderer/ComputeVoxelizer.h"
 #include "Graphics/RenderCore/V2/Renderer/RendererUtils.h"
@@ -11,22 +12,6 @@
 
 namespace zen::rc
 {
-namespace
-{
-RDGComputePassDesc VoxelComputePass(NameID shader, NameID tag)
-{
-    RDGComputePassDesc pass;
-
-    pass.SetShaderProgramName(shader);
-
-    pass.SetPassTag(tag);
-
-    pass.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-
-    return pass;
-}
-} // namespace
-
 void ComputeVoxelizer::Init(uint32_t resolution)
 {
     m_voxelTexResolution = resolution != 0 ? resolution : platform::ConfigLoader::GetInstance().GetVoxelResolution();
@@ -105,45 +90,7 @@ void ComputeVoxelizer::PrepareBuffers()
         sizeof(DrawIndexedIndirectCommand), reinterpret_cast<const uint8_t*>(&drawIndirectCmd), "voxel_draw_indirect_buffer");
 }
 
-void ComputeVoxelizer::BuildVoxelizationGraph()
-{
-    RenderGraph* graph = m_pRenderDevice->GetCurrentFrameRDG();
-
-    if (BeginVoxelization(*graph, RDGQueuePreference::ePreferAsyncCompute))
-    {
-        if (m_pScene->GetVoxelTriangleCount() != 0)
-        {
-            RDGComputePassDesc pass = VoxelComputePass(
-                UsesAveragedReflectance() ? "VoxelizationCompAveragedSP" : "VoxelizationCompSP", "VoxelizationComp");
-
-            BindVoxelScene(pass);
-
-            BindReflectanceSums(pass);
-
-            BindOwners(pass);
-
-            const uint32_t count = m_pScene->GetVoxelTriangleCount();
-
-            // Dispatch count is bounded by Vulkan's minimum supported X workgroup limit.
-            for (uint32_t first = 0; first < count; first += 65535)
-            {
-                const glm::uvec2 constants(first, count);
-
-                const uint32_t groups = std::min(65535u, count - first);
-
-                graph->AddComputePass(pass).RecordPassCommands([constants, groups](RDGPassCmdEncoder& encoder) {
-                    encoder.SetPushConstants(constants);
-
-                    encoder.Dispatch(groups, 1, 1);
-                });
-            }
-        }
-
-        ResolveSurface(RDGQueuePreference::ePreferAsyncCompute);
-    }
-}
-
-void ComputeVoxelizer::BuildVisualizationGraph(const RenderView& view)
+void ComputeVoxelizer::BuildVisualizationGraph(RenderGraph& graph, RDGTexture color, const RenderView& view)
 {
     if (m_pCube == nullptr)
     {
@@ -155,7 +102,6 @@ void ComputeVoxelizer::BuildVisualizationGraph(const RenderView& view)
     if (m_pCube->IsValid() && m_buffers.pInstancePositionBuffer != nullptr && m_buffers.pInstanceColorBuffer != nullptr
         && m_buffers.pDrawIndirectBuffer != nullptr)
     {
-        RenderGraph* pRDG         = m_pRenderDevice->GetCurrentFrameRDG();
 
         const sg::AABB voxelAABB  = GetVoxelBounds();
 
@@ -171,15 +117,15 @@ void ComputeVoxelizer::BuildVisualizationGraph(const RenderView& view)
 
             const VoxelizationCompSP::SceneInfo sceneInfo{Vec4(voxelAABB.GetMin(), 1.0f), Vec4(voxelAABB.GetMax(), 1.0f)};
 
-            RDGComputePassDesc resetDraw = VoxelComputePass("ResetDrawIndirectSP", "ResetDrawIndirectComp");
+            RDGComputePassDesc resetDraw = VoxelizationFeature::ComputePass("ResetDrawIndirectSP", "ResetDrawIndirectComp");
 
             resetDraw.BindStorageBuffer("IndirectBuffer", m_buffers.pDrawIndirectBuffer);
 
-            pRDG->AddComputePass(std::move(resetDraw)).RecordPassCommands([](RDGPassCmdEncoder& encoder) {
+            graph.AddComputePass(std::move(resetDraw)).RecordPassCommands([](RDGPassCmdEncoder& encoder) {
                 encoder.Dispatch(1, 1, 1);
             });
 
-            RDGComputePassDesc preDraw = VoxelComputePass("VoxelPreDrawSP", "VoxelPreDrawComp");
+            RDGComputePassDesc preDraw = VoxelizationFeature::ComputePass("VoxelPreDrawSP", "VoxelPreDrawComp");
 
             preDraw.BindStorageImage("voxelTexture", m_voxelTextures.pAlbedoView);
 
@@ -193,7 +139,7 @@ void ComputeVoxelizer::BuildVisualizationGraph(const RenderView& view)
 
             preDraw.BindValue("uSceneInfo", sceneInfo);
 
-            pRDG->AddComputePass(std::move(preDraw)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
+            graph.AddComputePass(std::move(preDraw)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
                 encoder.Dispatch(groups.x, groups.y, groups.z);
             });
         }
@@ -220,7 +166,7 @@ void ComputeVoxelizer::BuildVisualizationGraph(const RenderView& view)
 
         draw.SetPipelineStates(pso);
 
-        draw.AddColorOutput(view.GetColorTarget(), RHIRenderTargetLoadOp::eLoad);
+        draw.AddColorOutput(color, RHIRenderTargetLoadOp::eLoad);
 
         draw.AddDepthStencilOutput(view.GetDepthTarget(), RHIRenderTargetLoadOp::eClear, RHIRenderTargetStoreOp::eStore);
 
@@ -246,7 +192,7 @@ void ComputeVoxelizer::BuildVisualizationGraph(const RenderView& view)
 
         draw.BindValue("uTransformData", transform);
 
-        pRDG->AddGraphicsPass(std::move(draw))
+        graph.AddGraphicsPass(std::move(draw))
             .RecordPassCommands([indirect = m_buffers.pDrawIndirectBuffer](RDGPassCmdEncoder& encoder) {
                 encoder.DrawIndexedIndirect(indirect, 0, 1, sizeof(DrawIndexedIndirectCommand));
             });

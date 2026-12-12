@@ -1,6 +1,7 @@
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
-#include "Graphics/RenderCore/V2/Renderer/RenderOverlay.h"
+#include "ScenePipeline.h"
+#include "Features/SceneInputs.h"
 #include "Graphics/RenderCore/V2/Renderer/VoxelGIRenderer.h"
 #include "Graphics/RenderCore/V2/Renderer/SceneShadowRenderer.h"
 #include "Graphics/RenderCore/V2/Renderer/SkyboxRenderer.h"
@@ -68,6 +69,13 @@ void RendererServer::Init(const RenderingSettings* initialSettings)
 
     m_pSceneShadows->SetResolution(m_giSettings.shadowMapResolution);
 
+    m_renderer = MakeUnique<Renderer>(m_pRenderDevice->GetRDGContext());
+    if (!ConfigureScenePipeline(*m_renderer))
+    {
+        LOGE("Failed to configure the scene pipeline: {}", m_renderer->GetError());
+        m_renderer.Reset();
+    }
+
     // Warm the supported programs registered for it before frames are queued; driver compilation
     // would otherwise stall the later frames that first use them. Unsupported programs are never
     // registered, so this compiles nothing the device cannot run.
@@ -85,6 +93,8 @@ void RendererServer::Init(const RenderingSettings* initialSettings)
 
 void RendererServer::Destroy()
 {
+    m_renderer.Reset();
+
     DestroyVoxelGIResources();
 
     m_pSceneShadows->Destroy();
@@ -114,19 +124,19 @@ void RendererServer::CreateVoxelGIResources()
 
 bool RendererServer::PrecacheSceneView(const RenderView& view, RenderOverlay* overlay, RHIViewport* presentation)
 {
-    bool ready = m_pScene != nullptr && m_pSkyboxRenderer->PrepareEnvironment(m_pScene->GetEnvTexture());
+    bool ready = m_renderer && m_pScene && m_pSkyboxRenderer->PrepareEnvironment(m_pScene->GetEnvTexture());
     if (ready && m_renderOption == RenderOption::eVoxelGI && m_giSettings.cone.GetHardwareFeatureMask() != 0
         && GetHardwareTierUnavailableReason(m_giSettings.cone, m_pRenderDevice->GetGPUInfo()) == nullptr && m_pVoxelGI->Init())
     {
         // Build static acceleration structures while loading. The first scene frame uses the
         // same committed geometry generation, including any changes made after preparation.
-        RenderGraph& graph = *m_pRenderDevice->GetCurrentFrameRDG();
-        ready              = m_pScene->Update() && graph.Begin();
+        RenderGraph* graph = m_pRenderDevice->GetCurrentFrameRDG();
+        ready              = graph && m_pScene->Update() && graph->Begin();
         if (ready)
         {
             // A tier fallback can still record visibility preparation. The actual frame rechecks readiness.
-            m_pVoxelGI->BuildRayQueryGraph();
-            ready = graph.End() && m_pRenderDevice->ExecuteRenderGraph(graph);
+            m_pVoxelGI->BuildRayQueryGraph(*graph);
+            ready = graph->End() && m_pRenderDevice->ExecuteRenderGraph(*graph);
             m_pVoxelGI->OnVisibilityGraphExecuted(ready ? RenderFrameResult::eSubmitted : RenderFrameResult::eFailed);
         }
     }
@@ -135,11 +145,6 @@ bool RendererServer::PrecacheSceneView(const RenderView& view, RenderOverlay* ov
         // Compiling the view leaves temporal histories at their pre-frame generation.
         const RenderFrameResult result = PrepareOrDispatchView(view, overlay, true, presentation, nullptr, true);
         ready                          = result == RenderFrameResult::eDeclined || result == RenderFrameResult::eSuspended;
-    }
-    HybridGIRenderer* hybrid = m_pDeferredLightingRenderer->GetHybridGI();
-    if (ready && hybrid != nullptr && hybrid->GetScreenProbeCount() != 0)
-    {
-        ready = hybrid->InitializeScreenProbeHistories();
     }
     ready = ready && m_pRenderDevice->PrepareForResourceReconfiguration();
     return ready;
@@ -187,10 +192,11 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
     const bool renderScene =
         drawScene && m_pScene != nullptr && view.color != nullptr && view.depth != nullptr && view.width > 0 && view.height > 0;
 
-    m_frameShadows      = false;
-    m_frameGI           = false;
-    m_frameVisibility   = false;
-    m_status.gpuCulling = {};
+    bool visibilityRecorded = false;
+    bool lightingRecorded   = false;
+    bool giRecorded         = false;
+    bool shadowsRecorded    = false;
+    m_status.gpuCulling     = {};
     if (renderScene)
     {
         if (IsPreparingGI())
@@ -204,161 +210,45 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
         m_debugDescription.output = m_debug.output;
     }
 
-    bool succeeded = presentationReady && !m_pRenderDevice->AreSubmissionsBlocked() && (!renderScene || m_pScene->Update());
-
     RenderGraph* pFrameRDG = m_pRenderDevice->GetCurrentFrameRDG();
-
-    VERIFY_EXPR(pFrameRDG != nullptr);
-
-    if (succeeded)
+    bool         succeeded = presentationReady && pFrameRDG && m_renderer && !m_pRenderDevice->AreSubmissionsBlocked()
+                          && (!renderScene || m_pScene->Update());
+    if (succeeded && !m_renderer->HasView(view.historyId))
     {
-        succeeded = pFrameRDG->Begin();
+        succeeded = m_renderer->AddView(view.historyId);
+        if (!succeeded)
+        {
+            LOGE("Failed to create scene view {}: {}", view.historyId, m_renderer->GetError());
+        }
+    }
+
+    if (succeeded && pFrameRDG->Begin())
+    {
         pFrameRDG->SetSceneDispatch(renderScene);
-
-        if (succeeded && presentation != nullptr && (!renderScene || view.color != presentation->GetColorBackBuffer()))
+        if (renderScene || presentation != nullptr || overlay != nullptr)
         {
-            pFrameRDG->AddTransferPass("WorkspaceClear")
-                .ClearTexture(presentation->GetColorBackBuffer(), Color(0.055f, 0.06f, 0.075f, 1.0f));
-        }
-
-        if (succeeded && renderScene)
-        {
-            const bool hybridDebug = m_debug.output >= DebugOutput::eGIRawSky && m_debug.output <= DebugOutput::eGICache;
-            const bool diagnostic =
-                m_debug.output != DebugOutput::eFinal && m_debug.output != DebugOutput::eDepth && !hybridDebug;
-
-            if (m_frameRenderOption == RenderOption::eVoxelGI && !m_pVoxelGI->Init())
+            const SceneSelection    selection{renderScene ? m_pScene : nullptr, m_debug};
+            const ScenePresentation output{presentation, overlay};
+            const LightingResources lighting{*m_pDeferredLightingRenderer, m_status.gpuCulling, lightingRecorded};
+            const ShadowResources   shadows{*m_pSceneShadows, shadowsRecorded};
+            const GIResources gi{*m_pVoxelGI, m_frameRenderOption, m_status.fallbackReason, visibilityRecorded, giRecorded};
+            DebugOutputDescription* description = &m_debugDescription;
+            const bool        drawSkybox = selection.UsesLighting() || (renderScene && m_debug.output == DebugOutput::eVoxels);
+            const RenderInput inputs[]{RenderInput::Bind("selection", selection),
+                                       RenderInput::Bind("view", view),
+                                       RenderInput::Bind("presentation", output),
+                                       RenderInput::Bind("skybox", m_pSkyboxRenderer),
+                                       RenderInput::Bind("lighting", lighting),
+                                       RenderInput::Bind("shadowResources", shadows),
+                                       RenderInput::Bind("gi", gi),
+                                       RenderInput::Bind("voxelizer", m_pVoxelizer),
+                                       RenderInput::Bind("description", description),
+                                       RenderInput::Bind("drawSkybox", drawSkybox)};
+            succeeded = m_renderer->Build(*pFrameRDG, view.historyId, inputs);
+            if (!succeeded)
             {
-                m_frameRenderOption     = RenderOption::ePBR;
-
-                m_status.fallbackReason = "Voxelizer or GI resource initialization failed.";
+                LOGE("Failed to build scene view {}: {}", view.historyId, m_renderer->GetError());
             }
-
-            if (m_frameRenderOption == RenderOption::eVoxelGI)
-            {
-                const bool visibilityReady = m_pVoxelGI->BuildRayQueryGraph();
-                m_frameGI                  = visibilityReady && !diagnostic;
-                m_frameVisibility          = true;
-                if (!visibilityReady)
-                {
-                    m_frameRenderOption = RenderOption::ePBR;
-                    const char* tier    = m_pVoxelGI->GetTierFallbackReason();
-                    if (!m_pVoxelGI->IsPreparingField())
-                    {
-                        m_status.fallbackReason =
-                            std::string("Scene visibility preparation failed (") + m_pVoxelGI->GetProviderReason() + ").";
-                    }
-                    else if (tier != nullptr)
-                    {
-                        m_status.fallbackReason = std::string("HW RT unavailable (") + tier
-                                                + "); preparing Compute GI distance field; using PBR and environment lighting.";
-                    }
-                    else
-                    {
-                        m_status.fallbackReason = "Preparing Compute GI distance field; using PBR and environment lighting.";
-                    }
-                }
-            }
-
-            if (diagnostic)
-            {
-                BuildDiagnosticFrame(view);
-            }
-            else
-            {
-                // Shadow maps serve map-shadowed lighting and near-light visibility of field GI hits.
-                const bool shadowMaps = !m_pVoxelGI->UsesRayShadows() || m_pVoxelGI->UsesFieldTraversal();
-                if (m_frameRenderOption == RenderOption::eVoxelGI && shadowMaps
-                    && !m_pSceneShadows->Prepare(*m_pScene, m_pVoxelGI->GetSettings().shadows, false))
-                {
-                    m_frameRenderOption     = RenderOption::ePBR;
-
-                    m_status.fallbackReason = "Shadow memory preflight or allocation failed.";
-                }
-
-                m_pSkyboxRenderer->BuildRenderGraph(view);
-
-                if (m_frameRenderOption == RenderOption::eVoxelGI)
-                {
-                    // Pixel GI starts only after visibility is ready.
-                    m_pDeferredLightingRenderer->BuildGBufferGraph(view, true);
-                    m_status.gpuCulling = m_pDeferredLightingRenderer->GetGPUCullingStatus();
-
-                    if (m_pVoxelGI->UsesVoxelLighting())
-                    {
-                        m_pVoxelizer->BuildVoxelizationGraph();
-                    }
-
-                    if (!shadowMaps)
-                    {
-                        m_pSceneShadows->Destroy();
-                    }
-                    else
-                    {
-                        m_pSceneShadows->BuildRenderGraph(*m_pScene);
-                        m_frameShadows = true;
-                    }
-
-                    m_pVoxelGI->BuildRenderGraph(m_frameShadows ? m_pSceneShadows : nullptr);
-
-                    m_pDeferredLightingRenderer->BuildCompositionGraph(
-                        view, m_frameRenderOption == RenderOption::eVoxelGI ? m_pVoxelGI : nullptr, m_pSceneShadows);
-
-                    const HybridGIRenderer* hybrid = m_pDeferredLightingRenderer->GetHybridGI();
-                    if (m_frameRenderOption == RenderOption::eVoxelGI && hybrid != nullptr && !hybrid->IsActive())
-                    {
-                        const char* reason  = hybrid->GetFailureReason();
-                        m_frameRenderOption = RenderOption::ePBR;
-                        m_status.fallbackReason =
-                            std::string("Hybrid GI unavailable (") + (reason != nullptr ? reason : "no GI was recorded") + ").";
-                    }
-                }
-                else
-                {
-                    m_pDeferredLightingRenderer->BuildRenderGraph(view);
-                    m_status.gpuCulling = m_pDeferredLightingRenderer->GetGPUCullingStatus();
-                }
-
-                m_debugDescription.available = true;
-
-                m_debugDescription.reason.clear();
-
-                m_debugDescription.width          = view.width;
-
-                m_debugDescription.height         = view.height;
-
-                m_debugDescription.format         = view.color->GetFormat();
-
-                m_debugDescription.interpretation = "Final SDR color.";
-
-                if (m_debug.output == DebugOutput::eDepth)
-                {
-                    m_debugDescription = m_pDeferredLightingRenderer->BuildDebugView(view, m_debug);
-                }
-                else if (hybridDebug)
-                {
-                    HybridGIRenderer* hybrid = m_pDeferredLightingRenderer->GetHybridGI();
-                    if (m_frameRenderOption == RenderOption::eVoxelGI && hybrid != nullptr)
-                    {
-                        m_debugDescription = hybrid->BuildDebugView(view, m_debug);
-                    }
-                    else
-                    {
-                        m_debugDescription.available = false;
-                        m_debugDescription.reason    = "Select Voxel GI to inspect hybrid lighting.";
-                    }
-                }
-            }
-
-            if (!m_debugDescription.available)
-            {
-                pFrameRDG->AddTransferPass("UnavailableDebugOutput").ClearTexture(view.color, Color(0.04f, 0.02f, 0.04f, 1.0f));
-            }
-        }
-
-        if (succeeded && overlay != nullptr)
-        {
-            succeeded = presentation != nullptr && overlay->BuildRenderGraph(*pFrameRDG, *presentation);
         }
 
         succeeded = succeeded && pFrameRDG->End();
@@ -388,21 +278,26 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
             m_pVoxelizer->OnRenderGraphExecuted(result);
         }
         m_pSkyboxRenderer->OnRenderGraphExecuted(result);
+    }
+    // A diagnostic or a rejected build can skip culling altogether. In that
+    // case the lighting service can still point to another view's history.
+    if (lightingRecorded)
+    {
         m_pDeferredLightingRenderer->OnRenderGraphExecuted(result);
     }
 
     // Visibility preparation records work on PBR fallback frames as well.
-    if (m_frameVisibility)
+    if (visibilityRecorded)
     {
         m_pVoxelGI->OnVisibilityGraphExecuted(result);
     }
 
-    if (m_frameGI)
+    if (giRecorded)
     {
         m_pVoxelGI->OnRenderGraphExecuted(result);
     }
 
-    if (m_frameShadows)
+    if (shadowsRecorded)
     {
         m_pSceneShadows->OnRenderGraphExecuted(result);
     }
@@ -418,6 +313,17 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
     if (renderScene)
     {
         m_status.effective = m_frameRenderOption == RenderOption::eVoxelGI ? RenderAlgorithm::eVoxelGI : RenderAlgorithm::ePBR;
+    }
+
+    // Only the successfully prepared view may initialize its histories. This
+    // separate upload must follow every owner's disposition of the precache.
+    if (precache && lightingRecorded && result == RenderFrameResult::eDeclined)
+    {
+        HybridGIRenderer* hybrid = m_pDeferredLightingRenderer->GetHybridGI();
+        if (hybrid && hybrid->GetScreenProbeCount() != 0 && !hybrid->InitializeScreenProbeHistories(*pFrameRDG))
+        {
+            result = RenderFrameResult::eFailed;
+        }
     }
 
     // Frame owners above retain state as for any declined frame. Callers see the suspension,
@@ -445,41 +351,6 @@ void RendererServer::SetRenderingSelection(RenderAlgorithm algorithm, const Debu
     m_debugDescription.output = selection.output;
 
     m_debugDescription.reason = "Waiting for the next rendered frame.";
-}
-
-void RendererServer::BuildDiagnosticFrame(const RenderView& view)
-{
-    if (m_debug.output == DebugOutput::eAlbedo || m_debug.output == DebugOutput::eNormal)
-    {
-        m_pDeferredLightingRenderer->BuildGBufferGraph(view);
-        m_status.gpuCulling = m_pDeferredLightingRenderer->GetGPUCullingStatus();
-
-        m_debugDescription  = m_pDeferredLightingRenderer->BuildDebugView(view, m_debug);
-    }
-    else if (m_debug.output == DebugOutput::eShadow)
-    {
-        if (m_pSceneShadows->Prepare(*m_pScene, true, false))
-        {
-            m_pSceneShadows->BuildRenderGraph(*m_pScene);
-
-            m_frameShadows     = true;
-
-            m_debugDescription = m_pSceneShadows->BuildDebugView(*m_pScene, view, m_debug);
-        }
-        else
-        {
-            m_debugDescription.reason = "Shadow memory preflight or allocation failed.";
-        }
-    }
-    else
-    {
-        if (m_debug.output == DebugOutput::eVoxels)
-        {
-            m_pSkyboxRenderer->BuildRenderGraph(view);
-        }
-
-        m_debugDescription = m_pVoxelizer->BuildDebugView(view, m_debug);
-    }
 }
 
 void RendererServer::ResetRenderingFailure()
@@ -519,9 +390,7 @@ void RendererServer::SetRenderScene(RenderScene* pScene)
 
     m_pSceneShadows->OnRenderGraphExecuted(RenderFrameResult::eFailed);
 
-    m_pSkyboxRenderer->SetRenderScene(pScene);
-
-    m_pDeferredLightingRenderer->SetRenderScene(pScene);
+    m_pDeferredLightingRenderer->InvalidateScene();
 
     if (m_pVoxelizer != nullptr)
     {

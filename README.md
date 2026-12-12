@@ -113,12 +113,13 @@ flowchart TB
     UI["<b>ZenUI</b><br/>Dear ImGui runtime debug UI · UI renderer as an RDG overlay"]
     subgraph RC["RenderCore · zen::rc"]
         direction LR
-        RS["<b>RendererServer</b> · per-view frame orchestration"]
-        R["<b>Renderers</b><br/>Skybox/IBL · Deferred + Forward HDR · Scene shadows · Voxelizers · Voxel GI"]
+        RS["<b>RendererServer</b><br/>scene and view policy · settings · frame outcomes"]
+        R["<b>Scene features</b><br/>Skybox · GBuffer · shadows · GI · lighting · debug · presentation"]
         RD["<b>RenderDevice</b><br/>frames in flight · staging uploads · textures · presentation"]
-        RS --> R --> RD
+        RS --> RD
     end
-    subgraph ZR["ZenRender::RDG"]
+    subgraph ZR["ZenRender"]
+        Renderer["<b>Renderer</b><br/>typed pipelines · feature instances per view"]
         RDG["<b>RenderGraph</b><br/>versions · barriers · culling · queue planning"]
         CTX["<b>RDGContext</b><br/>transient pooling · pipeline cache · submission history"]
         RDG --> CTX
@@ -137,14 +138,20 @@ flowchart TB
         CO["Core<br/>containers · allocators · smart pointers · threads"]
         SG ~~~ PL ~~~ CO
     end
-    App --> UI --> RC --> ZR --> RHI --> VK
+    App --> UI --> RC
+    RS -->|build| Renderer -->|invoke| R -->|declare passes| RDG
+    RD -->|submit frame| CTX --> RHI --> VK
     VK ~~~ F
 ```
 
 ZenCore contains the engine renderer, scene and platform code. Applications can also use
 [ZenRender](https://github.com/proton991/ZenRender) with their own ZenRHI device and executor.
-ZenEngine links only `ZenRender::RDG`. The [typed renderer](https://github.com/proton991/ZenRender/blob/main/docs/Renderer.md)
-is available separately for applications that compose features.
+ZenCore uses [ZenRender::Renderer](https://github.com/proton991/ZenRender/blob/main/docs/Renderer.md)
+to run the [scene pipeline](ZenCore/Source/Graphics/RenderCore/V2/ScenePipeline.cpp) on the frame graph
+owned by `RenderDevice`. Scene passes and the application overlay share that graph.
+Uploads and independent offscreen work can still use `ZenRender::RDG` directly.
+See [how scene features share the frame graph](Doc/ZenRenderFeatures.md) for ownership,
+pass inspection and the integration checks.
 
 ### What each layer provides
 
@@ -155,9 +162,10 @@ is available separately for applications that compose features.
 | **SceneGraph & AssetLib** | `SceneGraph/`, `AssetLib/`, `Systems/` | Node/component scene (transform, mesh, material, light, camera, texture, sampler); fastgltf + simdjson glTF importer with transactional failure; Draco/meshopt decoding; skin, morph and `KHR_animation_pointer` animation; PNG/JPEG/WebP/BasisU textures; model catalog for the UI browser; scene centering and normalization. See [glTF scene import](Doc/GLTFSceneImport.md). |
 | **ZenRHI** | `ZenRHI/include/ZenRHI/` | Backend-agnostic buffers, textures, views, samplers and pipelines; deferred `RHICommandList` recording; an executor that runs inline or on a dedicated RHI thread; per-queue submission serials and explicit dependencies; global bindless handles; reflected, batched shader parameters; GPU pass timing, GPU memory statistics and device-loss diagnostics. See [RHI contracts](ZenRHI/include/ZenRHI/README.md). |
 | **VulkanRHI** | `ZenRHI/src/Vulkan/` | Vulkan 1.2 with `VK_KHR_dynamic_rendering`, volk loading, VMA allocation, graphics/compute/transfer queue selection with concurrent sharing, timeline semaphores (fence fallback), a lifetime tracker for deferred destruction, descriptor pools plus a set-0 bindless heap, a uniform ring allocator, a native pipeline cache, and swapchain recreation with `swapchain_maintenance1` support. |
-| **ZenRender** | `ZenRender/include/ZenRender/RDG/` | Graphics, compute, ray tracing and transfer passes. The graph validates bindings and versions, culls unused work and plans queue dependencies. A shared context handles transient resources, pipelines, submission history and retirement. See [RDG metrics](Doc/RDGMetrics.md). |
+| **ZenRender** | `ZenRender/include/ZenRender/` | Renderer validates typed connections once and instantiates the features for each view. RDG validates bindings and versions, culls unused work and plans queue dependencies. A shared context handles transient resources, pipelines, submission history and retirement. See [RDG metrics](Doc/RDGMetrics.md). |
 | **RenderDevice** | `RenderCore/V2/` | Frame slots, the per-frame graph, staging uploads, texture management, scene resource ownership and viewport coordination. |
-| **Renderers** | `RenderCore/V2/Renderer/` | `RendererServer` (view selection and runtime GI reconfiguration), `SkyboxRenderer` (irradiance, prefiltered environment, BRDF LUT, skybox), `DeferredLightingRenderer` (G-buffer, deferred lighting, forward HDR path with transmission/scattering, tone map, light markers), `SceneShadowRenderer` (point/spot/directional shadow maps shared by lighting and GI), `GeometryVoxelizer`/`ComputeVoxelizer`, `VoxelGIRenderer`. |
+| **Scene features** | [RenderCore/V2/Features](ZenCore/Source/Graphics/RenderCore/V2/Features/) | Native features declare passes on the supplied graph and exchange typed draw arguments, surface textures and lighting results. The [pipeline definition](ZenCore/Source/Graphics/RenderCore/V2/ScenePipeline.cpp) wires the features together. |
+| **Renderer services** | [RenderCore/V2/Renderer](ZenCore/Include/Graphics/RenderCore/V2/Renderer/) | `RendererServer` selects views and handles frame outcomes. Services retain environment textures, drawing resources, shadow maps and temporal histories across builds. |
 | **ZenUI** | `ZenUI/` | Dear ImGui adapter, neutral RDG UI renderer, and ZenApp session diagnostics. The standalone overlay is optional via `ZEN_BUILD_RUNTIME_UI`. |
 | **Samples & tools** | `ZenSample/`, `ZenTest/`, `tools/` | Sample clients, unit and integration suites, ZenApp Nsight profiling and offline analysis of archived captures. |
 
@@ -199,8 +207,8 @@ flowchart TB
 `voxelizer=auto` selects the geometry-shader voxelizer when the GPU supports geometry
 shaders. With the compute voxelizer (`voxelizer=comp`), voxelization also runs on async compute.
 
-Passes are declared rather than synchronized by hand. This is the radiance/opacity
-mip-chain builder from `VoxelGIRenderer.cpp`:
+The [voxel radiance feature](ZenCore/Source/Graphics/RenderCore/V2/Features/GI/VoxelRadianceFeature.cpp)
+declares a compute pass for each level of the radiance and opacity mip chains.
 
 ```cpp
 RDGComputePassDesc pass;
@@ -209,7 +217,7 @@ pass.SetPassTag(NameID(fmt::format("{}_{}", tag, mip)));
 pass.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
 pass.BindStorageImage("sourceVolume", views[mip - 1]);
 pass.BindStorageImage("targetVolume", views[mip], RDGContentGuarantee::eFullWrite);
-graph->AddComputePass(std::move(pass))
+graph.AddComputePass(std::move(pass))
     .RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
         encoder.Dispatch(groups.x, groups.y, groups.z);
     });
@@ -341,11 +349,14 @@ CMake FetchContent downloads third-party sources into
 by Git, and build and download state stays in the selected build tree.
 
 Use `-DZEN_RENDER_SOURCE_DIR=<path>` to select a different ZenRender checkout.
+The engine enables Renderer automatically in a source build. For `-DZEN_RENDER_USE_INSTALLED=ON`,
+install ZenRender with `-DZENRENDER_BUILD_RENDERER=ON` and set `CMAKE_PREFIX_PATH` to the installation.
+Engine tests also require the TestSupport component.
 [External/ZenRender.cmake](External/ZenRender.cmake) defines package selection and version checks.
 
 | Dependency | Revision/version | Used by |
 | --- | --- | --- |
-| ZenRender | Root submodule | Render graph and pipeline caching |
+| ZenRender | Root submodule | Feature composition, render graph and pipeline caching |
 | ZenAssetProcessor | Root submodule | Source import/cooking and `.zenasset` package reading |
 | GLFW | 3.5.1 | Window/input integration |
 | GLM | 1.0.3 | Engine math |
