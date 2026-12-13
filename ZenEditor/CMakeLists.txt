@@ -9,6 +9,7 @@ endif()
 # No window, GPU device or UI toolkit.
 add_library(ZenEditorModel STATIC
   Model/Source/EditorRenderingState.cpp
+  Model/Source/FeatureGraphDocument.cpp
   Model/Source/RenderGraphCaptureState.cpp
   Model/Source/EditorActions.cpp
   Model/Source/EditorEnvironment.cpp
@@ -61,6 +62,8 @@ target_link_libraries(ZenEditorPlatform PUBLIC ZenEditorModel)
 # The ImGui frontend: workspace, panels, theme and input translation.
 add_library(ZenEditorUI STATIC
   ImGui/Source/EditorLayout.cpp
+  ImGui/Source/FeatureGraphCanvas.cpp
+  ImGui/Source/FeatureGraphView.cpp
   ImGui/Source/RenderGraphView.cpp
   ImGui/Source/RenderGraphCanvas.cpp
   ImGui/Source/RenderGraphLayout.cpp

@@ -1,7 +1,7 @@
 #pragma once
 #include <simdjson.h>
 #include <filesystem>
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 
 namespace zen::runtime
 {

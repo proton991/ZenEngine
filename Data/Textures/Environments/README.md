@@ -6,7 +6,7 @@ They are optional and not stored in the repository. Download them into this fold
 verified against `sources.json`, with:
 
 ```bash
-python tools/fetch_environments.py
+python Tools/fetch_environments.py
 ```
 
 The files retain their original linear HDR values. Tests never need them: they

@@ -1,5 +1,6 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/SceneData.h"
+#include "ZenRender/Scene/Math.h"
 #include "ZenFoundation/Utils/UniquePtr.h"
 #include "Graphics/Types/Frustum.h"
 #include "SceneGraph/AABB.h"
@@ -17,15 +18,6 @@ constexpr Vec3 DEFAULT_RIGHT{1.0f, 0.0f, 0.0f};
 /// The default value of the camera's up vector.
 constexpr Vec3 DEFAULT_UP{0.0f, 1.0f, 0.0f};
 } // namespace directions
-
-struct CameraUniformData
-{
-    Mat4 projViewMatrix{1.0f};
-
-    Mat4 proj{1.0f};
-
-    Mat4 view{1.0f};
-};
 
 enum class CameraType : uint32_t
 {

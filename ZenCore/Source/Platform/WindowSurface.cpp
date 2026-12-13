@@ -1,5 +1,5 @@
 #include "Platform/WindowBackend.h"
-#include "Graphics/RenderCore/V2/RenderConfig.h"
+#include "Graphics/RenderCore/RenderConfig.h"
 #include "ZenRHI/Vulkan/VulkanSurface.h"
 #include "Utils/Errors.h"
 #if defined(ZEN_WINDOW_SDL3)

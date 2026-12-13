@@ -1,5 +1,6 @@
 #pragma once
 #include "Editor/ImGui/RenderGraphView.h"
+#include "Editor/ImGui/FeatureGraphView.h"
 #include "Editor/Services/EditorController.h"
 #include "ImGui/UIContext.h"
 #include "ImGui/ImGuiRenderer.h"
@@ -30,6 +31,7 @@ public:
 
 private:
     friend struct RenderGraphWindowTestAccess;
+    void                                  DrawGraphs();
     void                                  CompleteFrame(rc::RenderFrameResult result);
     void                                  OnInput(const platform::InputEvent& event);
     void                                  OnResize(uint32_t width, uint32_t height);
@@ -40,6 +42,13 @@ private:
     UniquePtr<ui::ImGuiRenderer>          m_renderer;
     RenderGraphCaptureState               m_capture;
     RenderGraphView                       m_view;
+    FeatureGraphView                      m_features;
+    bool                                  m_editing{false};
+    bool                                  m_pickingAsset{false};
+    uint64_t                              m_pipelineRevision{0};
+    std::string                           m_camera;
+    std::string                           m_captureSettings;
+    std::chrono::steady_clock::time_point m_nextPoll;
     std::chrono::steady_clock::time_point m_previous;
     uint64_t                              m_changeSerial{0};
     uint32_t                              m_settleFrames{3};

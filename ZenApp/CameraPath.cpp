@@ -1,4 +1,4 @@
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "CameraPath.h"
 #include "RuntimeJson.h"
 #include <cmath>

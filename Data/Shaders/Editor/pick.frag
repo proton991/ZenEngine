@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "../Common/material_surface.glsl"
+#include "Common/material_surface.glsl"
 layout(location = 0) out uint outId;
 layout(std140, set = 1, binding = 2) readonly buffer MaterialBuffer
 {

@@ -1,6 +1,6 @@
 #include "Utils/Errors.h"
 #include "UI/UIRenderer.h"
-#include "Graphics/RenderCore/V2/ShaderProgram.h"
+#include "ZenRender/Runtime/ShaderProgram.h"
 #include <algorithm>
 #include <cstddef>
 
@@ -75,7 +75,7 @@ UIRenderer::UIRenderer(rc::RenderDevice& device) : m_device(device) {}
 
 bool UIRenderer::Init()
 {
-    rc::ShaderProgramManager& programs = rc::ShaderProgramManager::GetInstance();
+    rc::ShaderProgramManager& programs = m_device.GetShaderProgramManager();
 
     bool valid                         = true;
 
@@ -97,7 +97,7 @@ bool UIRenderer::Init()
 
     if (valid)
     {
-        m_frames.resize(GRenderFrameState.GetNumFramesInFlight());
+        m_frames.resize(m_device.GetFrameState().GetNumFramesInFlight());
     }
 
     return valid;
@@ -236,7 +236,7 @@ bool UIRenderer::BuildRenderGraph(rc::RenderGraph& graph, const UIRenderTarget& 
 
     if (valid && !packet.commands.empty())
     {
-        FrameBuffers& frame        = m_frames[rc::ToIndex(GRenderFrameState.GetFrameSlot())];
+        FrameBuffers& frame        = m_frames[rc::ToIndex(m_device.GetFrameState().GetFrameSlot())];
 
         const uint32_t vertexBytes = static_cast<uint32_t>(packet.vertices.size() * sizeof(UIVertex));
 

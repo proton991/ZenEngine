@@ -93,7 +93,14 @@ public:
     void Draw(RenderGraphCaptureState& state);
     bool IsAnimating() const;
     // Applied when a capture first contains a pass with this name.
-    void RequestSelection(const std::string& name);
+    void        RequestSelection(const std::string& name);
+    void        RequestFeature(std::string instance);
+    std::string TakeEditRequest();
+    void        WritePassReport(std::ostream& output, const RenderGraphCaptureState& state) const;
+    int32_t     GetSelectedPass() const
+    {
+        return m_selected;
+    }
 
     const RenderGraphNavigation& GetNavigation() const
     {
@@ -133,6 +140,9 @@ private:
     int32_t               m_selected{-1};
     std::string           m_selectedKey;
     std::string           m_requestedSelection;
+    std::string           m_highlight;
+    std::string           m_editRequest;
+    bool                  m_jumpToFeature{false};
     uint64_t              m_scene{UINT64_MAX};
     bool                  m_play{false};
     bool                  m_showCulled{false};

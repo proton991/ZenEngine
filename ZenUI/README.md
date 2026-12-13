@@ -57,12 +57,10 @@ Vulkan native handles, secondary swapchain, or direct queue submission is used.
 
 ## Frame and resource ownership
 
-Hosts using scene rendering call
-`RenderDevice::InitializeRendererServer()` once during setup, after device
-initialization and shader registration. A native viewport alone does not enable
-scene rendering. `GetRendererServer()` only retrieves the borrowed instance;
-`RenderDevice::Destroy()` owns its teardown. The neutral UI renderer can operate
-without a renderer server.
+Hosts using scene rendering own a `RendererServer` and construct it after device
+initialization and shader registration. `device.GetRendererServer()` borrows that
+instance. Release the server before the device. A neutral UI renderer needs only
+the device and can operate without a scene server.
 
 The application polls events, starts/builds/finalizes UI on the window thread,
 resolves input capture, applies settings before scene snapshot construction, and

@@ -1,5 +1,6 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/SceneData.h"
+#include "ZenRender/Scene/Math.h"
 #include "AssetLib/MaterialAsset.h"
 #include "Texture.h"
 #include <bit>
@@ -10,17 +11,6 @@ using TextureTransform       = asset::TextureTransform;
 using MaterialFeatureTexture = asset::MaterialFeatureTexture;
 using MaterialTextureBinding = asset::MaterialTextureBindingT<Texture*>;
 using MaterialFeatures       = asset::MaterialFeaturesT<Texture*>;
-
-struct TextureTransformData
-{
-    Vec4 row0{1, 0, 0, 0};
-    // row1.w stores the runtime page-size code; xyz retain the authored affine row.
-    Vec4 row1{0, 1, 0, 0};
-    // Integer texel rectangle, separate from the authored UV transform. Zero means the full image.
-    glm::uvec4 atlasRegion{0};
-
-    bool operator==(const TextureTransformData&) const = default;
-};
 
 inline float GetAtlasPageSizeCode(const Texture* texture)
 {
@@ -46,10 +36,4 @@ inline TextureTransformData PublishTextureTransform(const TextureTransform& tran
 }
 
 // Vec4 fields deliberately match the std140 GPU representation.
-struct MaterialTextureData
-{
-    Vec4                 properties{-1.0f, 0.0f, 1.0f, 0.0f};
-    TextureTransformData transform;
-};
-
 } // namespace zen::sg

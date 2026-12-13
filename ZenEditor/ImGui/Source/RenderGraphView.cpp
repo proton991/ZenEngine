@@ -1,7 +1,9 @@
 #include "Editor/ImGui/RenderGraphView.h"
 #include "Editor/ImGui/EditorTheme.h"
+#include "Editor/Model/FeatureGraphDocument.h"
 #include "RenderGraphDrawing.h"
 #include <filesystem>
+#include <iomanip>
 #include <iterator>
 #include <spdlog/fmt/fmt.h>
 
@@ -196,6 +198,62 @@ bool RenderGraphView::IsAnimating() const
 void RenderGraphView::RequestSelection(const std::string& name)
 {
     m_requestedSelection = name;
+    m_jumpToFeature      = false;
+    m_highlight.clear();
+}
+
+void RenderGraphView::RequestFeature(std::string instance)
+{
+    m_requestedSelection.clear();
+    m_search.Clear();
+    m_highlight     = std::move(instance);
+    m_jumpToFeature = !m_highlight.empty();
+}
+
+std::string RenderGraphView::TakeEditRequest()
+{
+    return std::exchange(m_editRequest, {});
+}
+
+void RenderGraphView::WritePassReport(std::ostream& output, const RenderGraphCaptureState& state) const
+{
+    const rc::RDGDebugSnapshot& snapshot = state.GetSnapshot();
+    output << "scene " << std::quoted(state.GetCapturedSource().path) << " frame " << snapshot.frame << " algorithm "
+           << std::quoted(state.GetAlgorithm()) << " fallback " << std::quoted(state.GetFallback()) << '\n'
+           << "showCulled " << m_showCulled << " hideHost " << m_hideHost << " search " << std::quoted(m_search.InputBuf)
+           << '\n';
+    size_t displayed = 0;
+    output << "# pass id displayed live order view feature name label\n";
+    for (const rc::RDGDebugPass& pass : snapshot.passes)
+    {
+        const bool visible  = pass.id >= 0 && size_t(pass.id) < m_layout.positions.size() && m_layout.positions[pass.id].x >= 0;
+        displayed          += visible;
+        output << "pass " << pass.id << ' ' << visible << ' ' << pass.live << ' ' << pass.order << ' ' << pass.view << ' '
+               << std::quoted(pass.featureInstance) << ' ' << std::quoted(pass.name) << ' ' << std::quoted(pass.instanceLabel)
+               << '\n';
+        for (const rc::RDGVersionAccess& access : pass.versions)
+        {
+            output << (access.writes ? "write " : "read ") << pass.id << ' ' << int32_t(access.resourceId) << ' '
+                   << access.version << '\n';
+        }
+    }
+    output << "displayed " << displayed << " total " << snapshot.passes.size() << '\n';
+    for (const rc::RDGDebugResource& resource : snapshot.resources)
+    {
+        output << "resource " << resource.id << ' ' << std::quoted(resource.name) << '\n';
+    }
+    output << "# version index resource number previous\n";
+    for (size_t index = 0; index < snapshot.versions.size(); ++index)
+    {
+        const rc::RDGDebugVersion& version = snapshot.versions[index];
+        output << "version " << index << ' ' << version.resource << ' ' << version.number << ' ' << version.previous << '\n';
+    }
+    output << "# edge source destination resource version reason\n";
+    for (const rc::RDGDependency& edge : snapshot.dependencies)
+    {
+        output << "edge " << int32_t(edge.source) << ' ' << int32_t(edge.destination) << ' ' << int32_t(edge.resourceId) << ' '
+               << edge.version << ' ' << std::quoted(ReasonName(edge.reason)) << '\n';
+    }
 }
 
 bool RenderGraphView::DependencyRow(const std::string& name, const char* reason, ImU32 reasonColor, bool input, bool enabled)
@@ -239,6 +297,10 @@ bool RenderGraphView::DependencyRow(const std::string& name, const char* reason,
 
 void RenderGraphView::SelectPass(int32_t id)
 {
+    if (!m_jumpToFeature)
+    {
+        m_highlight.clear();
+    }
     m_selected    = id;
     m_selectedKey = id >= 0 ? m_layout.keys[id] : std::string{};
 }
@@ -250,7 +312,7 @@ bool RenderGraphView::MatchesSearch(const rc::RDGDebugPass& pass) const
     {
         // Apply exclusions to both fields in a single filter evaluation.
         fmt::memory_buffer text;
-        fmt::format_to(std::back_inserter(text), "{} {}", pass.name, pass.instanceLabel);
+        fmt::format_to(std::back_inserter(text), "{} {} {}", pass.name, pass.instanceLabel, pass.featureInstance);
         text.push_back('\0');
         matches = m_search.PassFilter(text.data());
     }
@@ -320,6 +382,8 @@ void RenderGraphView::DrawToolbar(RenderGraphCaptureState& state)
     ImGui::SetNextItemWidth(std::clamp(width * 0.17f, 80 * scale, 190 * scale));
     if (ImGui::InputTextWithHint("##FindPass", "Pass or feature", m_search.InputBuf, sizeof(m_search.InputBuf)))
     {
+        m_highlight.clear();
+        m_jumpToFeature = false;
         m_search.Build();
         if (m_search.IsActive())
         {
@@ -445,6 +509,37 @@ void RenderGraphView::Draw(RenderGraphCaptureState& state)
                 m_navigation.Offset(ImVec2((previous.x - current.x) * zoom, (previous.y - current.y) * zoom));
             }
         }
+        if (m_jumpToFeature)
+        {
+            int32_t first  = -1;
+            bool    reveal = false;
+            for (const rc::RDGDebugPass& pass : snapshot.passes)
+            {
+                if (MatchesFeature(pass.featureInstance, m_highlight))
+                {
+                    if (first < 0 || (pass.live && !snapshot.passes[first].live))
+                    {
+                        first = pass.id;
+                    }
+                    if (m_layout.positions[pass.id].x < 0)
+                    {
+                        m_showCulled |= !pass.live;
+                        m_hideHost   &= !IsRenderGraphHostPass(pass.name);
+                        reveal        = true;
+                    }
+                }
+            }
+            if (reveal)
+            {
+                m_layoutChanged |= m_layout.Update(snapshot, m_showCulled, false, m_hideHost);
+            }
+            if (first >= 0)
+            {
+                SelectPass(first);
+                m_focusSelection = true;
+                m_jumpToFeature  = false;
+            }
+        }
         if (!m_requestedSelection.empty())
         {
             for (const rc::RDGDebugPass& pass : snapshot.passes)
@@ -459,6 +554,16 @@ void RenderGraphView::Draw(RenderGraphCaptureState& state)
         }
     }
     DrawToolbar(state);
+    if (!m_highlight.empty())
+    {
+        ImGui::TextColored(GetEditorPalette().brand, "Feature  %s", m_highlight.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear highlight"))
+        {
+            m_highlight.clear();
+            m_jumpToFeature = false;
+        }
+    }
     if (state.IsAwaitingApply())
     {
         ImGui::TextColored(GetEditorPalette().warning, "Pending Apply changes are not included.");
@@ -522,7 +627,16 @@ void RenderGraphView::DrawInspector(const rc::RDGDebugSnapshot& snapshot)
         const rc::RDGDebugPass& pass = snapshot.passes[m_selected];
         const uint32_t          lane = m_layout.passLanes[pass.id];
         ImGui::TextWrapped("%s", pass.name.c_str());
-        if (!pass.instanceLabel.empty())
+        if (!pass.featureInstance.empty())
+        {
+            ImGui::TextWrapped("Feature  %s   /   View %llu", pass.featureInstance.c_str(),
+                               static_cast<unsigned long long>(pass.view));
+            if (ImGui::Button("Edit feature"))
+            {
+                m_editRequest = pass.featureInstance;
+            }
+        }
+        if (!pass.instanceLabel.empty() && pass.instanceLabel != pass.featureInstance)
         {
             ImGui::TextWrapped("Instance  %s", pass.instanceLabel.c_str());
         }

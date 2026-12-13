@@ -1,19 +1,13 @@
 #pragma once
+#include "ZenRender/Scene/SceneData.h"
 #include "AssetLib/AssetId.h"
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include <limits>
 #include <array>
 #include <string>
 
 namespace zen::asset
 {
-enum class AlphaMode
-{
-    Opaque,
-    Mask,
-    Blend
-};
-
 struct TextureTransform
 {
     Vec4  row0{1, 0, 0, 0};
@@ -33,28 +27,6 @@ template <class TextureReference> struct MaterialTextureBindingT
     float            scale{1.0f};
 
     bool operator==(const MaterialTextureBindingT&) const = default;
-};
-
-enum class MaterialFeatureTexture : uint32_t
-{
-    Specular,
-    SpecularColor,
-    Diffuse,
-    SpecularGlossiness,
-    Clearcoat,
-    ClearcoatRoughness,
-    ClearcoatNormal,
-    SheenColor,
-    SheenRoughness,
-    Transmission,
-    Thickness,
-    Iridescence,
-    IridescenceThickness,
-    Anisotropy,
-    DiffuseTransmission,
-    DiffuseTransmissionColor,
-    Retroreflection,
-    Count
 };
 
 struct MaterialFeatureFactors

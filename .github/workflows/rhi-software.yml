@@ -47,7 +47,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build/rhi-ci --target ZenRHICoreTests ZenRHIVulkanTests ZenRHIVulkanIntegrationTests -j 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tools/verify_rhi_production.py --rhi-build-dir build/rhi-ci --output build/software-results/rhi --software-driver
+          python Tools/verify_rhi_production.py --rhi-build-dir build/rhi-ci --output build/software-results/rhi --software-driver
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Relocate the SDK and build the standalone examples
         shell: pwsh
@@ -68,13 +68,13 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build/rhi-asan -j 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tools/verify_rhi_production.py --rhi-build-dir build/rhi-asan --output build/software-results/asan --software-driver
+          python Tools/verify_rhi_production.py --rhi-build-dir build/rhi-asan --output build/software-results/asan --software-driver
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake -S ZenRHI -B build/rhi-asan -DZENRHI_BUILD_REFLECTION_FUZZER=ON
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build/rhi-asan --target ZenRHIReflectionFuzzer -j 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          build/rhi-asan/tests/ZenRHIReflectionFuzzer.exe -max_total_time=120 -max_len=65536 build/rhi-asan/tests/shaders
+          build/rhi-asan/Tests/ZenRHIReflectionFuzzer.exe -max_total_time=120 -max_len=65536 build/rhi-asan/Tests/shaders
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build and test hardware-independent suites
         shell: pwsh
@@ -83,7 +83,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Engine configure failed' }
           cmake --build --preset x64-windows-msvc-release --target CommonTest RenderCoreTest VulkanRHITest ZenAssetEngineTests -j 2
           if ($LASTEXITCODE -ne 0) { throw 'Engine build failed' }
-          python tools/verify_rhi_production.py --build-dir build/x64-windows-msvc-release --output build/software-results/engine --unit-only
+          python Tools/verify_rhi_production.py --build-dir build/x64-windows-msvc-release --output build/software-results/engine --unit-only
           if ($LASTEXITCODE -ne 0) { throw 'Engine tests failed' }
           ctest --test-dir build/x64-windows-msvc-release --output-on-failure -R "^ZenAssetEngineTests$"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

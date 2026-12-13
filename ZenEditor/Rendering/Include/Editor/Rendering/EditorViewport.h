@@ -1,10 +1,10 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "Editor/Model/EditorSelection.h"
 #include "Editor/Model/EditorEnvironment.h"
-#include "Graphics/RenderCore/V2/SceneRendering.h"
-#include "Graphics/RenderCore/V2/ScenePresentation.h"
-#include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
+#include "Graphics/RenderCore/SceneRendering.h"
+#include "Graphics/RenderCore/ScenePresentation.h"
+#include "ZenRender/Renderer/RendererServer.h"
 #include "ZenRender/RDG/RDGMetrics.h"
 
 namespace zen::editor
@@ -135,29 +135,29 @@ private:
 
     void CreatePreviews();
 
-    rc::RenderDevice&              m_device;
-    bool                           m_gpuTimingsEnabled{false};
-    rc::RDGMetricsOptions          m_previousMetricsOptions;
-    HeapVector<rc::RDGNodeMetrics> m_giPassTimings;
-    const EditorScene&             m_editorScene;
-    const EditorSelection&         m_selection;
-    EditorCamera&                  m_camera;
-    rc::SceneRendering             m_sceneRendering;
-    rc::SceneRenderTarget          m_target;
-    HeapVector<RHIBuffer*>         m_boundsBuffers;
-    RHISampler*                    m_pickSampler{nullptr};
-    RHISampler*                    m_materialSampler{nullptr};
-    RHISampler*                    m_imageSampler{nullptr};
-    RHIBuffer*                     m_pickOutput{nullptr};
-    RHIBuffer*                     m_pickReadback{nullptr};
-    bool                           m_pickRequested{false};
-    bool                           m_pickRecorded{false};
-    bool                           m_pickInFlight{false};
-    Vec2                           m_pickPosition{0.0f};
-    PickStamp                      m_requestedStamp;
-    PickStamp                      m_recordedStamp;
-    rc::ResourceRetirement         m_pickRetirement;
-    HeapVector<NodeId>             m_pickNodes;
+    rc::RenderDevice&                           m_device;
+    bool                                        m_gpuTimingsEnabled{false};
+    rc::RDGMetricsOptions                       m_previousMetricsOptions;
+    HeapVector<rc::RDGNodeMetrics>              m_giPassTimings;
+    const EditorScene&                          m_editorScene;
+    const EditorSelection&                      m_selection;
+    EditorCamera&                               m_camera;
+    rc::SceneRendering                          m_sceneRendering;
+    rc::SceneRenderTarget                       m_target;
+    HeapVector<RHIBuffer*>                      m_boundsBuffers;
+    RHISampler*                                 m_pickSampler{nullptr};
+    RHISampler*                                 m_materialSampler{nullptr};
+    RHISampler*                                 m_imageSampler{nullptr};
+    RHIBuffer*                                  m_pickOutput{nullptr};
+    RHIBuffer*                                  m_pickReadback{nullptr};
+    bool                                        m_pickRequested{false};
+    bool                                        m_pickRecorded{false};
+    bool                                        m_pickInFlight{false};
+    Vec2                                        m_pickPosition{0.0f};
+    PickStamp                                   m_requestedStamp;
+    PickStamp                                   m_recordedStamp;
+    rc::ResourceRetirement                      m_pickRetirement;
+    HeapVector<NodeId>                          m_pickNodes;
     HashMap<const sg::Texture*, TexturePreview> m_pendingPreviews;
     HeapVector<RHITexture*>        m_previews;
     uint64_t                       m_previewGeneration{0};

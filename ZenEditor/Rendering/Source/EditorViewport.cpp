@@ -1,11 +1,11 @@
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "Editor/Rendering/EditorViewport.h"
-#include "Graphics/RenderCore/V2/ScenePresentation.h"
+#include "Graphics/RenderCore/ScenePresentation.h"
 #include "EditorShaders.h"
-#include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
-#include "Graphics/RenderCore/V2/Renderer/RendererUtils.h"
-#include "Graphics/RenderCore/V2/Renderer/DeferredLightingRenderer.h"
-#include "Graphics/RenderCore/V2/ShaderProgram.h"
+#include "ZenRender/Renderer/RendererServer.h"
+#include "ZenRender/Features/RendererUtils.h"
+#include "ZenRender/Features/DeferredLightingRenderer.h"
+#include "ZenRender/Runtime/ShaderProgram.h"
 #include "Platform/ConfigLoader.h"
 #include "Utils/Errors.h"
 #include <algorithm>
@@ -109,7 +109,7 @@ bool EditorViewport::Init()
 
         m_imageSampler                    = m_device.CreateSampler(sampler);
 
-        m_boundsBuffers.resize(GRenderFrameState.GetNumFramesInFlight());
+        m_boundsBuffers.resize(m_device.GetFrameState().GetNumFramesInFlight());
 
         info.size         = sizeof(Vec3) * 24;
 
@@ -239,7 +239,7 @@ void EditorViewport::CreatePreviews()
 
         if (source != nullptr)
         {
-            RHITexture* texture = nullptr;
+            RHITexture* texture                                                  = nullptr;
 
             const HashMap<const sg::Texture*, TexturePreview>::iterator prepared = m_pendingPreviews.find(source);
             if (prepared != m_pendingPreviews.end())
@@ -577,7 +577,7 @@ void EditorViewport::BuildBounds(rc::RenderGraph& graph)
             }
         }
 
-        RHIBuffer* buffer = m_boundsBuffers[rc::ToIndex(GRenderFrameState.GetFrameSlot())];
+        RHIBuffer* buffer = m_boundsBuffers[rc::ToIndex(m_device.GetFrameState().GetFrameSlot())];
 
         m_device.UpdateBuffer(buffer, sizeof(vertices), reinterpret_cast<const uint8_t*>(vertices));
 

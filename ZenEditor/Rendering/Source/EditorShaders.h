@@ -1,6 +1,6 @@
 #pragma once
 // Shader registration shared by the editor's render services. Private to ZenEditorRender.
-#include "Graphics/RenderCore/V2/RenderDevice.h"
+#include "ZenRender/Runtime/RenderDevice.h"
 
 namespace zen::editor
 {

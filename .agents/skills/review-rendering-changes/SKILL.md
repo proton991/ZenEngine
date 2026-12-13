@@ -38,12 +38,12 @@ Never treat an assumption as a fact. Base findings and refinements on inspected 
 
 For ZenEngine, use these as search starting points, and verify that they still describe the checkout:
 
-- `ZenCore/Include/Graphics/RenderCore/V2` and its source implementation: rendering policy, render-graph work, frame/resource management.
-- Consult `ZenRHI/include/ZenRHI` for the public API and its binding and lifetime contracts.
-- Inspect `ZenRHI/src/Vulkan` for Vulkan implementation details.
-- Find containers and utilities under `ZenFoundation/include/ZenFoundation`. Library tests live with each library. Cross-component tests live in `tests/integration`. The remaining single-component suites live in `ZenTest`.
+- Check `ZenCore/Include/Graphics/RenderCore` and `ZenCore/Source/Graphics/RenderCore` for engine policy and adapters. Under `ZenRender/Source` and `ZenRender/Include/ZenRender`, check `Renderer` for composition, `Scene` for scene data, `Features` for pass declarations, `Runtime` for frame services, `RDG` for scheduling and `Pipeline` for GPU pipeline caching. GI stages live in `Features/GI` and shared C++ and shader definitions in `Features/Shared`.
+- Consult `ZenRHI/Include/ZenRHI` for the public API and its binding and lifetime contracts.
+- Inspect `ZenRHI/Source/Vulkan` for Vulkan implementation details.
+- Find containers and utilities under `ZenFoundation/Include/ZenFoundation`. Library tests live with each library. Cross-component tests live in `tests/integration`. The remaining single-component suites live in `ZenTest`.
 
-Do not assume V2 or a particular path is active merely because it exists. Do not copy today's implementation details into universal rules.
+Do not assume a particular path is active merely because it exists. Do not copy today's implementation details into universal rules.
 
 ### Rendering concerns, when affected
 
@@ -86,7 +86,7 @@ Do not copy a rule violation simply because adjacent legacy code uses it. Keep c
 
 - Select checks from the affected contracts and repository setup. Build the affected targets and run relevant existing tests where available. Add or adjust a regression test when it demonstrates a meaningful behavior or invariant; do not add tests that merely mirror code structure or cover a cosmetic edit.
 - For GPU behavior, use the relevant sample/integration test, validation output, capture, or focused probe when needed. A successful build or CPU unit test does not prove device-side synchronization, rendered output, or performance. Inspect the right evidence for the claim.
-- Format changed C++ and GLSL with the repository configuration (`tools/format_active.py`) and inspect the final diff for unintended churn, style violations, and broken callers. Distinguish your refinements from the user's starting changes.
+- Format changed C++ and GLSL with the repository configuration (`Tools/format_active.py`) and inspect the final diff for unintended churn, style violations, and broken callers. Distinguish your refinements from the user's starting changes.
 - State which checks actually ran and what they establish. If a device, toolchain, fixture, or other dependency is unavailable, report that limit; never describe an unrun check as passed.
 - Stop when the scoped findings are addressed and relevant checks pass, or when the remaining evidence gap is clearly identified. Repeat checks only after relevant edits, failures, or new evidence; do not keep refactoring to fill time.
 

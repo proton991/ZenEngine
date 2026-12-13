@@ -1,9 +1,12 @@
+#include "Graphics/RenderCore/RenderCoreDefs.h"
 #include "Utils/Errors.h"
 #include "RenderGraphWindow.h"
 #include "Editor/ImGui/EditorTheme.h"
-#include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
-#include "Graphics/RenderCore/V2/ScenePresentation.h"
+#include "Editor/Model/EditorText.h"
+#include "ZenRender/Renderer/RendererServer.h"
+#include "Graphics/RenderCore/ScenePresentation.h"
 #include <algorithm>
+#include <fstream>
 
 namespace zen::editor
 {
@@ -30,6 +33,10 @@ bool RenderGraphWindow::Open()
         if (valid)
         {
             ApplyEditorTheme(uiScale);
+            if (m_features.document.graph.registry.Types().empty())
+            {
+                m_features.document.New();
+            }
             m_view.InitFonts(uiScale);
             m_renderer = MakeUnique<ui::ImGuiRenderer>(m_device);
             valid      = m_renderer->Init(m_ui.GetFonts());
@@ -81,11 +88,14 @@ void RenderGraphWindow::Destroy()
         m_present = nullptr;
     }
     m_window.Reset();
-    m_capture      = {};
-    m_view         = {};
-    m_settleFrames = 3;
-    m_declines     = 0;
-    m_changeSerial = 0;
+    m_capture                            = {};
+    m_view                               = {};
+    m_pickingAsset                       = false;
+    m_features.document.watch            = false;
+    m_features.document.previewRequested = false;
+    m_settleFrames                       = 3;
+    m_declines                           = 0;
+    m_changeSerial                       = 0;
     m_capturePath.clear();
     m_captureSucceeded = false;
 }
@@ -95,6 +105,55 @@ void RenderGraphWindow::Update()
     if (m_window && m_window->ShouldClose())
     {
         Destroy();
+    }
+    if (m_window)
+    {
+        // EditorApplication calls Update after polling submissions and before
+        // either scene or presentation recording. Drawing only queues a request.
+        FeatureGraphDocument& document = m_features.document;
+        std::string           path;
+        if (m_pickingAsset && m_window->TakeFileDialogResult(path))
+        {
+            m_pickingAsset = false;
+            if (!path.empty())
+            {
+                document.file  = std::move(path);
+                document.watch = false;
+                if (document.dirty)
+                {
+                    document.status = "Asset selected. Load to replace your unsaved draft.";
+                }
+                else
+                {
+                    document.Load();
+                }
+            }
+            m_settleFrames = 3;
+        }
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        if (document.watch && now >= m_nextPoll)
+        {
+            m_nextPoll = now + std::chrono::milliseconds(500);
+            if (document.PollReload())
+            {
+                m_settleFrames = 3;
+            }
+        }
+        if (document.previewRequested)
+        {
+            rc::RenderDiagnostic diagnostic;
+            const bool           installed = m_device.GetRendererServer()->ConfigureScenePipeline(document.graph, diagnostic);
+            document.PreviewResult(installed, std::move(diagnostic));
+            if (installed)
+            {
+                ++m_pipelineRevision;
+                if (!m_capture.IsFrozen())
+                {
+                    m_capture.Refresh();
+                }
+            }
+            m_settleFrames = 3;
+        }
     }
 }
 
@@ -110,6 +169,19 @@ rc::RDGDebugSnapshot* RenderGraphWindow::PrepareCapture(EditorController& editor
     if (IsVisible())
     {
         result = m_capture.RequestCapture();
+        if (result != nullptr && !editor.GetPlaySession().IsActive())
+        {
+            const sg::Camera&     camera = editor.GetCamera().GetCamera();
+            const Vec3            eye    = camera.GetPos();
+            const Vec2            angles = camera.GetViewAngles();
+            const rc::RenderView& view   = editor.GetViewport().GetRenderView();
+            m_camera = fmt::format("extent {} {} eye {} {} {} angles {} {} verticalFov {}\n", view.width, view.height, eye.x,
+                                   eye.y, eye.z, angles.x, angles.y, camera.GetParameters().verticalFov);
+        }
+        else
+        {
+            m_camera.clear();
+        }
     }
     return result;
 }
@@ -122,7 +194,7 @@ void RenderGraphWindow::SynchronizeCapture(EditorController& editor, bool sceneV
         const bool                     playing   = play.IsActive();
         const EditorRenderingState&    rendering = editor.GetRenderingState();
         const RenderGraphCaptureSource source{playing, editor.GetScene().GetGeneration(), rendering.GetAppliedRevision(),
-                                              rendering.GetApplied().scenePath};
+                                              rendering.GetApplied().scenePath, m_pipelineRevision};
         std::string                    unavailable;
         if (!editor.GetViewport().HasScene())
         {
@@ -150,6 +222,20 @@ void RenderGraphWindow::CompleteCapture(bool submitted)
     const std::string algorithm = fmt::format("{} -> {}", status.requested == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR",
                                               status.effective == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR");
     m_capture.CompleteCapture(submitted, m_device.GetCurrentFrameRDG()->GetResult().message, algorithm, status.fallbackReason);
+    if (submitted && m_capture.GetError().empty())
+    {
+        const rc::RendererServer&  server   = *m_device.GetRendererServer();
+        rc::VoxelGIRuntimeSettings settings = server.GetEffectiveVoxelGISettings();
+        m_captureSettings =
+            m_camera
+            + fmt::format("debug {} method {} tracing {} preset {}\n", uint32_t(server.GetDebugSelection().output),
+                          rc::GetGIMethodName(rc::GetGIMethod(settings.cone)),
+                          rc::GetGITracingName(rc::GetGITracing(settings.cone)),
+                          rc::GetVoxelGIPresetName(rc::GetVoxelGIPreset(settings)));
+        // Always emit the resolved configuration, even for the automatic preset.
+        settings.optimal   = false;
+        m_captureSettings += rc::FormatGIConfig(settings, status.effective == rc::RenderAlgorithm::eVoxelGI);
+    }
 }
 
 void RenderGraphWindow::OnInput(const platform::InputEvent&)
@@ -208,13 +294,13 @@ void RenderGraphWindow::Draw()
             ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
             ImGui::Begin("Render Graph", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-            m_view.Draw(m_capture);
+            DrawGraphs();
             ImGui::End();
             if (ImGui::IsAnyItemActive())
             {
                 m_settleFrames = 3;
             }
-            else if (m_view.IsAnimating())
+            else if (!m_editing && m_view.IsAnimating())
             {
                 m_settleFrames = std::max(m_settleFrames, 1u);
             }
@@ -228,6 +314,59 @@ void RenderGraphWindow::Draw()
     }
 }
 
+void RenderGraphWindow::DrawGraphs()
+{
+    if (ImGui::RadioButton("RDG passes", !m_editing))
+    {
+        m_editing = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Feature graph", m_editing))
+    {
+        m_editing = true;
+    }
+    if (m_editing && platform::NativeWindow::SupportsFileDialogs())
+    {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(m_pickingAsset);
+        if (ImGui::Button("Browse..."))
+        {
+            const std::filesystem::path file = std::filesystem::u8path(m_features.document.file);
+            m_pickingAsset = m_window->ShowOpenFileDialog({"Feature graphs", "zenpipeline"}, PathToUtf8(file.parent_path()));
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::Separator();
+    if (m_editing)
+    {
+        if (m_capture.IsStale())
+        {
+            ImGui::TextColored(GetEditorPalette().warning, "Pass links refer to an earlier capture.");
+        }
+        const std::string instance = m_features.Draw(m_capture.GetSnapshot());
+        if (!instance.empty())
+        {
+            m_view.RequestFeature(instance);
+            m_editing      = false;
+            m_settleFrames = 3;
+        }
+    }
+    else
+    {
+        m_view.Draw(m_capture);
+        const std::string instance = m_view.TakeEditRequest();
+        if (!instance.empty())
+        {
+            m_editing      = true;
+            m_settleFrames = 3;
+            if (!m_features.document.Select(instance))
+            {
+                m_features.document.status = "Captured instance missing from draft: " + instance;
+            }
+        }
+    }
+}
+
 void RenderGraphWindow::CompleteFrame(rc::RenderFrameResult result)
 {
     // A declined frame has no presented image. Keep the request through NextFrame
@@ -235,6 +374,14 @@ void RenderGraphWindow::CompleteFrame(rc::RenderFrameResult result)
     if (!m_capturePath.empty() && result == rc::RenderFrameResult::eSubmitted)
     {
         m_captureSucceeded = rc::CaptureSceneFrame(m_device, m_present->GetColorBackBuffer(), m_capturePath);
+        if (m_captureSucceeded && m_capture.GetSnapshot().accepted && !m_editing)
+        {
+            std::ofstream report(std::filesystem::u8path(m_capturePath + ".passes.txt"));
+            report << m_captureSettings << '\n';
+            m_view.WritePassReport(report, m_capture);
+            report.close();
+            m_captureSucceeded = bool(report);
+        }
         m_capturePath.clear();
     }
     m_device.NextFrame();

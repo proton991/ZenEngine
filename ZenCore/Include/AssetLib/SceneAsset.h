@@ -1,9 +1,9 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "AssetLib/ImageAsset.h"
 #include "AssetLib/MaterialAsset.h"
 #include "AssetLib/SceneData.h"
-#include "Math/AABB.h"
+#include "ZenRender/Scene/AABB.h"
 
 namespace zen::asset
 {

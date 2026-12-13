@@ -1,4 +1,5 @@
 #include "Editor/ImGui/RenderGraphView.h"
+#include "Editor/Model/FeatureGraphDocument.h"
 #include "Editor/ImGui/EditorTheme.h"
 #include "RenderGraphDrawing.h"
 #include <spdlog/fmt/fmt.h>
@@ -572,7 +573,9 @@ void RenderGraphView::DrawCanvas(const rc::RDGDebugSnapshot& snapshot)
                 a, ImVec2(a.x + RenderGraphStyle::NodeWidth * scale, a.y + RenderGraphStyle::NodeHeight * scale)};
             if (bounds.Overlaps({origin, maximum}))
             {
-                const bool  emphasized = m_focus >= 0 ? m_focusNodes[pass.id] : MatchesSearch(pass);
+                const bool  emphasized = !m_highlight.empty() ? MatchesFeature(pass.featureInstance, m_highlight)
+                                       : m_focus >= 0         ? m_focusNodes[pass.id]
+                                                              : MatchesSearch(pass);
                 const float alpha      = emphasized ? 1 : RenderGraphStyle::DimAlpha;
                 DrawNode(pass, a, scale, alpha);
             }

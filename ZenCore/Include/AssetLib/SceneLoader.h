@@ -1,5 +1,5 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "AssetLib/Types.h"
 #include "AssetLib/SceneImporter.h"
 #include "SceneGraph/Scene.h"

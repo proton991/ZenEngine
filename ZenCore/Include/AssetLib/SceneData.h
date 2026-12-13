@@ -1,5 +1,6 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/SceneData.h"
+#include "ZenRender/Scene/Math.h"
 #include "AssetLib/AnimationTarget.h"
 #include "AssetLib/Types.h"
 #include "ZenFoundation/Utils/SharedPtr.h"
@@ -10,13 +11,6 @@
 namespace zen::asset
 {
 using VertexTextureCoordinates = SmallVector<Vec2, 2>;
-
-enum class MeshTopology
-{
-    Points,
-    Lines,
-    Triangles
-};
 
 struct CameraParameters
 {

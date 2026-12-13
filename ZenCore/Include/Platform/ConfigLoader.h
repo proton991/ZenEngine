@@ -6,17 +6,14 @@
 #include <cmath>
 #include <sstream>
 #include <optional>
-#include "Math/Math.h"
+#include "ZenRender/RDG/RDGAsyncCompute.h"
+#include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "ZenFoundation/Templates/HashMap.h"
 
 namespace zen::platform
 {
-enum class AsyncComputeMode
-{
-    eDisabled,
-    eAuto
-};
+using AsyncComputeMode = rc::AsyncComputeMode;
 
 class ConfigLoader
 {

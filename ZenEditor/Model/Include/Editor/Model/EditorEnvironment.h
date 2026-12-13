@@ -1,6 +1,6 @@
 #pragma once
 #include "ZenFoundation/Templates/HeapVector.h"
-#include "Graphics/RenderCore/V2/RenderingSettings.h"
+#include "Graphics/RenderCore/RenderingSettings.h"
 #include <string>
 
 namespace zen::editor

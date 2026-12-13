@@ -1,6 +1,6 @@
 #pragma once
 #include "Component.h"
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 
 namespace zen::sg
 {

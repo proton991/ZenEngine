@@ -33,7 +33,9 @@ uint64_t Fingerprint(const rc::RDGDebugSnapshot& snapshot, bool culled, bool hid
         HashValue(hash, pass.order);
         HashValue(hash, uint64_t(pass.queue));
         HashValue(hash, pass.group);
-        for (std::string_view text : {std::string_view(pass.instanceLabel), std::string_view(pass.name)})
+        HashValue(hash, pass.view);
+        for (std::string_view text :
+             {std::string_view(pass.featureInstance), std::string_view(pass.instanceLabel), std::string_view(pass.name)})
         {
             HashValue(hash, text.size());
             for (unsigned char c : text)
@@ -614,7 +616,8 @@ bool RenderGraphLayout::Update(const rc::RDGDebugSnapshot& snapshot, bool showCu
         {
             // Count repeated names within an instance so conditional features cannot steal another pass's selection.
             const std::string name =
-                fmt::format("{}:{}:{}{}", uint32_t(pass.type), pass.instanceLabel.size(), pass.instanceLabel, pass.name);
+                fmt::format("{}:{}:{}:{}{}:{}{}", uint32_t(pass.type), pass.view, pass.featureInstance.size(),
+                            pass.featureInstance, pass.instanceLabel.size(), pass.instanceLabel, pass.name);
             keys.push_back(fmt::format("{}:{}", occurrences[name]++, name));
             passLanes.push_back(Lane(pass));
             const bool visible  = (pass.live || showCulled) && !(hideHost && IsRenderGraphHostPass(pass.name));

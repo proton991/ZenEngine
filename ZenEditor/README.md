@@ -2,13 +2,13 @@
 
 The editor supports glTF, GLB, FBX, OBJ/MTL and `.zenasset` inspection and a unified **Rendering** panel for lighting,
 GI, rendering algorithms and framebuffer diagnostics. Milestones 1–4 of the
-[rendering plan](../Doc/ZenEditorRenderingPlan.md) are implemented. Scene and asset
-authoring remain deferred. The [Run, Pause and Quit plan](../Doc/ZenEditorRunSessionPlan.md)
+[rendering plan](../Docs/ZenEditorRenderingPlan.md) are implemented. Scene and asset
+authoring remain deferred. The [Run, Pause and Quit plan](../Docs/ZenEditorRunSessionPlan.md)
 supersedes milestone 4's original player proposal. Run moves the current scene into
 a separate play window in the editor process. Pause/Resume controls scene time and
 rendering; Quit Play returns it to the editor. Rendering preset files belong to milestone 5.
 
-![Running maximized ZenEditor](../Doc/imgs/zeneditor-sdl3.png)
+![Running maximized ZenEditor](../Docs/Imgs/zeneditor-sdl3.png)
 
 ## Preprocess models
 
@@ -37,7 +37,7 @@ option is lossy and is not required for the runtime memory improvements.
 
 Native loading now uses temporary CPU image leases and transfers static geometry
 ownership. Existing native packages need no recook. See the
-[memory measurements and limits](../Doc/ScenePreprocessingAndMemory.md).
+[memory measurements and limits](../Docs/ScenePreprocessingAndMemory.md).
 
 When GI is selected, the scene view reports **Preparing GI…**, **GI active.
 Refining lighting…**, or **GI ready** beside the FPS and frame time in the right-aligned toolbar readout
@@ -101,8 +101,8 @@ For example:
 
 ```powershell
 .\build\x64-windows-msvc-release\bin\ZenApp.exe --setup=scene.zenrender --fullscreen --width=3840 --height=2160 --backend=compute --async-compute=1 --rhi=threaded --vsync=0 --validation=0 --no-ui --gpu-markers --disable-rt
-python tools/profile_hybrid_gi.py --setup=scene.zenrender --backend=compute --output=build/nsight-zenapp-compute
-python tools/profile_hybrid_gi.py --setup=scene.zenrender --backend=hardware --output=build/nsight-zenapp-hardware
+python Tools/profile_hybrid_gi.py --setup=scene.zenrender --backend=compute --output=build/nsight-zenapp-compute
+python Tools/profile_hybrid_gi.py --setup=scene.zenrender --backend=hardware --output=build/nsight-zenapp-hardware
 ```
 
 The Nsight helper launches ZenApp directly, saves `application-command.json`, the
@@ -110,9 +110,9 @@ setup and input hashes, and rejects a fullscreen capture whose framebuffer does
 not match the requested resolution. Enable a native 3840 × 2160 display before
 using its default 4K settings. It does not edit `Data/engine.cfg`. Historical
 demo-specific profiling scripts and results are not the application profiling
-workflow; the earlier [4K report](../Doc/ComputeGI/NewSponza4KNsightProfile.md)
+workflow; the earlier [4K report](../Docs/ComputeGI/NewSponza4KNsightProfile.md)
 identifies its demo executable explicitly.
-The [ZenApp New Sponza 4K profile](../Doc/ComputeGI/ZenAppNewSponza4KNsightProfile.md)
+The [ZenApp New Sponza 4K profile](../Docs/ComputeGI/ZenAppNewSponza4KNsightProfile.md)
 records direct 4K captures for both backends and native fullscreen acceptance checks.
 
 [ZenAssetProcessor](https://github.com/proton991/ZenAssetProcessor) is a separate
@@ -192,7 +192,7 @@ publication and offers cancellation. Failure or cancellation retains the active
 scene; messages remain in Assets. A cancelled write before atomic publication
 retains the previous package. Once a complete cache has been published,
 cancellation can retain the old active scene while leaving the refreshed cache.
-See [internal scene assets and caching](../Doc/SceneAssetFormat.md) for the file
+See [internal scene assets and caching](../Docs/SceneAssetFormat.md) for the file
 contract, cache location and programmatic controls.
 Without it the shell starts empty. An import failure keeps the current scene and
 reports its error in Assets and Output, including failures of the initial asset.
@@ -221,7 +221,7 @@ no ImGui dependency. Only editor initialization enables docking.
 The implementation uses SDL3 behind `platform::NativeWindow` and the engine's
 RHI/RDG stack. The pinned SDL library is built statically; no SDL DLL deployment
 is required. Use `-DZEN_WINDOW_BACKEND=GLFW` for the migration fallback.
-See [migration status](../Doc/SDL3Migration.md) for validation and remaining macOS
+See [migration status](../Docs/SDL3Migration.md) for validation and remaining macOS
 acceptance work.
 Shader, texture and engine configuration paths use the existing engine path
 configuration and do not depend on the launch working directory.
@@ -440,12 +440,19 @@ accepted or the existing consecutive-decline limit is reached; add
 renamed copy of the executable on machines with an RTSS overlay, as the test
 runners do, or the overlay is drawn into the capture.
 
+An accepted RDG capture also writes `path.ppm.passes.txt` next to that image.
+This report uses the displayed layout, including its filters. It records the scene,
+editor camera and extent, GI settings, frame, each pass's view and owning instance,
+the resource version table and dependency edges. An empty feature path identifies
+work outside a feature. The displayed total includes visible cards beyond the
+current pan and zoom.
+
 ### Environment and skybox
 
 **Rendering → GI settings** controls the preview and the Run window. **Optimal** (the default)
 gathers screen probes at native render resolution with the world radiance cache. It traces with the
 hardware RT pipeline when available and the compute distance field otherwise. The panel shows the
-resolved method and tracing tier. Editing a configuration control switches to **Custom**. [GI configuration](../Doc/HybridGI/GIConfiguration.md)
+resolved method and tracing tier. Editing a configuration control switches to **Custom**. [GI configuration](../Docs/HybridGI/GIConfiguration.md)
 Lighting content (diffuse and specular GI, intensity, light sources, reflections, cast shadows)
 stays as set in either mode.
 
@@ -486,7 +493,7 @@ Open **Rendering → Environment** to select a skybox and image-based lighting
 texture together. The repository includes the papermill cubemap. An optional
 [starter set](../Data/Textures/Environments/README.md) of three outdoor skies and five
 indoor HDRs (studio, rooms, corridor and workshop) from Poly Haven (CC0) is not
-stored in the repository; `python tools/fetch_environments.py` downloads it.
+stored in the repository; `python Tools/fetch_environments.py` downloads it.
 **Browse** accepts a 2:1 Radiance `.hdr` panorama up to 8K or a floating-point
 RGBA16F/32F `.ktx`/`.dds` cubemap. A typed path is available when the window
 backend has no native picker. **Refresh list** discovers additional
@@ -587,12 +594,46 @@ Startup monitor scale controls the static font atlas and spacing; `--scale=1`,
 adjustable; narrower panels wrap Inspector values. CJK/IME and rebuilding the
 atlas while moving between monitors are follow-up work, as specified in the plan.
 
-### Render graph viewer
+### Feature graph and RDG viewer
 
 Click **Show RenderGraph** in the top toolbar or **View → Show RenderGraph** to
 open a separate, resizable window. The toolbar uses an icon with a tooltip when
 the full label would crowd Play/Pause/Stop. Further clicks focus the same window;
 closing it leaves the editor and Play running.
+
+**Feature graph** starts with the scene pipeline. For a first edit, select
+**Skybox** under **Instances**, turn off **visible** and choose **Preview**.
+The editor validates the draft and requests installation before the next frame
+is recorded. The same renderer serves the scene and Play. An invalid draft stays
+editable and the previous preview keeps running. Select **New → Scene pipeline**
+and **Preview** to restore the default pipeline.
+
+- **New → Empty with scene inputs** keeps the host bindings. Click or drag from the
+  searchable library. Drag output pins onto inputs, or choose a compatible source
+  under **Inputs**. Right-click an input to disconnect. Drag cards to move them,
+  middle-drag to pan and use the wheel to zoom. **Fit** shows the entire graph.
+- **Bypass** needs a replacement for every output. For a conditional bypass,
+  choose a boolean input under **Enable when**. Mark requested outputs with
+  **Result**. For a scene preview use **Presentation.color** as the only result.
+  Each scene service may appear once and must feed presentation. Keep **Skybox**,
+  **ToneMapping** and **Debug** on that path, including inside subgraphs.
+  Use **Skybox → visible** to hide the background while retaining environment
+  lighting. Disabling the writer itself could leave old pixels in the preview.
+- **Make subgraph** wraps a native feature with its existing interface. Open it
+  to change the shared definition, wire its **Group outputs**, or reuse it from
+  the library. **Up** returns to the enclosing instance.
+- Enter a path and **Save** to write a versioned `.zenpipeline` asset. Display
+  names, notes, group labels, positions and zoom live in the separate
+  `.zenpipeline.layout` file. **Load** opens a draft. **Browse** uses the native
+  picker where available. **Watch** checks the saved
+  or loaded file every half-second while the window is open. External edits trigger
+  validation and preview. Local unsaved changes pause watching on conflict.
+- **Show RDG passes** highlights captured work for the selected instance and
+  its children. **Inactive in capture** means no pass was attributed to it.
+  In **RDG passes**, select a pass and use **Edit feature** to navigate back to
+  its originating instance. Editing the display name preserves these links.
+
+#### RDG passes
 
 The canvas flows from top to bottom, with dependencies pointing down and queue
 lanes arranged side by side. It shows the compiled graph for a captured editor or
@@ -629,7 +670,8 @@ The inspector lists accesses, named formats and versions in a table. Hover a
 resource for its full name and subresource details; click a dependency to select
 and centre the other pass. **Culled passes** includes declared accesses
 for passes the compiler removed. Selection and valid surviving pass positions are
-preserved across conditional work by matching name/type/occurrence. Passes move
+preserved across conditional work by matching view, feature path, label, name,
+type and occurrence. Passes move
 when necessary to stay below their dependencies, and unused lanes consume no space.
 Indistinguishable repeated names depend on occurrence order. An absent selection is
 remembered until it returns.
@@ -675,12 +717,11 @@ default layout, View menu and saved visibility follow from the descriptor. Addin
 command means registering an action with the owner of the state it changes; menus,
 toolbar and shortcuts then share it.
 
-Applications explicitly call `RenderDevice::InitializeRendererServer()` once,
-after device initialization and shader registration, before initializing
-`EditorController`. This setup is the same with or without a native window.
-`RenderDevice::Init()` initializes only device/graph infrastructure;
-`GetRendererServer()` is a read-only accessor that returns null before the explicit
-initialization call. `RenderDevice::Destroy()` still owns server teardown.
+The application owns the device and its scene server. Initialize the device and
+register shaders, then construct `RendererServer(device)` before initializing
+`EditorController`. This setup also works without a native window.
+`device.GetRendererServer()` returns a borrowed pointer while the server lives.
+Release the controller first, then the server, then the device.
 
 The offscreen `RenderView` contains borrowed color/depth images and physical extent.
 `RendererServer::DispatchRenderWorkloads` requires this view explicitly and passes

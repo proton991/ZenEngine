@@ -1,5 +1,5 @@
 #pragma once
-#include "Graphics/RenderCore/V2/VoxelGISettings.h"
+#include "Graphics/RenderCore/VoxelGISettings.h"
 #include "imgui.h"
 
 namespace zen::ui

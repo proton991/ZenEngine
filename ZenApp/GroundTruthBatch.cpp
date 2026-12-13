@@ -1,10 +1,10 @@
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "GroundTruthBatch.h"
 #include "RuntimeJson.h"
 #include <algorithm>
 #include <fstream>
-#include "Graphics/RenderCore/V2/RenderDevice.h"
-#include "Graphics/Shared/LightingCapture.h"
+#include "ZenRender/Runtime/RenderDevice.h"
+#include "ZenRender/Features/Shared/LightingCapture.h"
 #if defined(_WIN32)
 #    include <Windows.h>
 #endif

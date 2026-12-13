@@ -31,14 +31,14 @@
 - Supply the scene/camera/render configuration using `--setup=<file.zenrender>` and use ZenApp startup arguments for run overrides. Do not temporarily edit `Data/engine.cfg` for profiling.
 - Retain the executable identity, exact argument list, setup and input hashes with the capture. Record actual framebuffer and render extents, fullscreen state, backend and async-compute state.
 - Capture Nsight performance traces at 3840×2160. Verify the actual framebuffer and render extents in the capture metadata.
-- Use `tools/profile_hybrid_gi.py` for Nsight Graphics GPU Trace captures. Historical demo captures are demo measurements and must not be presented as ZenApp results.
+- Use `Tools/profile_hybrid_gi.py` for Nsight Graphics GPU Trace captures. Historical demo captures are demo measurements and must not be presented as ZenApp results.
 
 # Validation & testing workflow
 
 - Run tests through CTest labels (`unit`, `gpu`, `visual`, `perf`, `policy`) or the unified orchestrator `build/venv/Scripts/python.exe ZenTest/Runner/zen_test.py`.
 - Use `zen_test.py run --tier visual --playground all` (`PG01`–`PG07`) for rendering/GI correctness checks and `zen_test.py run --tier perf` (`PG08`) for micro-bench GPU/VRAM budgets.
 - Run `zen_test.py run --tier pr` before landing rendering or RenderCore changes. Set `ZENTEST_GPU_FULL_MATRIX=1` to expand GPU tests across inline/threaded and async-compute matrix variants.
-- Keep pure RHI/Vulkan tests in `ZenRHI/tests/`, standalone graph tests in `ZenRender/tests/`, engine/RenderCore/App/Editor tests in `ZenTest/RenderCore/` and `ZenTest/AppEditor/`, and visual/perf playgrounds in `ZenTest/Playgrounds/`.
+- Keep pure RHI/Vulkan tests in `ZenRHI/Tests/`, standalone graph tests in `ZenRender/Tests/`, engine/RenderCore/App/Editor tests in `ZenTest/RenderCore/` and `ZenTest/AppEditor/`, and visual/perf playgrounds in `ZenTest/Playgrounds/`.
 
 # Submodule workflow
 

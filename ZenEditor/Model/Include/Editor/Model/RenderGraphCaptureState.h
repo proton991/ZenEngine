@@ -10,6 +10,7 @@ struct RenderGraphCaptureSource
     uint64_t    scene{0};
     uint64_t    revision{0};
     std::string path;
+    uint64_t    pipelineRevision{0};
     bool        operator==(const RenderGraphCaptureSource&) const = default;
 };
 

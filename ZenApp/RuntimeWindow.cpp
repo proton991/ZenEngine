@@ -1,8 +1,9 @@
-#include "Math/Math.h"
+#include "Graphics/RenderCore/RenderCoreDefs.h"
+#include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "ZenApp/RuntimeWindow.h"
-#include "Graphics/RenderCore/V2/RenderDevice.h"
-#include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
+#include "ZenRender/Runtime/RenderDevice.h"
+#include "ZenRender/Renderer/RendererServer.h"
 #include "Platform/BuildInfo.h"
 #include "Platform/InputController.h"
 

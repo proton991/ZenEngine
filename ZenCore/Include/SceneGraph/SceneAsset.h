@@ -3,7 +3,7 @@
 #include "Component.h"
 #include "AssetLib/SceneData.h"
 #include "AssetLib/SceneAsset.h"
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "ZenFoundation/Templates/HeapVector.h"
 #include "ZenFoundation/Templates/SmallVector.h"
 #include "AssetLib/Types.h"

@@ -1,6 +1,6 @@
 #pragma once
-#include "Math/Math.h"
-#include "Graphics/RenderCore/V2/SceneLighting.h"
+#include "ZenRender/Scene/Math.h"
+#include "Graphics/RenderCore/SceneLighting.h"
 #include <string>
 
 namespace zen::runtime

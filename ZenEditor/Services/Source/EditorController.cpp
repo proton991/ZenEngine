@@ -1,4 +1,5 @@
-#include "Math/Math.h"
+#include "Graphics/RenderCore/RenderCoreDefs.h"
+#include "ZenRender/Scene/Math.h"
 #include "AssetTools/SceneTools.h"
 #include "Editor/Services/EditorController.h"
 #include "Platform/ConfigLoader.h"

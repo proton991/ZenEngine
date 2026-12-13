@@ -1,5 +1,5 @@
 #include "EditorShaders.h"
-#include "Graphics/RenderCore/V2/ShaderProgram.h"
+#include "ZenRender/Runtime/ShaderProgram.h"
 
 namespace zen::editor
 {
@@ -26,7 +26,7 @@ public:
 
 bool RegisterEditorShader(rc::RenderDevice& device, NameID name, const char* vertex, const char* fragment)
 {
-    rc::ShaderProgramManager& manager = rc::ShaderProgramManager::GetInstance();
+    rc::ShaderProgramManager& manager = device.GetShaderProgramManager();
 
     bool valid                        = true;
 

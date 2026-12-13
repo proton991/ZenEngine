@@ -1,6 +1,7 @@
 #pragma once
+#include "ZenRender/Scene/SceneData.h"
 #include <vector>
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 
 namespace zen::asset
 {
@@ -308,18 +309,6 @@ enum class Format : uint32_t
     A4R4G4B4_UNORM_PACK16_EXT                      = A4R4G4B4_UNORM_PACK16,
     A4B4G4R4_UNORM_PACK16_EXT                      = A4B4G4R4_UNORM_PACK16,
     MAX_ENUM                                       = 0x7FFFFFFF
-};
-
-struct Vertex
-{
-    Vec4 pos;
-    Vec4 normal;
-    Vec4 tangent;
-    Vec2 uv0;
-    Vec2 uv1;
-    Vec4 joint0;
-    Vec4 weight0;
-    Vec4 color;
 };
 
 struct TextureInfo

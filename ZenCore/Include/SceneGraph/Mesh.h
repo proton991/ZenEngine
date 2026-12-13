@@ -1,5 +1,5 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "Component.h"
 #include "SubMesh.h"
 #include "ZenFoundation/Templates/HeapVector.h"

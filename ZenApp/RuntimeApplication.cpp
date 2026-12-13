@@ -1,3 +1,6 @@
+#include "Graphics/RenderCore/RenderConfig.h"
+#include "ZenRender/Renderer/ShaderPrograms.h"
+#include "Graphics/RenderCore/RenderingSettings.h"
 #include "ZenEngine/Version.h"
 #include "ZenRHI/RHIDeviceDesc.h"
 #include "ZenFoundation/Version.h"
@@ -6,22 +9,22 @@
 #include "ZenAssetProcessor/Version.h"
 #include "ZenTest/Version.h"
 #include "ZenSample/Version.h"
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "RuntimeApplication.h"
 #include "RuntimeLog.h"
 #include "AssetLib/SceneLoader.h"
 #include "SceneGraph/Material.h"
-#include "Graphics/RenderCore/V2/RenderDevice.h"
-#include "Graphics/RenderCore/V2/Renderer/RendererServer.h"
-#include "Graphics/RenderCore/V2/Renderer/DeferredLightingRenderer.h"
-#include "Graphics/RenderCore/V2/ScenePresentation.h"
-#include "Graphics/RenderCore/V2/SceneRendering.h"
-#include "Graphics/RenderCore/V2/ShaderProgram.h"
-#include "Graphics/RenderCore/V2/Renderer/HybridGIRenderer.h"
-#include "Graphics/RenderCore/V2/Renderer/VoxelGIRenderer.h"
-#include "Graphics/Shared/LightingCapture.h"
-#include "Graphics/Shared/VoxelGI.h"
+#include "ZenRender/Runtime/RenderDevice.h"
+#include "ZenRender/Renderer/RendererServer.h"
+#include "ZenRender/Features/DeferredLightingRenderer.h"
+#include "Graphics/RenderCore/ScenePresentation.h"
+#include "Graphics/RenderCore/SceneRendering.h"
+#include "ZenRender/Runtime/ShaderProgram.h"
+#include "ZenRender/Features/GI/HybridGIRenderer.h"
+#include "ZenRender/Features/GI/VoxelGIRenderer.h"
+#include "ZenRender/Features/Shared/LightingCapture.h"
+#include "ZenRender/Features/Shared/VoxelGI.h"
 #include "Platform/NativeWindow.h"
 #include "ZenApp/RuntimeWindow.h"
 #include <fstream>
@@ -97,7 +100,8 @@ public:
                 m_target->Destroy();
                 m_target.Reset();
             }
-            rc::ShaderProgramManager::GetInstance().Destroy();
+            m_server.Reset();
+
             m_device->Destroy();
             m_device.Reset();
         }
@@ -193,7 +197,7 @@ private:
     void SavePipelineCache()
     {
         std::vector<uint8_t> bytes;
-        const RHIError       error = GDynamicRHI->SnapshotPipelineCache(PipelineCacheLimit, bytes);
+        const RHIError       error = m_device->GetRHI().SnapshotPipelineCache(PipelineCacheLimit, bytes);
         if (error.IsFailure())
         {
             LOGW("Pipeline cache snapshot failed: {} ({})", error.operation, error.nativeCode);
@@ -369,8 +373,8 @@ private:
         }
         if (enabled)
         {
-            m_device->GetRendererServer()->RequestDeferredLightingRenderer()->SetLuminanceCapture(
-                capture ? m_luminanceReadback : nullptr, m_options.captureLinearRGB);
+            m_server->RequestDeferredLightingRenderer()->SetLuminanceCapture(capture ? m_luminanceReadback : nullptr,
+                                                                             m_options.captureLinearRGB);
         }
         return valid;
     }
@@ -378,7 +382,7 @@ private:
     bool WriteLuminance(const std::string& path)
     {
         // CaptureSceneFrame has already waited for GPU completion.
-        bool valid = m_device->GetRendererServer()->RequestDeferredLightingRenderer()->WasLuminanceRecorded();
+        bool valid = m_server->RequestDeferredLightingRenderer()->WasLuminanceRecorded();
         if (!valid)
         {
             m_error = "The renderer did not record pre-display linear data for " + path;
@@ -557,7 +561,7 @@ private:
     bool FinishBatchCapture()
     {
         m_device->WaitForPreviousFrames();
-        rc::DeferredLightingRenderer& renderer = *m_device->GetRendererServer()->RequestDeferredLightingRenderer();
+        rc::DeferredLightingRenderer& renderer = *m_server->RequestDeferredLightingRenderer();
         const GroundTruthFrame&       frame    = m_options.batch[m_batchIndex];
         const char*                   failure  = BatchCaptureFailure(renderer);
         HeapVector<Vec4>              values;
@@ -604,7 +608,7 @@ private:
         info.usageFlags      = 0;
         info.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
         m_rayCountBuffers[1]         = m_device->CreateBuffer(info);
-        rc::HybridGIRenderer* hybrid = m_device->GetRendererServer()->RequestDeferredLightingRenderer()->GetHybridGI();
+        rc::HybridGIRenderer* hybrid = m_server->RequestDeferredLightingRenderer()->GetHybridGI();
         const bool            valid  = m_rayCountBuffers[0] != nullptr && m_rayCountBuffers[1] != nullptr && hybrid != nullptr;
         if (valid)
         {
@@ -622,7 +626,7 @@ private:
     bool FinishRayCountCapture()
     {
         m_device->WaitForPreviousFrames();
-        rc::HybridGIRenderer* hybrid = m_device->GetRendererServer()->RequestDeferredLightingRenderer()->GetHybridGI();
+        rc::HybridGIRenderer* hybrid = m_server->RequestDeferredLightingRenderer()->GetHybridGI();
         const uint8_t* data  = hybrid != nullptr && hybrid->WereRayCountsRecorded() ? m_rayCountBuffers[1]->Map() : nullptr;
         bool           valid = data != nullptr;
         if (valid)
@@ -819,11 +823,7 @@ private:
             rhiDesc.SetRayTracingDisabled(m_options.disableRT);
             rhiDesc.SetDeviceMemoryLimit(m_options.deviceMemoryLimitMB * 1024 * 1024);
             rhiDesc.SetPresentMode(m_setup.run.presentMode);
-            config.numFrames         = m_setup.run.framesInFlight;
-            config.numThreads        = m_setup.run.workerThreads;
-            config.hybridHitStream   = m_options.hybridHitStream;
-            config.depthBiasConstant = m_setup.run.shadowDepthBias;
-            config.depthBiasSlope    = m_setup.run.shadowSlopeBias;
+            config.hybridHitStream = m_options.hybridHitStream;
             RuntimeWindowSettings settings;
             settings.windowWidth                     = m_setup.run.windowWidth;
             settings.windowHeight                    = m_setup.run.windowHeight;
@@ -839,24 +839,34 @@ private:
             {
                 ReadPipelineCache();
             }
-            m_device = MakeUnique<rc::RenderDevice>(RHIAPIType::eVulkan, m_setup.run.framesInFlight, m_setup.run.rhiMode,
-                                                    m_setup.rendering.gi.asyncCompute);
-            rc::ShaderProgramManager::GetInstance().BuildShaderPrograms(m_device.Get());
+            m_device =
+                rc::CreateRenderDevice(m_setup.run.framesInFlight, m_setup.run.rhiMode, m_setup.rendering.gi.asyncCompute);
+            valid = rc::BuildShaderPrograms(*m_device, config.hybridHitStream);
             m_device->Init(nullptr);
             rc::RenderingSettings startupSettings = m_setup.rendering;
             if (m_options.giEntryFrame)
             {
                 startupSettings.algorithm = rc::RenderAlgorithm::ePBR;
             }
-            m_device->InitializeRendererServer(&startupSettings);
-            m_device->GetRendererServer()->RequestDeferredLightingRenderer()->SetGPUCullingEnabled(m_options.gpuCulling);
+            if (valid)
+            {
+                m_server = MakeUnique<rc::RendererServer>(*m_device, startupSettings);
+                m_server->RequestDeferredLightingRenderer()->SetGPUCullingEnabled(m_options.gpuCulling);
+            }
+            else
+            {
+                m_error = "Failed to initialize scene shader programs";
+            }
             const Clock::time_point sceneStart  = profiling ? Clock::now() : Clock::time_point{};
             const RHIWorkerTimes    beforeScene = m_options.profile.empty() ? RHIWorkerTimes{} : RHIWorkerTimer::Read();
-            m_rendering                         = MakeUnique<rc::SceneRendering>(*m_device);
-            m_rendering->InitializeEnvironment(m_setup.defaultEnvironment, m_setup.rendering.environment);
-            valid = valid && m_camera.SetState(m_setup.camera)
-                 && m_rendering->PrepareScene(*m_loaded, m_camera.GetCamera(), m_error) && m_rendering->CommitScene(m_error)
-                 && m_rendering->ApplyRenderingSettings(startupSettings, true, m_error);
+            if (valid)
+            {
+                m_rendering = MakeUnique<rc::SceneRendering>(*m_device);
+                m_rendering->InitializeEnvironment(m_setup.defaultEnvironment, m_setup.rendering.environment);
+                valid = m_camera.SetState(m_setup.camera) && m_rendering->PrepareScene(*m_loaded, m_camera.GetCamera(), m_error)
+                     && m_rendering->CommitScene(m_error)
+                     && m_rendering->ApplyRenderingSettings(startupSettings, true, m_error);
+            }
             if (valid)
             {
                 const bool animated = !m_loaded->scene->GetAssetData().animations.empty();
@@ -943,7 +953,7 @@ private:
         if (!m_options.batch.empty())
         {
             m_session->SetInputCapture(true, true);
-            const rc::RendererServer& server = *m_device->GetRendererServer();
+            const rc::RendererServer& server = *m_server;
             if (server.IsPreparingGI() || server.IsRefiningGI())
             {
                 m_batchStart = previousFrame;
@@ -953,7 +963,7 @@ private:
             captureTerms         = frame >= m_options.frames - 16 && (frame - (m_options.frames - 16)) % 16 == 0;
             if (captureTerms)
             {
-                rc::DeferredLightingRenderer& renderer = *m_device->GetRendererServer()->RequestDeferredLightingRenderer();
+                rc::DeferredLightingRenderer& renderer = *m_server->RequestDeferredLightingRenderer();
                 renderer.SetLightingCapture(m_captureBuffers[0], m_captureBuffers[1]);
                 renderer.SetHybridCapture(m_captureBuffers[2], m_captureBuffers[3]);
             }
@@ -986,7 +996,7 @@ private:
                 }
                 valid = valid && FinishBatchCapture();
             }
-            const rc::SceneCullingResult& culling = m_device->GetRendererServer()->GetRenderingStatus().gpuCulling;
+            const rc::SceneCullingResult& culling = m_server->GetRenderingStatus().gpuCulling;
             if (!m_cullingReported || culling.status != m_lastSceneCulling.status)
             {
                 LOGI("ZenApp culling: requested={}, path={}, reason={}", m_options.gpuCulling,
@@ -995,7 +1005,7 @@ private:
             }
             m_lastSceneCulling                   = culling;
             const rc::RenderView        view     = m_target->GetView();
-            const rc::RendererServer&   server   = *m_device->GetRendererServer();
+            const rc::RendererServer&   server   = *m_server;
             const rc::HybridGIRenderer* hybrid   = server.RequestDeferredLightingRenderer()->GetHybridGI();
             const bool                  activeGI = server.GetRenderOption() == rc::RenderOption::eVoxelGI && hybrid != nullptr;
             const glm::uvec2            giExtent = activeGI ? hybrid->GetGIExtent() : glm::uvec2(0);
@@ -1090,7 +1100,7 @@ private:
             window != nullptr ? window->GetFramebufferExtent() : platform::WindowExtent{};
         // UI-only or paused submissions must not replace the last scene frame's path.
         const rc::SceneCullingResult& culling  = m_lastSceneCulling;
-        const rc::RendererServer&     server   = *m_device->GetRendererServer();
+        const rc::RendererServer&     server   = *m_server;
         const rc::HybridGIRenderer*   hybrid   = server.RequestDeferredLightingRenderer()->GetHybridGI();
         const rc::VoxelGIRenderer*    gi       = server.RequestVoxelGI();
         const glm::uvec2              giExtent = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
@@ -1180,6 +1190,7 @@ private:
     RuntimeLaunchSettings            m_setup;
     const RuntimeOptions&            m_options;
     UniquePtr<rc::RenderDevice>      m_device;
+    UniquePtr<rc::RendererServer>    m_server;
     UniquePtr<asset::LoadedScene>    m_loaded;
     UniquePtr<rc::SceneRendering>    m_rendering;
     UniquePtr<rc::SceneRenderTarget> m_target;

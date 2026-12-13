@@ -1,5 +1,6 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/SceneData.h"
+#include "ZenRender/Scene/Math.h"
 #include "Component.h"
 #include "Utils/Errors.h"
 #include "ZenFoundation/Utils/UniquePtr.h"
@@ -10,47 +11,6 @@
 namespace zen::sg
 {
 using AlphaMode = asset::AlphaMode;
-
-struct MaterialData
-{
-    int   bcTexIndex{-1};
-    int   mrTexIndex{-1};
-    int   normalTexIndex{-1};
-    int   occlusionTexIndex{-1};
-    int   emissiveTexIndex{-1};
-    int   bcTexSet{-1};
-    int   mrTexSet{-1};
-    int   normalTexSet{-1};
-    int   aoTexSet{-1};
-    int   emissiveTexSet{-1};
-    float metallicFactor{0.0f};
-    float roughnessFactor{1.0f};
-    Vec4  baseColorFactor{1.0f};
-    Vec4  emissiveFactor{0.0f};
-    // Alpha cutoff, alpha mode, normal scale, specular/glossiness workflow.
-    Vec4 surfaceProperties{0.5f, 0.0f, 1.0f, 0.0f};
-    // Occlusion strength, unlit, double sided, advanced material shading.
-    Vec4                 materialProperties{1.0f, 0.0f, 0.0f, 0.0f};
-    TextureTransformData textureTransforms[5]{};
-    Vec4                 specularColorIor{1.0f, 1.0f, 1.0f, 1.5f};
-    Vec4                 specularGlossiness{0.0f, 0.0f, 0.0f, 1.0f};
-    Vec4                 diffuseFactor{1.0f};
-    // Clearcoat, clearcoat roughness, sheen roughness, specular strength.
-    Vec4 clearcoatSheenSpecular{0.0f, 0.0f, 0.0f, 1.0f};
-    Vec4 sheenColorTransmission{0.0f};
-    // Thickness, attenuation distance (zero denotes infinity), iridescence, iridescence IOR.
-    Vec4                volumeIridescence{0.0f, 0.0f, 0.0f, 1.3f};
-    Vec4                attenuationColorDispersion{1.0f, 1.0f, 1.0f, 0.0f};
-    Vec4                iridescenceAnisotropy{100.0f, 400.0f, 0.0f, 0.0f};
-    Vec4                diffuseTransmissionColorFactor{1.0f, 1.0f, 1.0f, 0.0f};
-    Vec4                volumeScatterColorRetroreflection{0.0f};
-    MaterialTextureData featureTextures[static_cast<uint32_t>(MaterialFeatureTexture::Count)]{};
-    // Positive-Z XY normal encoding for base and clearcoat; remaining components are reserved.
-    glm::uvec4 normalEncoding{0};
-    // Filled by RenderScene: subtexel divisions, qualified SpatialTextureRounding,
-    // opaque-core cutoff (zero disables the split), reserved.
-    Vec4 textureSampling{1, 0, 0, 0};
-};
 
 class Material : public Component, public asset::MaterialParametersT<Texture*>
 {

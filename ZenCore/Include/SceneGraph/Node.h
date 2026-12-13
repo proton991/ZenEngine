@@ -1,8 +1,9 @@
 #pragma once
+#include "ZenRender/Scene/SceneData.h"
 #include "ZenFoundation/Templates/HeapVector.h"
 #include <string>
 #include "ZenFoundation/Templates/HashMap.h"
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "Component.h"
 #include <cmath>
 #include <algorithm>
@@ -10,16 +11,6 @@
 
 namespace zen::sg
 {
-struct NodeData
-{
-    Mat4 modelMatrix{1.0f};
-
-    Mat4 normalMatrix{1.0f};
-
-    // Physical thickness scaling remains available after skinning bakes world-space vertices.
-    Vec4 surfaceScale{1.0f};
-};
-
 static_assert(sizeof(NodeData) == 144);
 
 class Node

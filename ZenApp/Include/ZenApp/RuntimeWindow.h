@@ -1,8 +1,8 @@
 #pragma once
-#include "Graphics/RenderCore/V2/SceneRendering.h"
+#include "Graphics/RenderCore/SceneRendering.h"
 #include "Runtime/NavigationCamera.h"
-#include "Graphics/RenderCore/V2/ScenePresentation.h"
-#include "Graphics/RenderCore/V2/Renderer/RenderOverlay.h"
+#include "Graphics/RenderCore/ScenePresentation.h"
+#include "ZenRender/Renderer/RenderOverlay.h"
 #include "Platform/NativeWindow.h"
 #include "Runtime/SceneClock.h"
 #include "ZenRender/RDG/RDGMetrics.h"

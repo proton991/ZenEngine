@@ -25,7 +25,7 @@ while learning the API and modern renderer architecture. It is organized around 
 queues**, a dedicated **RHI thread**, **voxel cone-traced global illumination**, and a
 **glTF 2.0** importer covering most of the Khronos material extensions.
 
-![Sponza rendered with voxel cone-traced global illumination](Doc/imgs/showcase/sponza_voxel_gi.jpg)
+![Sponza rendered with voxel cone-traced global illumination](Docs/Imgs/Showcase/sponza_voxel_gi.jpg)
 
 <sub>Sponza, Voxel GI view: deferred PBR + IBL, shadowed point lights and one diffuse bounce
 from a 256³ voxel grid. Release build on an AMD Radeon RX 7900 XT, 1600×900.</sub>
@@ -58,7 +58,7 @@ from a 256³ voxel grid. Release build on an AMD Radeon RX 7900 XT, 1600×900.</
 
 ### Dynamic lighting with voxel GI
 
-![An orbiting light sweeps through Sponza's side aisles, with indirect light updating each frame](Doc/imgs/showcase/sponza_dynamic_gi.gif)
+![An orbiting light sweeps through Sponza's side aisles, with indirect light updating each frame](Docs/Imgs/Showcase/sponza_dynamic_gi.gif)
 
 <sub>One warm point light orbits through both side aisles. Its shadow faces, voxel radiance and
 cone-traced bounce light update every frame. Captured with `--fixed-step` frame by frame.</sub>
@@ -67,14 +67,14 @@ cone-traced bounce light update every frame. Captured with `--fixed-step` frame 
 
 | Voxelization | Deferred PBR + IBL | Voxel GI |
 | :---: | :---: | :---: |
-| ![Voxelized Sponza](Doc/imgs/showcase/sponza_voxelization.jpg) | ![Sponza with deferred PBR](Doc/imgs/showcase/sponza_deferred_pbr.jpg) | ![Sponza with voxel GI](Doc/imgs/showcase/sponza_voxel_gi_small.jpg) |
+| ![Voxelized Sponza](Docs/Imgs/Showcase/sponza_voxelization.jpg) | ![Sponza with deferred PBR](Docs/Imgs/Showcase/sponza_deferred_pbr.jpg) | ![Sponza with voxel GI](Docs/Imgs/Showcase/sponza_voxel_gi_small.jpg) |
 | 256³ albedo voxels | Direct PBR + environment IBL | + shadow maps and cone-traced indirect light |
 
 ### What the indirect bounce adds
 
 | Direct light only | Direct + voxel cone-traced bounce |
 | :---: | :---: |
-| ![Direct light only: everything outside the sunlit nave floor is black](Doc/imgs/showcase/sponza_direct_only.jpg) | ![With the bounce: curtains, arches and vaults are lit by light reflected from the floor](Doc/imgs/showcase/sponza_direct_plus_gi.jpg) |
+| ![Direct light only: everything outside the sunlit nave floor is black](Docs/Imgs/Showcase/sponza_direct_only.jpg) | ![With the bounce: curtains, arches and vaults are lit by light reflected from the floor](Docs/Imgs/Showcase/sponza_direct_plus_gi.jpg) |
 
 <sub>A single shadow-casting spot light shines down through the open roof onto the nave floor,
 with environment lighting off. Same frame, `voxel_gi_indirect_intensity` 0 versus the default 1.
@@ -82,7 +82,7 @@ In the right image, everything outside the sunlit floor is lit only by the bounc
 
 ### glTF material extensions
 
-![Twelve Khronos sample models showing glTF material extensions](Doc/imgs/showcase/gltf_material_showcase.jpg)
+![Twelve Khronos sample models showing glTF material extensions](Docs/Imgs/Showcase/gltf_material_showcase.jpg)
 
 <sub>[Khronos glTF sample assets](https://github.com/KhronosGroup/glTF-Sample-Assets) in the
 Deferred PBR view. Advanced materials use the forward HDR path with an opaque-scene refraction
@@ -103,7 +103,7 @@ Prepared scenes may be individual `.zenasset` packages or native `.zenscene`
 assemblies. Assemblies load referenced model packages sequentially, preserve their
 placements and light policies, and share geometry between repeated instances.
 The editor opens either format; ZenApp accepts either in a `.zenrender` setup's
-`packagePath`. See [assembly integration and Sponza verification](Doc/SceneAssemblyIntegration.md).
+`packagePath`. See [assembly integration and Sponza verification](Docs/SceneAssemblyIntegration.md).
 
 ## Architecture
 
@@ -111,14 +111,15 @@ The editor opens either format; ZenApp accepts either in a `.zenrender` setup's
 flowchart TB
     App["<b>Applications</b><br/>ZenEditor · ZenApp · test suites · Python tools"]
     UI["<b>ZenUI</b><br/>Dear ImGui runtime debug UI · UI renderer as an RDG overlay"]
-    subgraph RC["RenderCore · zen::rc"]
+    subgraph RC["ZenCore"]
         direction LR
-        RS["<b>RendererServer</b><br/>scene and view policy · settings · frame outcomes"]
-        R["<b>Scene features</b><br/>Skybox · GBuffer · shadows · GI · lighting · debug · presentation"]
-        RD["<b>RenderDevice</b><br/>frames in flight · staging uploads · textures · presentation"]
-        RS --> RD
+        CFG["<b>RenderConfig</b><br/>device selection · engine settings"]
+        SC["<b>RenderScene</b><br/>geometry · materials · texture loading"]
     end
     subgraph ZR["ZenRender"]
+        RS["<b>RendererServer</b><br/>scene services · feature bindings · frame outcomes"]
+        RD["<b>RenderDevice</b><br/>frames in flight · shader programs · uploads · presentation"]
+        R["<b>Scene features</b><br/>Skybox · GBuffer · shadows · GI · lighting · debug · presentation"]
         Renderer["<b>Renderer</b><br/>typed pipelines · feature instances per view"]
         RDG["<b>RenderGraph</b><br/>versions · barriers · culling · queue planning"]
         CTX["<b>RDGContext</b><br/>transient pooling · pipeline cache · submission history"]
@@ -139,35 +140,41 @@ flowchart TB
         SG ~~~ PL ~~~ CO
     end
     App --> UI --> RC
-    RS -->|build| Renderer -->|invoke| R -->|declare passes| RDG
+    CFG --> RD
+    SC -->|SceneResources| RS
+    RS -->|dispatch| RD -->|build| Renderer -->|invoke| R -->|declare passes| RDG
     RD -->|submit frame| CTX --> RHI --> VK
     VK ~~~ F
 ```
 
-ZenCore contains the engine renderer, scene and platform code. Applications can also use
-[ZenRender](https://github.com/proton991/ZenRender) with their own ZenRHI device and executor.
-ZenCore uses [ZenRender::Renderer](https://github.com/proton991/ZenRender/blob/main/docs/Renderer.md)
-to run the [scene pipeline](ZenCore/Source/Graphics/RenderCore/V2/ScenePipeline.cpp) on the frame graph
-owned by `RenderDevice`. Scene passes and the application overlay share that graph.
+ZenCore adapts engine scene data and selects the rendering settings. Its public
+headers live in [Include](ZenCore/Include/) and its implementation lives in
+[Source](ZenCore/Source/). Applications can also use [ZenRender](ZenRender/README.md)
+with their own ZenRHI device and executor. ZenRender runs the
+[standard scene pipeline](ZenRender/Source/Renderer/ScenePipeline.cpp) and the
+application overlay on one graph. The [standalone GI example](ZenRender/Example/StockScene.cpp)
+uses the same renderer with a small [scene adapter](ZenRender/Example/TriangleScene.h).
 Uploads and independent offscreen work can still use `ZenRender::RDG` directly.
-See [how scene features share the frame graph](Doc/ZenRenderFeatures.md) for ownership,
+See [how scene features share the frame graph](Docs/ZenRenderFeatures.md) for ownership,
 pass inspection and the integration checks.
 
 ### What each layer provides
 
 | Layer | Location | Capabilities |
 | --- | --- | --- |
-| **ZenFoundation** | `ZenFoundation/include/ZenFoundation/` | `SmallVector`, `HeapVector`, `ArenaVector`, `FlatHashMap`, `LRUCache`, `ObjectPool`, `NameID` interning; linear, paged and pool allocators; intrusive `RefCountPtr`/`UniquePtr`/`SharedPtr`; thread pool, locks; `VERIFY_EXPR` invariants checked in Debug and Release. |
+| **ZenFoundation** | `ZenFoundation/Include/ZenFoundation/` | `SmallVector`, `HeapVector`, `ArenaVector`, `FlatHashMap`, `LRUCache`, `ObjectPool`, `NameID` interning; linear, paged and pool allocators; intrusive `RefCountPtr`/`UniquePtr`/`SharedPtr`; thread pool, locks; `VERIFY_EXPR` invariants checked in Debug and Release. |
 | **Platform** | `Platform/` | GLFW window and input (keyboard/mouse with UI capture), transactional `key=value` `ConfigLoader`, file system helpers, timers. |
-| **SceneGraph & AssetLib** | `SceneGraph/`, `AssetLib/`, `Systems/` | Node/component scene (transform, mesh, material, light, camera, texture, sampler); fastgltf + simdjson glTF importer with transactional failure; Draco/meshopt decoding; skin, morph and `KHR_animation_pointer` animation; PNG/JPEG/WebP/BasisU textures; model catalog for the UI browser; scene centering and normalization. See [glTF scene import](Doc/GLTFSceneImport.md). |
-| **ZenRHI** | `ZenRHI/include/ZenRHI/` | Backend-agnostic buffers, textures, views, samplers and pipelines; deferred `RHICommandList` recording; an executor that runs inline or on a dedicated RHI thread; per-queue submission serials and explicit dependencies; global bindless handles; reflected, batched shader parameters; GPU pass timing, GPU memory statistics and device-loss diagnostics. See [RHI contracts](ZenRHI/include/ZenRHI/README.md). |
-| **VulkanRHI** | `ZenRHI/src/Vulkan/` | Vulkan 1.2 with `VK_KHR_dynamic_rendering`, volk loading, VMA allocation, graphics/compute/transfer queue selection with concurrent sharing, timeline semaphores (fence fallback), a lifetime tracker for deferred destruction, descriptor pools plus a set-0 bindless heap, a uniform ring allocator, a native pipeline cache, and swapchain recreation with `swapchain_maintenance1` support. |
-| **ZenRender** | `ZenRender/include/ZenRender/` | Renderer validates typed connections once and instantiates the features for each view. RDG validates bindings and versions, culls unused work and plans queue dependencies. A shared context handles transient resources, pipelines, submission history and retirement. See [RDG metrics](Doc/RDGMetrics.md). |
-| **RenderDevice** | `RenderCore/V2/` | Frame slots, the per-frame graph, staging uploads, texture management, scene resource ownership and viewport coordination. |
-| **Scene features** | [RenderCore/V2/Features](ZenCore/Source/Graphics/RenderCore/V2/Features/) | Native features declare passes on the supplied graph and exchange typed draw arguments, surface textures and lighting results. The [pipeline definition](ZenCore/Source/Graphics/RenderCore/V2/ScenePipeline.cpp) wires the features together. |
-| **Renderer services** | [RenderCore/V2/Renderer](ZenCore/Include/Graphics/RenderCore/V2/Renderer/) | `RendererServer` selects views and handles frame outcomes. Services retain environment textures, drawing resources, shadow maps and temporal histories across builds. |
+| **SceneGraph & AssetLib** | `SceneGraph/`, `AssetLib/`, `Systems/` | Node/component scene (transform, mesh, material, light, camera, texture, sampler); fastgltf + simdjson glTF importer with transactional failure; Draco/meshopt decoding; skin, morph and `KHR_animation_pointer` animation; PNG/JPEG/WebP/BasisU textures; model catalog for the UI browser; scene centering and normalization. See [glTF scene import](Docs/GLTFSceneImport.md). |
+| **ZenRHI** | `ZenRHI/Include/ZenRHI/` | Backend-agnostic buffers, textures, views, samplers and pipelines; deferred `RHICommandList` recording; an executor that runs inline or on a dedicated RHI thread; per-queue submission serials and explicit dependencies; global bindless handles; reflected, batched shader parameters; GPU pass timing, GPU memory statistics and device-loss diagnostics. See [RHI contracts](ZenRHI/Include/ZenRHI/README.md). |
+| **VulkanRHI** | `ZenRHI/Source/Vulkan/` | Vulkan 1.2 with `VK_KHR_dynamic_rendering`, volk loading, VMA allocation, graphics/compute/transfer queue selection with concurrent sharing, timeline semaphores (fence fallback), a lifetime tracker for deferred destruction, descriptor pools plus a set-0 bindless heap, a uniform ring allocator, a native pipeline cache, and swapchain recreation with `swapchain_maintenance1` support. |
+| **ZenRender** | [Source layout](ZenRender/README.md#source-layout) | Renderer validates typed connections and creates feature instances for each view. RDG validates resource versions, culls unused passes and plans queue dependencies. Pipeline caches GPU pipeline state. See [RDG metrics](Docs/RDGMetrics.md). |
+| **RenderDevice** | [ZenRender Runtime](ZenRender/Include/ZenRender/Runtime/) | Owns frame slots, the frame graph, shader programs, staging uploads, resource retirement and viewports. |
+| **Scene resources** | [ZenRender Scene](ZenRender/Include/ZenRender/Scene/SceneResources.h) | Defines the geometry, materials, lighting and other inputs the application supplies to the renderer. |
+| **Scene features** | [ZenRender Features](ZenRender/Source/Features/) | The [pipeline definition](ZenRender/Source/Renderer/ScenePipeline.cpp) connects features through typed draw arguments, surface textures and lighting results. |
+| **RendererServer** | [ZenRender Renderer](ZenRender/Include/ZenRender/Renderer/RendererServer.h) | Configures the scene pipeline, binds scene services and tracks the outcome of each view. |
+| **Engine integration** | [ZenCore RenderCore](ZenCore/Include/Graphics/RenderCore/) | Selects the backend, loads settings and adapts engine assets to the renderer’s scene interface. |
 | **ZenUI** | `ZenUI/` | Dear ImGui adapter, neutral RDG UI renderer, and ZenApp session diagnostics. The standalone overlay is optional via `ZEN_BUILD_RUNTIME_UI`. |
-| **Samples & tools** | `ZenSample/`, `ZenTest/`, `tools/` | Sample clients, unit and integration suites, ZenApp Nsight profiling and offline analysis of archived captures. |
+| **Samples & tools** | `ZenSample/`, `ZenTest/`, `Tools/` | Sample clients, unit and integration suites, ZenApp Nsight profiling and offline analysis of archived captures. |
 
 ### Anatomy of a Voxel GI frame
 
@@ -207,7 +214,7 @@ flowchart TB
 `voxelizer=auto` selects the geometry-shader voxelizer when the GPU supports geometry
 shaders. With the compute voxelizer (`voxelizer=comp`), voxelization also runs on async compute.
 
-The [voxel radiance feature](ZenCore/Source/Graphics/RenderCore/V2/Features/GI/VoxelRadianceFeature.cpp)
+The [voxel radiance feature](ZenRender/Source/Features/GI/VoxelRadianceFeature.cpp)
 declares a compute pass for each level of the radiance and opacity mip chains.
 
 ```cpp
@@ -245,9 +252,9 @@ flowchart LR
 Threaded execution is the default; `--rhi=inline` runs the same executor inline.
 `async_compute=auto|off` in `Data/engine.cfg` and `--async-compute=0|1` control async compute
 scheduling.
-Background: [threading plan](Doc/RenderCoreRHIThreadingPlan.md),
-[async compute plan](Doc/AsyncComputeImplementationPlan.md) and
-[synchronization simplification](Doc/SynchronizationSimplificationPlan.md).
+Background: [threading plan](Docs/RenderCoreRHIThreadingPlan.md),
+[async compute plan](Docs/AsyncComputeImplementationPlan.md) and
+[synchronization simplification](Docs/SynchronizationSimplificationPlan.md).
 
 ## Building and running
 
@@ -261,7 +268,7 @@ Background: [threading plan](Doc/RenderCoreRHIThreadingPlan.md),
 
 Production support currently targets Windows desktop Vulkan, and AMD is the validated
 hardware. macOS and Linux presets exist but are not supported until their platform
-acceptance matrix passes. Details are in the [RHI contracts](ZenRHI/include/ZenRHI/README.md#vulkan-device-and-presentation-requirements).
+acceptance matrix passes. Details are in the [RHI contracts](ZenRHI/Include/ZenRHI/README.md#vulkan-device-and-presentation-requirements).
 
 ### Build
 
@@ -335,9 +342,9 @@ to the editor when stopped.
 | `--capture=frame.ppm` | Final scene image without presentation or UI |
 | `--profile=PREFIX` | RDG log, extent summary, and resolved setup |
 
-Use [Engine profiling](Doc/EngineProfiling.md) for the ZenApp Nsight capture workflow.
+Use [Engine profiling](Docs/EngineProfiling.md) for the ZenApp Nsight capture workflow.
 Legacy demo runners and their special capture switches have been retired; see
-[the migration record](Doc/ZenAppMigration.md).
+[the migration record](Docs/ZenAppMigration.md).
 
 ### Dependencies
 
@@ -349,8 +356,8 @@ CMake FetchContent downloads third-party sources into
 by Git, and build and download state stays in the selected build tree.
 
 Use `-DZEN_RENDER_SOURCE_DIR=<path>` to select a different ZenRender checkout.
-The engine enables Renderer automatically in a source build. For `-DZEN_RENDER_USE_INSTALLED=ON`,
-install ZenRender with `-DZENRENDER_BUILD_RENDERER=ON` and set `CMAKE_PREFIX_PATH` to the installation.
+The engine enables RenderCore automatically in a source build. For `-DZEN_RENDER_USE_INSTALLED=ON`,
+install ZenRender with `-DZENRENDER_BUILD_RENDERCORE=ON` and set `CMAKE_PREFIX_PATH` to the installation.
 Engine tests also require the TestSupport component.
 [External/ZenRender.cmake](External/ZenRender.cmake) defines package selection and version checks.
 
@@ -384,13 +391,13 @@ The standalone `span` dependency was replaced by C++20 `std::span` behind the ex
 | ZenTest | `RenderCore/` and `AppEditor/` exercise interaction with engine shaders, upload paths, windows and the editor. `Playgrounds/` provides visual and performance checks. |
 | ZenAssetProcessor | The processor build registers its own component tests. |
 
-The [local split verification record](Doc/LibrarySplitVerification.md) maps the original suites to their owners and records the runs.
+The [local split verification record](Docs/LibrarySplitVerification.md) maps the original suites to their owners and records the runs.
 
-GPU suites expect a Vulkan device. `tools/check_pr.py` builds and runs registered
-Debug/Release CTest suites. `tools/verify_rhi_production.py --smoke --setup=scene.zenrender`
+GPU suites expect a Vulkan device. `Tools/check_pr.py` builds and runs registered
+Debug/Release CTest suites. `Tools/verify_rhi_production.py --smoke --setup=scene.zenrender`
 adds ZenApp startup checks across inline/threaded RHI and async off/on; supply its
 `--build-dir` and `--output` arguments. Python tools retain offline capture analysis
-and direct ZenApp Nsight profiling. Historical image measurements remain in `Doc`.
+and direct ZenApp Nsight profiling. Historical image measurements remain in `Docs`.
 
 ## Code review skill
 
@@ -420,12 +427,12 @@ Use $skill-installer to install https://github.com/proton991/ZenEngine/tree/main
 
 | Topic | Documents |
 | --- | --- |
-| RHI | [Binding and lifetime contracts](ZenRHI/include/ZenRHI/README.md) · [Error handling](Doc/RHIErrorHandlingPlan.md) · [Improvement plan](Doc/RHIImprovementPlan.md) |
-| ZenRender | [Architecture](Doc/ZenRenderPlan.md) · [Integration and verification](Doc/ZenRenderVerification.md) · [Using the graph](https://github.com/proton991/ZenRender/blob/main/docs/RDG.md) |
-| RenderCore | [Render graph design](Doc/DevLogs/RenderGraphDesign.md) · [RDG/RenderCore analysis](Doc/RDGRenderCoreAnalysisAndPlan.md) · [RDG metrics](Doc/RDGMetrics.md) |
-| Threading and queues | [RenderCore/RHI threading](Doc/RenderCoreRHIThreadingPlan.md) · [Async compute](Doc/AsyncComputeImplementationPlan.md) · [Synchronization simplification](Doc/SynchronizationSimplificationPlan.md) |
-| Global illumination | [Voxel GI plan](Doc/VoxelGIImplementationPlan.md) · [Verification](Doc/VoxelGIVerification.md) · [Performance](Doc/VoxelGIPerformance.md) · [Voxelization calibration](Doc/VoxelizationCalibration.md) |
-| Assets and tools | [glTF scene import](Doc/GLTFSceneImport.md) · [Engine profiling](Doc/EngineProfiling.md) · [UI integration review](Doc/UIIntegrationReview.md) |
+| RHI | [Binding and lifetime contracts](ZenRHI/Include/ZenRHI/README.md) · [Error handling](Docs/RHIErrorHandlingPlan.md) · [Improvement plan](Docs/RHIImprovementPlan.md) |
+| ZenRender | [Architecture](Docs/ZenRenderPlan.md) · [Integration and verification](Docs/ZenRenderVerification.md) · [Using the graph](https://github.com/proton991/ZenRender/blob/main/Docs/RDG.md) |
+| RenderCore | [Render graph design](Docs/DevLogs/RenderGraphDesign.md) · [RDG/RenderCore analysis](Docs/RDGRenderCoreAnalysisAndPlan.md) · [RDG metrics](Docs/RDGMetrics.md) |
+| Threading and queues | [RenderCore/RHI threading](Docs/RenderCoreRHIThreadingPlan.md) · [Async compute](Docs/AsyncComputeImplementationPlan.md) · [Synchronization simplification](Docs/SynchronizationSimplificationPlan.md) |
+| Global illumination | [Voxel GI plan](Docs/VoxelGIImplementationPlan.md) · [Verification](Docs/VoxelGIVerification.md) · [Performance](Docs/VoxelGIPerformance.md) · [Voxelization calibration](Docs/VoxelizationCalibration.md) |
+| Assets and tools | [glTF scene import](Docs/GLTFSceneImport.md) · [Engine profiling](Docs/EngineProfiling.md) · [UI integration review](Docs/UIIntegrationReview.md) |
 
 ## Current limitations and next steps
 
@@ -437,8 +444,8 @@ Use $skill-installer to install https://github.com/proton991/ZenEngine/tree/main
 - Up to 32 punctual lights; fixed bindless heaps of 2048 2D textures, 64 cube textures and
   128 samplers.
 - Refraction uses a single opaque-scene snapshot. See the
-  [glTF practical limits](Doc/GLTFSceneImport.md#practical-limits).
-- Next: hybrid voxel GI ([plan](Doc/HardwareRayQueryEnvironmentLightingPlan.md)). Sampled,
+  [glTF practical limits](Docs/GLTFSceneImport.md#practical-limits).
+- Next: hybrid voxel GI ([plan](Docs/HardwareRayQueryEnvironmentLightingPlan.md)). Sampled,
   temporally filtered sky light removes those strips first. Hardware ray queries then add
   triangle-accurate visibility, bounce and reflections, with voxel rays as the fallback.
 
@@ -451,13 +458,13 @@ Use $skill-installer to install https://github.com/proton991/ZenEngine/tree/main
 
 Image-based lighting with a separate `SkyboxRenderer` for environment processing.
 
-![Historical renderer with PBR and IBL](Doc/imgs/basic_pbr_ibl.png)
+![Historical renderer with PBR and IBL](Docs/Imgs/basic_pbr_ibl.png)
 
 ### M3 · 2025-02-02: scene-graph renderer
 
 Refined VulkanRHI and RenderCore V2, with a scene-graph based renderer and static PBR lighting.
 
-![Historical renderer with static lighting](Doc/imgs/scene_renderer_demo.png)
+![Historical renderer with static lighting](Docs/Imgs/scene_renderer_demo.png)
 
 ### M2 · 2024-10-21: VulkanRHI and RenderCore V2
 
@@ -466,17 +473,17 @@ The RHI and render framework were rewritten from scratch and validated with port
 
 | hello_triangle (textured) | gears |
 | :---: | :---: |
-| ![hello_triangle_textured](Doc/imgs/hello_triangle_textured.png) | ![gears](Doc/imgs/gears.png) |
+| ![hello_triangle_textured](Docs/Imgs/hello_triangle_textured.png) | ![gears](Docs/Imgs/gears.png) |
 
 ### M1 · 2024-01-03: first PBR
 
 A Vulkan abstraction layer, a simple render graph, a scene graph and PBR with static point lights.
 
-![Sponza with simple PBR](Doc/imgs/PBR-Simple.png)
+![Sponza with simple PBR](Docs/Imgs/PBR-Simple.png)
 
 ### M0 · 2023-10-02: Hello, Triangle
 
-![Hello Triangle](Doc/imgs/HelloTriangle.png)
+![Hello Triangle](Docs/Imgs/HelloTriangle.png)
 
 The M0–M2 demos were removed in the RHI cleanup; their code remains in Git history.
 

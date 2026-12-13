@@ -1,6 +1,10 @@
-#include "Math/Math.h"
+#include "Graphics/RenderCore/RenderCoreDefs.h"
+#include "Graphics/RenderCore/RenderConfig.h"
+#include "ZenRender/Renderer/ShaderPrograms.h"
+#include "Graphics/RenderCore/RenderingSettings.h"
+#include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
-#include "Graphics/RenderCore/V2/ScenePresentation.h"
+#include "Graphics/RenderCore/ScenePresentation.h"
 #include "AssetTools/SceneTools.h"
 #include "EditorApplication.h"
 #include "RenderGraphWindow.h"
@@ -15,7 +19,7 @@
 #include "Platform/ConfigLoader.h"
 #include "Editor/Model/EditorText.h"
 #include "ZenRHI/RHIDeviceDesc.h"
-#include "Graphics/RenderCore/V2/ShaderProgram.h"
+#include "ZenRender/Runtime/ShaderProgram.h"
 #include "AssetLib/TextureLoader.h"
 #include <spdlog/sinks/base_sink.h>
 #include <chrono>
@@ -155,8 +159,7 @@ public:
             m_window->Maximize();
         }
 
-        m_device = MakeUnique<rc::RenderDevice>(RHIAPIType::eVulkan, 2,
-                                                m_options.threaded ? RHIExecutionMode::eThreaded : RHIExecutionMode::eInline);
+        m_device = rc::CreateRenderDevice(2, m_options.threaded ? RHIExecutionMode::eThreaded : RHIExecutionMode::eInline);
 
         int framebufferWidth                     = 0;
 
@@ -168,40 +171,37 @@ public:
 
         framebufferHeight                        = int(framebuffer.height);
 
-        m_present = m_device->CreateViewport(m_window->GetRHIWindowHandle(), uint32_t(std::max(framebufferWidth, 1)),
-                                             uint32_t(std::max(framebufferHeight, 1)), true);
+        m_present  = m_device->CreateViewport(m_window->GetRHIWindowHandle(), uint32_t(std::max(framebufferWidth, 1)),
+                                              uint32_t(std::max(framebufferHeight, 1)), true);
 
-        rc::ShaderProgramManager::GetInstance().BuildShaderPrograms(m_device.Get());
-
+        bool valid = rc::BuildShaderPrograms(*m_device, rc::RenderConfig::GetInstance().hybridHitStream);
         m_device->Init(m_present);
 
-        m_device->InitializeRendererServer();
-
-        bool giEnabled = true;
-        platform::ConfigLoader::GetInstance().ReadBool("voxel_gi_enabled", giEnabled);
-        m_device->GetRendererServer()->SetRenderOption(
-            m_options.mode.value_or(giEnabled ? rc::RenderOption::eVoxelGI : rc::RenderOption::ePBR));
-
-        float scale = 1;
-
-        scale       = m_window->GetUIScale();
-
-        scale       = m_options.scale > 0 ? m_options.scale : scale;
-
-        bool valid  = m_ui.Init(*m_window, {true, scale, m_options.scale <= 0, 15.0f});
-
+        const float scale = m_options.scale > 0 ? m_options.scale : m_window->GetUIScale();
+        if (valid)
+        {
+            const platform::ConfigLoader& settings = platform::ConfigLoader::GetInstance();
+            m_server       = MakeUnique<rc::RendererServer>(*m_device, rc::LoadRendererSettings(settings));
+            bool giEnabled = true;
+            settings.ReadBool("voxel_gi_enabled", giEnabled);
+            m_server->SetRenderOption(m_options.mode.value_or(giEnabled ? rc::RenderOption::eVoxelGI : rc::RenderOption::ePBR));
+            valid = m_ui.Init(*m_window, {true, scale, m_options.scale <= 0, 15.0f});
+        }
+        else
+        {
+            LOGE("Failed to initialize scene shader programs");
+        }
         if (valid)
         {
             ApplyEditorTheme(scale);
+            m_renderer = MakeUnique<ui::ImGuiRenderer>(*m_device);
+            valid      = m_renderer->Init(m_ui.GetFonts());
         }
-
-        m_renderer   = MakeUnique<ui::ImGuiRenderer>(*m_device);
-
-        valid        = valid && m_renderer->Init(m_ui.GetFonts());
-
-        m_controller = MakeUnique<EditorController>(*m_device);
-
-        valid        = valid && m_controller->Init();
+        if (valid)
+        {
+            m_controller = MakeUnique<EditorController>(*m_device);
+            valid        = m_controller->Init();
+        }
 
         if (valid)
         {
@@ -683,7 +683,7 @@ public:
                 {
                     capture = m_graphWindow->PrepareCapture(*m_controller, m_context->sceneVisible, m_window->IsMinimized());
                 }
-                const rc::RenderFrameResult result = m_device->GetRendererServer()->DispatchRenderWorkloads(
+                const rc::RenderFrameResult result = m_server->DispatchRenderWorkloads(
                     viewport.GetRenderView(), this, m_context->sceneVisible && !m_controller->IsPreviewFrozen(), nullptr,
                     capture);
                 if (capture != nullptr)
@@ -823,7 +823,7 @@ public:
 
             m_controller.Reset();
 
-            rc::ShaderProgramManager::GetInstance().Destroy();
+            m_server.Reset();
 
             m_device->Destroy();
 
@@ -863,6 +863,7 @@ private:
     UniquePtr<platform::NativeWindow>    m_window;
     UniquePtr<EditorWindowChrome>        m_windowChrome;
     UniquePtr<rc::RenderDevice>          m_device;
+    UniquePtr<rc::RendererServer>        m_server;
     RHIViewport*                         m_present{nullptr};
     RHITexture*                          m_iconTexture{nullptr};
     ui::UIContext                        m_ui;

@@ -1,6 +1,6 @@
 #pragma once
 #include <span>
-#include "Graphics/RenderCore/V2/RenderingSettings.h"
+#include "Graphics/RenderCore/RenderingSettings.h"
 #include "ZenRHI/RHIDeviceDesc.h"
 #include "ZenRHI/RHIThread.h"
 #include "Runtime/NavigationCamera.h"

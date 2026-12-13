@@ -1,7 +1,7 @@
 #pragma once
-#include "Math/Math.h"
+#include "ZenRender/Scene/Math.h"
 #include "Editor/Model/EditorCamera.h"
-#include "Graphics/RenderCore/V2/RenderingSettings.h"
+#include "Graphics/RenderCore/RenderingSettings.h"
 #include "imgui.h"
 
 namespace zen::editor
