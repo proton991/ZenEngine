@@ -82,6 +82,29 @@ Relevant implementation references are [RenderSettingsPanel](../ZenEditor/ImGui/
 The existing runtime debug UI is a behavior reference; ZenEditor must not depend
 on its widgets or the sample application.
 
+## Startup pipeline preparation
+
+Before opening a scene, ZenEditor loads the native Vulkan pipeline cache from
+`pipeline-cache.bin` in the editor settings directory. On Windows the default
+directory is `%LOCALAPPDATA%\ZenEngine\ZenEditor`. The `--settings-dir` option
+also isolates this file. A missing, oversized or incompatible snapshot leaves
+the device free to create the pipelines. A clean shutdown atomically replaces
+the snapshot, subject to a 64 MiB limit. ZenApp keeps its explicit
+`--pipeline-cache` option.
+
+For hardware GI with screen probes, the editor shows **Compiling shaders...**
+and counts completed pipelines before requesting an asset. RenderCore selects
+the costly world-cache, screen-probe, glossy and transparent forward pipelines
+for binary, thin and volume materials using the device capabilities. The first
+launch can therefore take longer than opening a single scene. The default
+threaded path pumps window events while each pipeline is pending. Inline mode
+can process events between pipeline creations. Other modes, unusual material
+layouts and settings changed after startup may still create pipelines on demand.
+
+See [ScenePipelineWarmup](../ZenRender/Source/Renderer/ScenePipelineWarmup.cpp),
+[EditorApplication](../ZenEditor/App/EditorApplication.cpp) and the
+[cache recovery test](../ZenTest/AppEditor/Editor/PipelineCache.cmake).
+
 ## One Rendering panel
 
 Retain the existing `RenderSettings` panel ID for saved layouts and rename its

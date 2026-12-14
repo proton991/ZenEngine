@@ -23,6 +23,10 @@ else()
     zen_update_subproject_checkout(ZenRender "${ZEN_RENDER_SOURCE_DIR}")
     # ZenCore composes scene features. Standalone ZenRender still defaults to RDG only.
     set(ZENRENDER_BUILD_RENDERCORE ON)
+    if(ZEN_BUILD_EDITOR)
+        # The editor polls pipeline tickets while it pumps startup window events.
+        set(ZENRENDER_ENABLE_ASYNC_PIPELINES ON)
+    endif()
     if(BUILD_TESTING AND NOT DEFINED ZENRENDER_BUILD_TESTS)
         set(ZENRENDER_BUILD_TESTS ON CACHE BOOL "Build RDG tests")
     endif()

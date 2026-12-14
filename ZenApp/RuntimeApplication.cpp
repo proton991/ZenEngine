@@ -12,6 +12,7 @@
 #include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "RuntimeApplication.h"
+#include "Runtime/PipelineCacheFile.h"
 #include "RuntimeLog.h"
 #include "AssetLib/SceneLoader.h"
 #include "SceneGraph/Material.h"
@@ -154,7 +155,7 @@ public:
         }
         if (result == RuntimeExit::Success && !m_options.pipelineCache.empty() && !m_device->AreSubmissionsBlocked())
         {
-            SavePipelineCache();
+            SavePipelineCache(m_options.pipelineCache, m_device->GetRHI());
         }
         if (!m_error.empty())
         {
@@ -174,43 +175,6 @@ private:
             m_error = "Camera path pose at frame " + std::to_string(frame) + " is not a valid camera";
         }
         return valid;
-    }
-
-    static constexpr size_t PipelineCacheLimit = 64 * 1024 * 1024;
-
-    void ReadPipelineCache()
-    {
-        std::ifstream        input(std::filesystem::u8path(m_options.pipelineCache), std::ios::ate | std::ios::binary);
-        const std::streamoff size = input ? static_cast<std::streamoff>(input.tellg()) : 0;
-        std::vector<uint8_t> bytes;
-        if (size > 0 && size <= PipelineCacheLimit)
-        {
-            bytes.resize(static_cast<size_t>(size));
-            if (!input.seekg(0).read(reinterpret_cast<char*>(bytes.data()), size))
-            {
-                bytes.clear();
-            }
-        }
-        rc::RenderConfig::GetInstance().rhiDevice.SetPipelineCacheSeed(std::move(bytes));
-    }
-
-    void SavePipelineCache()
-    {
-        std::vector<uint8_t> bytes;
-        const RHIError       error = m_device->GetRHI().SnapshotPipelineCache(PipelineCacheLimit, bytes);
-        if (error.IsFailure())
-        {
-            LOGW("Pipeline cache snapshot failed: {} ({})", error.operation, error.nativeCode);
-        }
-        else if (WriteRuntimeFileAtomically(std::filesystem::u8path(m_options.pipelineCache),
-                                            {reinterpret_cast<const char*>(bytes.data()), bytes.size()}))
-        {
-            LOGI("Saved pipeline cache ({} bytes)", bytes.size());
-        }
-        else
-        {
-            LOGW("Could not publish pipeline cache {}", m_options.pipelineCache);
-        }
     }
 
     bool KeepRunning() const
@@ -837,7 +801,7 @@ private:
             UniquePtr<platform::NativeWindow> window = RuntimeWindow::CreateNativeWindow(settings);
             if (!m_options.pipelineCache.empty())
             {
-                ReadPipelineCache();
+                ReadPipelineCache(m_options.pipelineCache, rhiDesc);
             }
             m_device =
                 rc::CreateRenderDevice(m_setup.run.framesInFlight, m_setup.run.rhiMode, m_setup.rendering.gi.asyncCompute);

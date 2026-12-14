@@ -1,12 +1,16 @@
 #include "Graphics/RenderCore/RenderCoreDefs.h"
 #include "Graphics/RenderCore/RenderConfig.h"
 #include "ZenRender/Renderer/ShaderPrograms.h"
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+#    include "ZenRender/Renderer/ScenePipelineWarmup.h"
+#endif
 #include "Graphics/RenderCore/RenderingSettings.h"
 #include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/ScenePresentation.h"
 #include "AssetTools/SceneTools.h"
 #include "EditorApplication.h"
+#include "Runtime/PipelineCacheFile.h"
 #include "RenderGraphWindow.h"
 #include "Editor/ImGui/EditorContext.h"
 #include "Editor/ImGui/EditorWorkspace.h"
@@ -134,7 +138,12 @@ public:
             rc::RenderConfig::GetInstance().rhiDevice.SetValidationEnabled(m_options.validation.value());
         }
 
-        rc::RenderConfig::GetInstance().rhiDevice.SetGPUMemoryStats(true);
+        m_settings         = m_options.settingsDirectory.empty() ? GetDefaultEditorSettingsDirectory()
+                                                                 : std::filesystem::u8path(m_options.settingsDirectory);
+        m_pipelineCache    = PathToUtf8(m_settings / "pipeline-cache.bin");
+        RHIDeviceDesc& rhi = rc::RenderConfig::GetInstance().rhiDevice;
+        rhi.SetGPUMemoryStats(true);
+        runtime::ReadPipelineCache(m_pipelineCache, rhi);
 
         // Hidden until initialization completes; a pending maximize applies when shown.
         const platform::WindowConfig config{platform::BuildApplicationTitle("ZenEditor"), true, 1440, 900, 0, false};
@@ -205,9 +214,6 @@ public:
 
         if (valid)
         {
-            m_settings = m_options.settingsDirectory.empty() ? GetDefaultEditorSettingsDirectory()
-                                                             : std::filesystem::u8path(m_options.settingsDirectory);
-
             LoadEditorPreferences(m_settings, m_controller->GetPreferences());
 
 #if defined(ZEN_MACOS)
@@ -254,11 +260,6 @@ public:
             m_context->nativeFileDialog = platform::NativeWindow::SupportsFileDialogs();
 
             m_workspace->Initialize(*m_context);
-
-            if (!m_options.scene.empty())
-            {
-                m_controller->RequestLoad(m_options.scene);
-            }
 
             // Appear once, at the final size; the first frame presents after the resize.
             if (!m_options.hidden)
@@ -497,9 +498,109 @@ public:
         }
     }
 
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    bool DrawShaderProgress(size_t ready, size_t total)
+    {
+        bool                         valid  = m_device->PollFrameSubmissions();
+        const platform::WindowExtent extent = m_window->GetFramebufferExtent();
+        if (valid && extent.width && extent.height && !m_window->IsMinimized())
+        {
+            if (m_present->GetWidth() != extent.width || m_present->GetHeight() != extent.height)
+            {
+                m_device->ProcessViewportResize(extent.width, extent.height);
+            }
+            m_ui.BeginFrame(1.0f / 60.0f, m_present->GetWidth(), m_present->GetHeight());
+            const ImGuiViewport* viewport = ImGui::GetMainViewport();
+            const float          scale    = EditorScale();
+            ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+            ImGui::SetNextWindowSize({std::min(390.0f * scale, viewport->Size.x), 116.0f * scale});
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20 * scale, 16 * scale));
+            if (ImGui::Begin("##ShaderProgress", nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs
+                                 | ImGuiWindowFlags_NoDocking))
+            {
+                ImGui::TextUnformatted("Compiling shaders...");
+                ImGui::Spacing();
+                ImGui::ProgressBar(float(ready) / float(total), ImVec2(-1, 8 * scale), "");
+                ImGui::Spacing();
+                ImGui::TextDisabled("%zu of %zu pipelines ready", ready, total);
+            }
+            ImGui::End();
+            ImGui::PopStyleVar();
+            m_ui.EndFrame();
+            const rc::RenderFrameResult result =
+                m_server->DispatchRenderWorkloads(m_controller->GetViewport().GetRenderView(), this, false);
+            m_device->NextFrame();
+            valid = result != rc::RenderFrameResult::eFailed && result != rc::RenderFrameResult::eBlocked;
+        }
+        return valid;
+    }
+
+    bool PrepareScenePipelines()
+    {
+        using Clock  = std::chrono::steady_clock;
+        using Status = rc::PipelinePreparationStatus;
+        const HeapVector<rc::ScenePipelineWarmup> requests =
+            rc::GetScenePipelineWarmups(*m_device, m_server->GetEffectiveVoxelGISettings().cone);
+        bool              valid = true;
+        size_t            ready = 0;
+        Clock::time_point redraw{};
+        for (const rc::ScenePipelineWarmup& request : requests)
+        {
+            m_window->Update(false);
+            if (m_window->ShouldClose())
+            {
+                break;
+            }
+            if (Clock::now() >= redraw)
+            {
+                valid = DrawShaderProgress(ready, requests.size());
+                if (!valid)
+                {
+                    break;
+                }
+                redraw = Clock::now() + std::chrono::milliseconds(100);
+            }
+            // Pipeline creation shares the RHI worker with presentation. Pump native events
+            // while it compiles, and submit progress frames only between jobs.
+            rc::PipelinePreparationResult result = request.TryPrepare(*m_device);
+            while (result.status == Status::ePending && !m_window->ShouldClose())
+            {
+                platform::NativeWindow::WaitEvents(0.005);
+                result = request.TryPrepare(*m_device);
+            }
+            if (result.status == Status::eReady)
+            {
+                ++ready;
+            }
+            else if (!m_window->ShouldClose())
+            {
+                LOGW("Pipeline warmup deferred for {}", request.program.CStr());
+                valid = !m_device->AreSubmissionsBlocked();
+                if (!valid || result.status == Status::eBusy)
+                {
+                    break;
+                }
+            }
+        }
+        LOGI("Editor startup pipelines ready: {}/{}", ready, requests.size());
+        return valid;
+    }
+#endif
+
     int Run()
     {
-        bool valid                                     = Initialize();
+        bool valid = Initialize();
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+        if (valid && m_server->GetRenderOption() == rc::RenderOption::eVoxelGI)
+        {
+            valid = PrepareScenePipelines();
+        }
+#endif
+        if (valid && !m_window->ShouldClose() && !m_options.scene.empty())
+        {
+            m_controller->RequestLoad(m_options.scene);
+        }
 
         uint32_t frame                                 = 0;
 
@@ -529,7 +630,7 @@ public:
             }
         }
 
-        Shutdown();
+        Shutdown(valid);
 
         return valid ? 0 : 1;
     }
@@ -712,8 +813,9 @@ public:
 
                 m_device->NextFrame();
 
-                // Smoke actions and graph captures exercise the loaded scene, after asynchronous startup.
-                if ((!m_options.smokeTest && m_options.graphCapture.empty()) || !m_controller->GetLoadState().IsActive())
+                // Count scene captures and smoke actions from the end of asynchronous loading.
+                if ((!m_options.smokeTest && m_options.graphCapture.empty() && m_options.sceneCapture.empty())
+                    || !m_controller->GetLoadState().IsActive())
                 {
                     ++frame;
                 }
@@ -767,7 +869,7 @@ public:
         return valid;
     }
 
-    void Shutdown()
+    void Shutdown(bool cleanExit)
     {
         if (m_window)
         {
@@ -825,6 +927,11 @@ public:
 
             m_server.Reset();
 
+            if (cleanExit && !m_device->AreSubmissionsBlocked())
+            {
+                runtime::SavePipelineCache(m_pipelineCache, m_device->GetRHI());
+            }
+
             m_device->Destroy();
 
             m_device.Reset();
@@ -875,6 +982,7 @@ private:
     UniquePtr<EditorContext>             m_context;
     UniquePtr<EditorWorkspace>           m_workspace;
     std::filesystem::path                m_settings;
+    std::string                          m_pipelineCache;
     bool                                 m_editorSyncedForPlay{false};
     bool                                 m_editorRenderPaused{false};
     bool                                 m_exitRequested{false};

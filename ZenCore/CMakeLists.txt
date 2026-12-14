@@ -108,7 +108,11 @@ add_library(ZenCore)
 if(WIN32)
     target_sources(ZenCore PRIVATE Source/Platform/Win32CommandLine.cpp)
 endif()
-target_sources(ZenCore PRIVATE Source/Runtime/NavigationCamera.cpp Source/Runtime/RuntimeLaunchSettings.cpp)
+target_sources(ZenCore PRIVATE
+    Source/Runtime/NavigationCamera.cpp
+    Source/Runtime/PipelineCacheFile.cpp
+    Source/Runtime/RuntimeLaunchSettings.cpp
+)
 
 # Runtime setup loading is needed even when source import tools are disabled.
 if(NOT TARGET simdjson)
