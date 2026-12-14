@@ -161,7 +161,7 @@ flowchart LR
 
 ### GI pass count in ZenEditor
 
-The 2026-12-13 editor capture showed **65 live, displayed passes for view 0**. The graph had 18 native features. The diagram describes their dependencies, so its node count does not predict the number of RDG passes.
+The 2026-12-13 editor capture showed **65 live, displayed passes for view 0**. This is the baseline for [GI refinement](ZenRenderGIRefinementPlan.md). The graph had 18 native features. The diagram describes their dependencies, so its node count does not predict the number of RDG passes.
 
 The scene was `NewSponza_Main_glTF_003.gltf` at 1920 × 1080 using the opening camera. Eye was (5.7509418e-08, 0, 1.3156621), camera angles were (−1.5707964, 0) and vertical field of view was 1.2217305 radians. The optimal preset selected hardware ray tracing, screen probes at divisor 1, spatiotemporal filtering, ray-traced shadow reuse, reflections and the world cache. Requested and effective algorithms were GI. The debug view was Final, search was empty, **Show culled** was off and **Hide host passes** was off.
 
@@ -194,7 +194,7 @@ Only two pass names repeat. [WorldRadianceCache](../ZenRender/Source/Features/GI
 
 **For the GI review**, examine IDs 43–49 inside ScreenProbeGather. They include `GlossyUncovered`, edge argument reset, coverage, shading, bounce, combine and `GlossyUncoveredEdges`. Check their coverage and downstream use before judging redundancy. This audit changed no GI algorithm or pass count target.
 
-**Separate future work** — Select a scene, camera and artifact with the user before changing GI algorithms, trimming passes or investigating visual quality. Keep oracle thresholds intact. Performance benchmarking is outside this architecture effort.
+The [GI refinement plan](ZenRenderGIRefinementPlan.md) tracks subsequent changes, visual checks and timing comparisons for this view. The counts and IDs above refer to the original capture.
 
 ## Visual authoring in ZenEditor
 

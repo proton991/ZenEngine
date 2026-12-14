@@ -24,7 +24,7 @@ Open the editor's render graph and search by pass name or feature instance. The 
 | --- | --- |
 | [Workspace](../ZenRender/Source/Features/WorkspaceFeature.cpp) | Select the scene texture or back buffer. Clear the workspace when needed. |
 | [Visibility](../ZenRender/Source/Features/GI/VisibilityFeature.cpp) | Record visibility preparation and check shadow resources before choosing the GBuffer layout. |
-| [Skybox](../ZenRender/Source/Features/SkyboxFeature.cpp) | Render the environment to the selected color attachment. |
+| [Skybox](../ZenRender/Source/Features/SkyboxFeature.cpp) | Prepare the environment and publish sky visibility. Draw the background when forward lighting does not replace it. |
 | [SceneCulling](../ZenRender/Source/Features/SceneCullingFeature.cpp) | Select visible draws and supply indirect arguments. |
 | [GBuffer](../ZenRender/Source/Features/GBufferFeature.cpp) | Record geometry passes and publish surface, depth and receiver textures. |
 | [Voxelization](../ZenRender/Source/Features/GI/VoxelizationFeature.cpp) | Update the voxel representation when required. |
@@ -47,7 +47,7 @@ Each feature declares its contract in `Type()`. Its `Build()` method can emit ze
 
 Keep scene policy and resource ownership in ZenCore. Declare typed ports and a factory, then connect a named instance to its inputs. Publish graph handles for textures and buffers. A borrowed host value must live through its last consumer. The scene features store intermediate values on the producing instance and refresh them on each build. A deferred callback needs its own valid storage through execution.
 
-[SkyboxFeature](../ZenRender/Source/Features/SkyboxFeature.cpp) is a small example. It binds the selected scene, camera and environment to the graphics pass and publishes the color handle. The feature also publishes the visibility flag for the forward background. The environment service can prepare textures outside a scene frame. [GBufferFeature](../ZenRender/Source/Features/GBufferFeature.cpp) illustrates sharing several handles in a typed value. Consumers use the returned textures directly.
+[SkyboxFeature](../ZenRender/Source/Features/SkyboxFeature.cpp) is a small example. It prepares the environment and publishes the color handle and sky visibility. When forward lighting supplies a full-view HDR background, it leaves the color target untouched for tone mapping. Standalone skybox builds and partial views keep the draw or clear. The environment service can prepare textures outside a scene frame. [GBufferFeature](../ZenRender/Source/Features/GBufferFeature.cpp) illustrates sharing several handles in a typed value. Consumers use the returned textures directly.
 
 Use an explicit `RenderGraph&` for helpers that declare work. The frame device selects the current graph for a scene or its precache. The host can separately prepare static acceleration structures and initialize probe histories during loading. A diagnostic view can skip lighting. In that case the server leaves the previous view's hybrid history untouched.
 

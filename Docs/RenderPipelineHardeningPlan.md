@@ -373,6 +373,8 @@ graphics queue; async compute carries only construction work.
 | `ForwardHiZ` (one dispatch for every mip), `ForwardCull`, `ForwardPrefix`, `ForwardCullScan`, `ForwardEmit` | ✓ | ✓ | Output mips | 0.12 HiZ |
 | `ForwardTranslucent`, `ForwardToneMap` | ✓ | ✓ | Output | 1.52 / 0.05 |
 
+The table records the original profile. Since [GI refinement](ZenRenderGIRefinementPlan.md), the transparent fixture uses `ForwardBackground` without `SkyboxDraw`. The hardware path reuses `LightOccluders` until its inputs change.
+
 HW times are the medians of `build/render-hardening-phase4-compact-visibility` (3840x2160,
 1920x1080 GI, New Sponza). Budgets: the eight denoise/upsample passes ≤ 7 ms (6.98 ms there); the
 RT trace, ReSTIR and visibility passes must not exceed the query passes they replace (open:

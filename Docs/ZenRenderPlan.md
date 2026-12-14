@@ -315,4 +315,4 @@ Compose an offscreen color producer, a temporal filter and [presentation](https:
 ## Deferred decisions
 
 - [ ] **Rendering language.** Decide syntax and tooling after exercising the feature and pipeline contracts in C++.
-- [ ] **GI refinement.** At the start of that work, ask the user which scene, camera, capture or visible artifact to prioritize. Then agree on reproduction and acceptance criteria before planning pass reduction, unused-code removal and artifact fixes. Preserve current providers and oracle thresholds in the meantime.
+- [ ] **[GI refinement](ZenRenderGIRefinementPlan.md).** Work started on the full Sponza opening frame. Preserve output while reducing work, then remove unused code and investigate remaining artifacts.
