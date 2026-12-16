@@ -714,7 +714,7 @@ bool RenderScene::UpdateMaterial(uint32_t material, const sg::MaterialData& sour
 
     if (valid)
     {
-        StoreNormalMapBindings(material, sourceData, data);
+        StoreMaterialBindings(material, sourceData, data);
     }
     if (valid && std::memcmp(&m_materialsData[material], &data, sizeof(data)) != 0)
     {

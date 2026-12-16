@@ -18,6 +18,21 @@ Skin and morph deformation run during runtime construction and animation. Indepe
 
 PNG/JPEG, `EXT_texture_webp`, and `KHR_texture_basisu` decode to RGBA pixels. Authored Basis Universal mip chains upload without regeneration. Color textures use sRGB and data textures use linear formats, including distinct interpretations of shared sources. Equivalent image/sampler/color-space definitions and samplers are deduplicated. Filtering, wrapping, arbitrary UV sets, and `KHR_texture_transform` apply in material, shadow, and voxel sampling.
 
+### GPU storage of material maps
+
+The scene loader checks linear RGBA8 images with a single layer, a single view format and no authored mip chain.
+If every texel has zero red and opaque alpha, it uploads green and blue to RG8. If blue is also zero everywhere,
+it uploads green to R8. A sampled image view restores the original channel order and constants. This preserves
+the texture resolution and the sampled roughness and metalness values. The loader keeps RGBA8 when the device
+lacks the required copy, blit or linear filtering capabilities. CPU pixels and asset files stay unchanged.
+
+Raw model opens use the Desktop profile by default. The asset processor generates mipmaps and tries BC7, BC5
+or BC4 compression before upload. Eligible images left uncompressed can still benefit from channel packing.
+Select **Assets → Source processing → Reference** in ZenEditor to preserve the original texture values.
+Both profiles load all selected textures into GPU memory.
+The [texture processing options](../ZenAssetProcessor/Docs/TextureProcessing.md) describe the cook flags
+and the quality checks that can retain an image in its original format.
+
 ## Async loading and parallel processing
 
 `asset::LoadScene` returns one owning CPU scene and geometry result.

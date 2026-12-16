@@ -16,8 +16,8 @@ universal cap across scenes or memory categories.
 2. Add one or more glTF, GLB, FBX or OBJ source files using the native picker or
    the path field. Models retain their authored placement.
 3. Browse or enter an output folder and a scene name containing letters, digits, `_` or `-`.
-4. Choose optional texture compression and import worker count. Lights are preserved;
-   runtime light controls belong in Rendering.
+4. Review texture compression (enabled by default) and the import worker count.
+   Imported lights are preserved. Adjust them under Rendering.
 5. Choose **Preprocess models**, then **Open processed scene** when it succeeds.
 
 The page owns a `zenassetc` child process. Import/cook memory belongs to that
@@ -39,10 +39,37 @@ memory tradeoff; it does not change the sequential model build order.
 Output consists of a small `.zenscene` manifest and immutable native packages in
 `models/`, rather than one combined package. Cached jobs are reusable. Default
 processing uses Zstandard, meshoptimizer transport and vertex-fetch optimization
-without changing texture pixels or vertex precision. Optional BC7/BC5/BC4
-compression and mip generation use the existing quality guards and fallbacks;
-they are not lossless. The external compiler has its own admission budget and
+while preserving vertex precision. Mip generation and BC7/BC5/BC4 compression
+are enabled by default. Compression is lossy. Each image that fails a quality
+check retains its source pixels. Clear **Compress textures with quality checks**
+to disable these texture operations. The external compiler has its own admission budget and
 can use more than 5 GB while importing large source models.
+
+## Raw model import costs, 16 December 2026
+
+Opening a raw model with **Desktop** selected runs the texture cook on a
+cache miss. For large assets, budget time and host RAM for that first open.
+To skip compression, select **Assets → Source processing → Reference** before
+opening the source. An existing package loads with its stored settings.
+
+The Release loader check used New Sponza Transmissive with 72 source textures
+at 4096 × 4096. Each row is one fresh Windows process calling
+`asset::LoadSourceScene` with runtime-only ownership, a directory cache and
+`readWorkers = 8`. Each profile started with no matching cache entry and then
+reopened the same source. Both loads returned 2,049,137 vertices and
+11,241,054 indices. The test checked the reported cache hit on each reopen.
+
+| Profile | Cache state | Peak process working set | Test elapsed time |
+|---|---|---:|---:|
+| Desktop (default) | Miss | 9.56 GiB | 493.15 s |
+| Desktop | Hit | 0.90 GiB | 0.75 s |
+| Reference | Miss | 3.20 GiB | 4.40 s |
+| Reference | Hit | 0.97 GiB | 0.91 s |
+
+These are single observations of CPU import and cache handling. The OS file
+cache was left intact. The measurements exclude the editor UI, GPU upload and
+rendering. See the [native 4K comparison](ZenRenderGIRefinementPlan.md#native-4k-performance-and-image-review-2026-12-16)
+for the GPU memory cost of prebuilt packages.
 
 ## Runtime storage changes
 
@@ -64,16 +91,14 @@ can use more than 5 GB while importing large source models.
   order as soon as every earlier model is composed, reducing the overlap of large
   source and destination buffers while preserving node/resource IDs and
   draw-order ties. Only models read ahead of their manifest turn wait.
-- Runtime-only source imports and source-cache hits now pass the same mutable
-  geometry ownership handoff as native loads. Default runtime glTF imports decode
-  and validate at most two textures at once while mesh processing keeps the whole
-  worker pool. They retain immutable encoded bytes, resolving decoded pixels only
-  for a bounded lease. External images are read by those decodes rather
-  than also retaining a parser-wide encoded copy. Runtime source loads await their
-  own cache publication, release imported storage, then reopen the package with
-  deferred image descriptors before graphics preparation. Canonical tool imports
-  retain asynchronous publication. Explicit texture/mesh processing uses the
-  existing resident cook path.
+- Runtime-only imports and cache hits transfer geometry ownership as native
+  loads do. On a cache miss the default **Desktop** profile keeps decoded
+  images resident for mip generation and compression. **Reference** glTF
+  imports decode and validate at most two textures at once while mesh
+  processing keeps the whole worker pool. This path retains immutable encoded
+  bytes and bounds the lifetime of decoded pixels. Runtime loads await their
+  own cache publication and use deferred image descriptors before graphics
+  preparation. Canonical tool imports can publish asynchronously.
 - Static native reads discard redundant per-vertex UV rows only when both sets
   are bit-identical to the vertex fields. Sparse, differing, skinned and morphed
   cases keep their arrays. CPU and GPU UV streams now store two floats per entry
@@ -292,15 +317,16 @@ pixels and the engine adapter copied them while asynchronous cache serialization
 could still own the imported scene. Native-package-only checks had missed this path.
 
 The processor changes in published commits `7a74c1e` and `b1bc7c4` add opt-in
-encoded image ownership and bounded external-image reads. Default runtime glTF
-opens enable it, decoding at most two images at once (`a5d4506`) while meshes use
+encoded image ownership and bounded external-image reads. Runtime glTF
+opens without processing use this path, decoding at most two images at once (`a5d4506`) while meshes use
 every import worker. Each decoded lease is released
 after use; the immutable encoded bytes do not borrow a mutable source file.
 Runtime opens await only their own cache write and reopen its deferred native
 images before preparing graphics resources. Tests compare every decoded pixel
 and mip, verify lease release and cancellation, and preserve geometry through
-cold and cached runtime loads. Explicit processing operations retain the existing
-resident cook path; this is not a general admission or eviction budget.
+cold and cached runtime loads. Processing operations, including the current
+Desktop defaults, use the resident cook path. The measurements below predate
+the change in default profile.
 
 Interactive source caches now use lossless Zstandard level 3 instead of level 12.
 The loading dialog switches from source-file counts to actual resources written,

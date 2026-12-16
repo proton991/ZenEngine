@@ -8,7 +8,7 @@ GLB, FBX and OBJ/MTL sources. `GetSceneLoadFormats` describes runtime packages, 
 discovery and editor file filters.
 
 `ImportScene` always parses a source and does not accept `.zenasset`. Its path is
-`ZenAsset::ImportScene` for source normalization, `CookScene` for explicit
+`ZenAsset::ImportScene` for source normalization, `CookScene` for
 processing, then `AdaptProcessedScene` for the engine's owning `SceneAsset`.
 The background cache writer retains that exact immutable cooked scene. It never
 reconstructs processor records from the adapted engine representation. Runtime
@@ -17,9 +17,16 @@ participates in playback.
 
 `SceneImportSettings` controls source normalization. Separate
 `SceneImportRequest::processing` and `profile` fields control cooking. The
-default `reference` profile preserves source records and rejects enabled geometry
-or texture transformations. `desktop` permits explicit processing; unknown
-profiles and invalid settings fail before source parsing or cache lookup.
+engine default is `desktop` with mip generation, BC7 quality 2 for color and data,
+BC5 for eligible normals and BC4 for eligible occlusion. The cook keeps source
+dimensions and falls back per image when quality or compatibility checks fail.
+The cold cook can increase CPU memory usage and loading time. Unchanged sources
+reuse a cache keyed by profile and processing settings. Existing packages load as stored.
+
+Call `request.UseReferenceProfile()` before importing to preserve source records.
+This selects `reference` and clears processing operations. Reference requests with
+transformations, unknown profiles and invalid settings fail before parsing or cache lookup.
+The standalone processor's own settings and CLI defaults remain unchanged.
 Cook diagnostics are retained in direct results and package metadata. Failed or
 cancelled cooking exposes no partial engine scene or cache publication.
 
@@ -168,8 +175,10 @@ Source `LoadSourceScene` requests use a `.zenasset` cache by default
 definition); the folder is ignored by Git. Explicit `.zenasset` loads work
 regardless of this setting.
 
-A miss imports the source, returns the scene immediately, and queues the cache on
-a background writer, so serialization never delays a load.
+On a miss, the loader imports the source and queues publication on a background
+writer. Canonical tool loads can return while publication runs. Runtime-only
+loads and forced recooks await their own publication. Runtime-only loads can
+then release the source images and use deferred package reads.
 `WaitForSceneAssetCacheWrites` blocks until queued publications finish and
 returns warnings for any that failed. Publication observes both request and
 shutdown cancellation through the writer's final commit check. A cancelled write

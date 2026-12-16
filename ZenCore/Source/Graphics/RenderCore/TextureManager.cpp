@@ -225,6 +225,45 @@ bool ValidSceneTexturePayload(const sg::Texture& texture, uint32_t& payloadSize)
     return valid;
 }
 
+// Uncompressed material maps often contain only G (roughness) and B (metalness).
+// Check every texel before discarding constant channels. Filtering and mip generation
+// preserve these constants, so a sampled view can reconstruct the original RGBA.
+DataFormat PackMaterialChannels(const DynamicRHI& rhi, VectorView<const uint8_t> source, HeapVector<uint8_t>& packed)
+{
+    DataFormat format     = DataFormat::eR8G8B8A8UNORM;
+    bool       compatible = !source.empty() && source.size() % 4 == 0;
+    bool       blue       = false;
+    for (size_t i = 0; compatible && i < source.size(); i += 4)
+    {
+        compatible  = source[i] == 0 && source[i + 3] == 255;
+        blue       |= source[i + 2] != 0;
+    }
+    if (compatible)
+    {
+        const DataFormat                 candidate = blue ? DataFormat::eR8G8UNORM : DataFormat::eR8UNORM;
+        const RHITextureCopyCapabilities caps      = rhi.GetTextureCopyCapabilities(candidate);
+        if (caps.transferSrc && caps.transferDst && caps.blitSrc && caps.blitDst && caps.linearFilter)
+        {
+            format              = candidate;
+            const size_t pixels = source.size() / 4;
+            packed.resize(pixels * (blue ? 2u : 1u));
+            for (size_t i = 0; i < pixels; ++i)
+            {
+                if (blue)
+                {
+                    packed[2 * i]     = source[4 * i + 1];
+                    packed[2 * i + 1] = source[4 * i + 2];
+                }
+                else
+                {
+                    packed[i] = source[4 * i + 1];
+                }
+            }
+        }
+    }
+    return format;
+}
+
 uint32_t ReadContainerWord(const HeapVector<char>& bytes, size_t offset)
 {
     uint32_t value = 0;
@@ -614,6 +653,7 @@ void TextureManager::LoadSceneTextures(const sg::Scene*             pScene,
         SharedPtr<const asset::ImagePixels, MultiThreadCounter> lease;
         const asset::ImagePixels*                               leased   = nullptr;
         bool                                                    resolved = true;
+        HeapVector<uint8_t>                                     packed;
         for (uint32_t textureIndex : order)
         {
             const sg::Texture*        source   = textures[textureIndex];
@@ -675,8 +715,14 @@ void TextureManager::LoadSceneTextures(const sg::Scene*             pScene,
             const uint64_t viewKey = (uint64_t(pSgTexture->GetArrayLayer()) << 32) | uint32_t(texFormat.format);
             if (payloadFits)
             {
+                packed.clear();
                 if (fresh)
                 {
+                    if (texFormat.format == DataFormat::eR8G8B8A8UNORM && pSgTexture->GetMipBytes().empty()
+                        && texFormat.arrayLayers == 1 && (image == nullptr || !uses[image].mixedFormats))
+                    {
+                        texFormat.format = PackMaterialChannels(m_pRenderDevice->GetRHI(), pSgTexture->GetBytes(), packed);
+                    }
                     pTexture = m_pRenderDevice->CreateTextureSampled(texFormat, {.copyUsage = true}, pSgTexture->GetName());
                     OwnTexture(pTexture);
                 }
@@ -690,7 +736,7 @@ void TextureManager::LoadSceneTextures(const sg::Scene*             pScene,
                 }
                 if (pTexture != nullptr && view == nullptr)
                 {
-                    if (texFormat.arrayLayers == 1 && pTexture->GetFormat() == texFormat.format)
+                    if (packed.empty() && texFormat.arrayLayers == 1 && pTexture->GetFormat() == texFormat.format)
                     {
                         view = pTexture->GetDefaultView();
                     }
@@ -698,6 +744,12 @@ void TextureManager::LoadSceneTextures(const sg::Scene*             pScene,
                     {
                         TextureViewFormat format;
                         format.format         = texFormat.format;
+                        if (!packed.empty())
+                        {
+                            // Absent B and A components of R8 and RG8 sample as zero and one.
+                            using Channel     = RHIComponentSwizzle;
+                            format.components = {Channel::eB, Channel::eR, Channel::eG, Channel::eA};
+                        }
                         format.dimension      = TextureDimension::e2D;
                         format.mipmaps        = texFormat.mipmaps;
                         format.baseArrayLayer = pSgTexture->GetArrayLayer();
@@ -726,8 +778,9 @@ void TextureManager::LoadSceneTextures(const sg::Scene*             pScene,
             {
                 if (pSgTexture->GetMipBytes().empty())
                 {
-                    UpdateTexture(pTexture, pSgTexture->GetBytes().size(), pSgTexture->GetBytes().data(),
-                                  texFormat.mipmaps > 1);
+                    const VectorView<const uint8_t> pixels =
+                        packed.empty() ? pSgTexture->GetBytes() : VectorView<const uint8_t>(packed.data(), packed.size());
+                    UpdateTexture(pTexture, pixels.size(), pixels.data(), texFormat.mipmaps > 1);
                 }
                 else
                 {

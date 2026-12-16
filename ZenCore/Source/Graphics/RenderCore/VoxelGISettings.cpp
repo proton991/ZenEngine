@@ -86,8 +86,11 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadBool("voxel_gi_world_cache_seed", settings.worldCacheSeed);
     valid &= config.ReadNumber("voxel_gi_world_cache_tile_size", settings.worldCacheTileSize);
     valid &= config.ReadNumber("voxel_gi_world_cache_history", settings.worldCacheHistory);
+    valid &= config.ReadNumber("voxel_gi_world_cache_budget_mib", settings.worldCacheBudgetMiB);
     valid &= config.ReadNumber("voxel_gi_world_cache_unused_frames", settings.worldCacheUnusedFrames);
     valid &= config.ReadNumber("voxel_gi_anchored_probe_history_frames", settings.anchoredProbeHistoryFrames);
+    valid &= config.ReadBool("voxel_gi_fast_probe_gather", settings.fastProbeGather);
+    valid &= config.ReadBool("voxel_gi_sample_local_lights", settings.sampleLocalLights);
     valid &= config.ReadBool("voxel_gi_screen_probes", settings.screenProbeGI);
     valid &= config.ReadBool("voxel_gi_native_shadow_reuse", settings.nativeShadowReuse);
     valid &= config.ReadBool("voxel_gi_shadow_reuse", settings.shadowReuse);
@@ -185,12 +188,15 @@ constexpr GIConfigOption kOptions[] = {
     ZEN_PIXEL_OPTION("young_receiver_samples", "true|false"),
     ZEN_PIXEL_OPTION("footprint_receivers", "true|false"),
     {"voxel_gi_anchored_probe_history_frames", "1..128", false},
+    {"voxel_gi_fast_probe_gather", "true|false", false},
+    {"voxel_gi_sample_local_lights", "true|false", false},
     ZEN_PIXEL_OPTION("world_cache_secondary_specular", "true|false"),
     ZEN_PIXEL_OPTION("world_cache_feedback", "true|false"),
     ZEN_PIXEL_OPTION("restir_specular", "true|false"),
     ZEN_PIXEL_OPTION("world_cache_seed", "true|false"),
     {"voxel_gi_world_cache_tile_size", "6..16", true},
     {"voxel_gi_world_cache_history", "1..128", true},
+    {"voxel_gi_world_cache_budget_mib", "MiB (0 = automatic)", false},
     {"voxel_gi_world_cache_unused_frames", "1..4096", true},
     {"voxel_gi_shadows", "maps|ray-traced|ray-traced-reuse", true},
     {"shadow_map_resolution", "128..2048", true},
@@ -446,9 +452,21 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     {
         value = std::to_string(cone.worldCacheHistory);
     }
+    else if (key == "voxel_gi_world_cache_budget_mib")
+    {
+        value = std::to_string(cone.worldCacheBudgetMiB);
+    }
     else if (key == "voxel_gi_world_cache_unused_frames")
     {
         value = std::to_string(cone.worldCacheUnusedFrames);
+    }
+    else if (key == "voxel_gi_fast_probe_gather")
+    {
+        value = FormatBool(cone.fastProbeGather);
+    }
+    else if (key == "voxel_gi_sample_local_lights")
+    {
+        value = FormatBool(cone.sampleLocalLights);
     }
     else if (key == "voxel_gi_anchored_probe_history_frames")
     {

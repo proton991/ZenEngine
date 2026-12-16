@@ -797,6 +797,31 @@ At 640 × 360 in Release ZenApp, the strip returned 1.0000 linear RGB against 0.
 
 The PR run after the fix passed policy, 19 unit tests and 12 GPU suites. It passed 130 of 168 visual checks, including both new horizon checks and all 21 temporal checks. All 38 failures also occurred in the preceding run. They include 29 material checks, eight reflection checks and one foliage check. The sunlit absorbing slab passed at 0.2615 p99 FLIP against 0.300, within its previous run-to-run variation. The PR tier remains red. All four GPU pass-list modes, 69 SPIR-V modules and three PG08 budgets passed separately.
 
-### Performance work deferred
+### Native 4K performance and image review, 2026-12-16
 
-Resume profiling and optimization once the GI pass responsibilities and dependencies are settled. Revisit reflection shading, probe gathering and transparency sorting with fresh 3840 × 2160 captures of a miss-heavy mirror view and a large translucent draw list. Check GPU queue overlap, shader time, bandwidth and peak memory.
+The glossy temporal pass now clamps history using a one-cell border. A single spatial dispatch performs both filter directions. Depth-writing glass draws before sorted blend layers. The [GI controls](HybridGI/GIConfiguration.md) keep **Fast probe gather** and **Sample local lights** off by default. The 768 MiB world cache budget held 2,097,152 cells in this scene.
+
+Release ZenApp ran New Sponza Transmissive on an RTX 5080 using Vulkan hardware RT. The framebuffer, rendering and GI were all 3840 × 2160. Runs used a window, threaded RHI, GPU culling, fixed steps, the same camera and light paths, and disabled VSync and async compute. Each configuration ran twice for 725 frames, excluding the first 223 frames per run. FPS uses the reciprocal of mean frame time. Peak allocation counts device-local VMA allocations. These measurements used prebuilt packages before the raw-import default changed.
+
+| Texture package | GI settings | Mean FPS | Range of run means | P95 frame time | Peak allocation |
+|---|---|---:|---:|---:|---:|
+| Reference | Full quality | 33.54 | 33.32–33.77 | 31.63 ms | 10.75 GiB |
+| Desktop4K | Full quality | 33.77 | 33.32–34.24 | 31.64 ms | 9.25 GiB |
+| Reference | Both options enabled | 41.23 | 40.01–42.54 | 26.16 ms | 10.75 GiB |
+| Desktop4K | Both options enabled | 41.24 | 40.04–42.51 | 26.15 ms | 9.25 GiB |
+
+Desktop4K kept the original dimensions and compressed 26 of 72 images. The remaining images retained their original formats. Only the two optional settings together were measured above 40 FPS in this comparison. The 60 FPS target remains open. A dedicated mirror view and large translucent draw list still need separate profiling.
+
+On the reviewed build, validation captures of Desktop4K used the same camera and light path for each mode. From frames 621–668 both were fixed. Over 47 transitions, full quality had a maximum absolute luma change of 5 on an 8-bit scale. With both options enabled, six pixel changes exceeded 8, peaking at 25. Each persisted into the following frame. In motion (frames 445–492), the average absolute difference between modes was 0.244 levels, but one 8 × 8 block averaged 37.4 levels on frame 492. Moving edges can expose local differences. These windows cannot rule out rare flicker.
+
+The PR run passed policy, 19 unit targets and 12 GPU targets. PG08 passed all three budgets. **The visual suite remains red at 129/168.** All 38 misses from the preceding push recurred. No thresholds changed.
+
+| Playground | Passed | Remaining gaps |
+|---|---:|---|
+| PG01, PG02 | 36/36 | All energy and multi-bounce checks passed. |
+| PG03 | 42/71 | The studio dielectric scene measured 71.92% relative energy error against 12%. The pane highlight discussed above accounts for part of the difference. The high-IOR sphere alone measured 27.75%. |
+| PG04 | 7/16 | Glossy stone SSIM measured 0.733 against 0.900. Seven checks failed on all four runs. Both horizon checks passed. |
+| PG05 | 12/13 | Foliage card 1 measured 64.8 against a 48-level limit for 99.5th percentile error. |
+| PG06, PG07 | 32/32 | All temporal and transmission checks passed. |
+
+The extra failure was the 0.40 roughness sphere. Its mean FLIP was 0.09529 against 0.095. Three PG04 repeats on the same build measured 0.09253, 0.09392 and 0.09386. The 0.15 roughness tile also crossed the threshold in both directions. To repeat the checks, run `build/venv/Scripts/python.exe ZenTest/Runner/zen_test.py run --tier pr --playground all`, then use `--tier visual --playground PG04` for the reflection repeats and `--tier perf` for PG08.

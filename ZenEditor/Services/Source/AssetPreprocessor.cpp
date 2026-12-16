@@ -1,4 +1,5 @@
 #include "Editor/Services/AssetPreprocessor.h"
+#include "AssetLib/SceneImporter.h"
 #include "ZenAsset/Format/Utf8.h"
 #include <algorithm>
 #include <chrono>
@@ -235,8 +236,11 @@ void WriteManifest(std::ostream& stream, const AssetPreprocessor& build, const s
                ",\"processing\":{\"geometry\":{\"optimizeVertexFetch\":true}";
         if (build.compressTextures)
         {
-            stream << ",\"textures\":{\"generateMipmaps\":true,\"compressBC7\":true,\"compressBC5Normals\":true,"
-                      "\"compressBC4Occlusion\":true,\"bc7Quality\":0}";
+            constexpr const zenasset::TextureSettings& textures = asset::DefaultSourceProcessing.textures;
+            stream << std::boolalpha << ",\"textures\":{\"generateMipmaps\":" << textures.generateMipmaps
+                   << ",\"compressBC7\":" << textures.compressBC7 << ",\"compressBC5Normals\":" << textures.compressBC5Normals
+                   << ",\"compressBC4Occlusion\":" << textures.compressBC4Occlusion << ",\"bc7Quality\":" << textures.bc7Quality
+                   << "}";
         }
         stream << "}}";
     }

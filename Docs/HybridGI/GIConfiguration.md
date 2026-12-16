@@ -14,7 +14,10 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 | `voxel_gi_method` | `--gi-method` | Method, All combinations | `screen-probes`, `pixel-gather` ([fallback methods](#fallback-methods-and-the-ray-query-tier) also load) |
 | `voxel_gi_tracing` | `--gi-tracing` | Tracing, All combinations | `auto`, `compute`, `rt-pipeline` (`ray-queries` also loads) |
 | `voxel_gi_pixel_resolution_divisor` | `--gi-pixel-resolution-divisor` | GI resolution | `auto`, `1`, `2`, `4` |
+| `voxel_gi_world_cache_budget_mib` | `--gi-world-cache-budget-mib` | World cache budget (MiB) | `768` by default, `0` for automatic sizing |
 | `voxel_gi_anchored_probe_history_frames` | `--gi-anchored-probe-history-frames` | Probe history frames | `1`–`128` (default `32`) |
+| `voxel_gi_sample_local_lights` | `--gi-sample-local-lights` | Sample local lights | `true`, `false` (default `false`) |
+| `voxel_gi_fast_probe_gather` | `--gi-fast-probe-gather` | Fast probe gather | `true`, `false` (default `false`) |
 | `voxel_gi_restir_spatial`, `voxel_gi_restir_spatial_samples` | `--gi-restir-spatial(-samples)` | Spatial reuse, Reuse neighbors | `true`/`false`, `1`–`4` |
 | `voxel_gi_field_resolution`, `voxel_resolution` | `--gi-field-resolution`, `--gi-voxel-resolution` | Compute: distance field cells, material voxels | `32`/`64`, `64`/`128`/`256` |
 | `voxel_gi_denoiser` | `--gi-denoiser` | Denoiser | `spatiotemporal`, `temporal`, `spatial`, `off` |
@@ -39,6 +42,33 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
   carry the removed GI fields (the hit cache, the probe benchmark and the probe experiments) still load; the fields
   are ignored (`kRemovedGIFields` in `RuntimeLaunchSettings.cpp`).
 
+## Optional native-resolution settings
+
+Both options start disabled. They can be enabled separately under **Rendering → GI settings**
+and retain their values under Optimal. See the [4K image and timing comparison](../ZenRenderGIRefinementPlan.md#native-4k-performance-and-image-review-2026-12-16).
+
+- **Fast probe gather** simplifies diffuse interpolation and mirror edge reconstruction.
+  Fine reflected details can shimmer during motion. The output and GI extents stay unchanged.
+- **Sample local lights** requires screen probes, the hardware RT pipeline and ray-traced
+  shadows. With more than two scene lights, each opaque receiver keeps its strongest
+  eligible local light and samples one of the remaining shadowed local lights by estimated
+  contribution. This can introduce grain in moving shadows. Directional, camera and
+  unshadowed lights stay outside this sampling budget. Ray-count and lighting-component
+  diagnostics bypass sampling. ZenApp records the requested setting as `sampleLocalLightsRequested`.
+
+## World cache memory
+
+**Rendering → GI settings → Indirect lighting → World cache budget (MiB)** limits the persistent hash table,
+directional accumulators, resolved lighting and cache metadata. Enter a value and press Enter to apply it.
+The setting persists under Optimal and is saved in `rendering.gi.cone.worldCacheBudgetMiB` in a `.zenrender` setup.
+Zero leaves sizing to the existing device, scene and path limits.
+
+The cache rounds down to a power of two in cells. With 13 records per cell, a 768 MiB budget permits
+2,097,152 cells (about 696 MiB). A 384 MiB budget permits 1,048,576 cells (about 348 MiB).
+A smaller table increases the risk of collisions and lost lighting history during camera motion.
+A capacity change resets the table. Scene textures, frame histories and temporary ray buffers have separate allocations.
+ZenApp reports the selected capacity and table bytes in the `World radiance cache` log entry.
+
 ## Optimal configuration
 
 - **Configuration keys** (method, tracing, resolution, reuse, denoiser and its details, shadow method,
@@ -46,6 +76,7 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
   argument or a panel edit switches to custom, starting from the resolved choice.
 - **Content keys** (diffuse and specular GI, intensity, light sources, reflections, cast shadows) stay
   as set in both modes.
+- **Screen probe controls** keep their saved values under Optimal.
 - `.zenrender` setups record `rendering.gi.optimal`. Setups written before it load as custom, so
   archived captures keep their configuration. `--gi-preset=optimal` opts an existing setup in. A
   forced `--backend` stays forced, and the rest follows its tier.

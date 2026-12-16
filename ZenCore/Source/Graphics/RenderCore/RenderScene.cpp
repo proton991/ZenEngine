@@ -20,6 +20,13 @@ namespace zen::rc
 {
 namespace
 {
+// Scene defaults are identity samples in their material slots. Publish the
+// existing absent-texture sentinel so all lighting paths can skip the fetch.
+int MaterialMapIndex(int index, const sg::Texture* fallback)
+{
+    return index >= 0 && fallback != nullptr && static_cast<uint32_t>(index) == fallback->index ? -1 : index;
+}
+
 std::string EnvironmentPath(const std::string& file)
 {
     const std::filesystem::path path = std::filesystem::u8path(ZEN_TEXTURE_PATH) / std::filesystem::u8path(file);
@@ -291,7 +298,7 @@ void RenderScene::LoadSceneMaterials()
     for (const sg::Material* pMat : sgMaterials)
     {
         m_materialsData.emplace_back(pMat->data);
-        StoreNormalMapBindings(m_materialsData.size() - 1, pMat->data, m_materialsData.back());
+        StoreMaterialBindings(m_materialsData.size() - 1, pMat->data, m_materialsData.back());
         m_materialsData.back().textureSampling = MaterialTextureSampling(pMat->data);
 
         const double attenuationDistance       = static_cast<double>(pMat->data.volumeIridescence.y) * m_sceneUnitScale;
@@ -955,9 +962,14 @@ bool RenderScene::SetMaterialVariant(int32_t variant)
     return valid;
 }
 
-void RenderScene::StoreNormalMapBindings(size_t material, const sg::MaterialData& source, sg::MaterialData& uploaded)
+void RenderScene::StoreMaterialBindings(size_t material, const sg::MaterialData& source, sg::MaterialData& uploaded)
 {
-    m_normalMapBindings[material] = {source.normalTexIndex, source.featureTextures[6].properties.x};
+    const sg::Scene::DefaultTextures defaults = m_pScene->GetDefaultTextures();
+    uploaded.bcTexIndex                       = MaterialMapIndex(source.bcTexIndex, defaults.pBaseColor);
+    uploaded.mrTexIndex                       = MaterialMapIndex(source.mrTexIndex, defaults.pMetallicRoughness);
+    uploaded.emissiveTexIndex                 = MaterialMapIndex(source.emissiveTexIndex, defaults.pEmissive);
+    uploaded.occlusionTexIndex                = MaterialMapIndex(source.occlusionTexIndex, defaults.pOcclusion);
+    m_normalMapBindings[material]             = {source.normalTexIndex, source.featureTextures[6].properties.x};
     ApplyNormalMapBindings(material, uploaded);
 }
 

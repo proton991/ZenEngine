@@ -30,10 +30,11 @@ Outputs are a `.zenscene` assembly and reusable `.zenasset` files
 in `models/`; keep them together. Models retain their authored coordinates.
 Unchanged jobs reuse their previously published packages.
 
-Default processing preserves pixels and full-precision geometry, using lossless
-storage and vertex-fetch optimization. Optional texture compression applies the
-processor's BC quality checks and retains original pixels when they fail. This
-option is lossy and is not required for the runtime memory improvements.
+**Compress textures with quality checks** starts enabled. The batch compiler generates
+mipmaps and attempts BC7 for color and data, BC5 for eligible normals and BC4 for
+occlusion. It preserves texture resolution and uses the original pixels when a
+quality check fails. Clear the checkbox to preserve every source pixel. Both modes
+keep geometry precision and use lossless package storage and vertex-fetch optimization.
 
 Native loading now uses temporary CPU image leases and transfers static geometry
 ownership. Existing native packages need no recook. See the
@@ -174,18 +175,19 @@ The editor uses platform-specific menus and window title bars:
 Linux support is deferred.
 
 Use `--scene=absolute/path/model.gltf` (or `.glb`, `.fbx`, `.obj` or `.zenasset`) to open an initial asset.
-Source loads reuse a content-validated `.zenasset` cache in the engine's `Cache/SceneAssets`
-folder; after a source import the cache is written in the background. Internal files load directly.
-Automatic caches use lossless Zstandard and mesh stream compression, including
-the Reference profile. This reduces disk storage while preserving decoded scene
-data; GPU texture compression and atlas packing are separate processing options.
-In **Assets > Source processing**, Reference remains the default. Desktop exposes
-individual geometry and texture operations, with quality limits under Advanced
-processing; selecting Desktop alone enables no lossy operation. The selection
-applies to the next source open. **Scene > Recook from Source** (also in Assets)
+Source loads reuse a content-validated `.zenasset` cache in `Cache/SceneAssets`.
+The editor starts with **Assets → Source processing → Desktop**. Raw model opens
+use the same texture defaults as batch preprocessing, including BC7 quality 2.
+The first open can take longer and use more CPU memory while textures are decoded
+and encoded. Later opens reuse the cache when the inputs and settings match.
+The Desktop and Reference profiles have separate cache keys.
+
+Choose **Reference** to keep the original pixels, or adjust individual Desktop
+operations and quality limits under **Advanced processing**. The selection applies
+to the next source open. **Scene → Recook from Source** (also in Assets)
 reimports the current source with a snapshot of these settings, bypasses a cache
 hit, and saves that result before preparing its replacement graphics resources.
-Profile choices are session state. Explicit `.zenasset` files always load as stored.
+Profile choices last for the session. Explicit `.zenasset` and `.zenscene` files load as stored.
 
 Recooking runs on the source worker. The loading dialog reports cooking and cache
 publication and offers cancellation. Failure or cancellation retains the active
@@ -462,6 +464,10 @@ stays as set in either mode.
   renders the per-pixel trace. The other per-pixel methods and hardware ray queries remain only as
   fallbacks; a configuration that names one still loads and shows it as the current method.
 - **Tracing**: Automatic, Compute (distance field) or the hardware RT pipeline.
+- **Sample local lights** appears beside **Fast probe gather** when screen probes use the hardware
+  RT pipeline and ray-traced shadows. Both switches default to off and work independently with
+  **Optimal**. Sampling keeps the strongest local light and selects one more per opaque pixel.
+  It can reduce shadow cost in scenes with many lights, but moving shadows may show grain.
 - **Denoiser**: spatiotemporal, temporal only, spatial only or off. Per-pixel methods use the pixel
   denoiser (temporal accumulation, history repair, three à-trous passes and an output stabilizer;
   its individual features are under **Denoiser details**); screen probes filter in probe space.

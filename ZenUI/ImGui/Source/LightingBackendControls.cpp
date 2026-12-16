@@ -36,7 +36,10 @@ struct GIChanges
 
 void CopyProbeControls(const rc::VoxelGISettings& source, rc::VoxelGISettings& target)
 {
+    target.worldCacheBudgetMiB        = source.worldCacheBudgetMiB;
     target.anchoredProbeHistoryFrames = source.anchoredProbeHistoryFrames;
+    target.fastProbeGather            = source.fastProbeGather;
+    target.sampleLocalLights          = source.sampleLocalLights;
 }
 
 bool IsPixelMethod(GIMethod method)
@@ -126,6 +129,21 @@ void DrawProbeSettings(rc::VoxelGISettings& cone, GITracing active, GIChanges& c
 {
     if (active == GITracing::Compute || active == GITracing::RayTracingPipeline)
     {
+        if (active == GITracing::RayTracingPipeline && cone.rtShadows)
+        {
+            if (ImGui::Checkbox("Sample local lights", &cone.sampleLocalLights))
+            {
+                changes.probeSettings = true;
+            }
+            ImGui::SetItemTooltip("Trace the strongest shadowed local light and one weighted sample of the rest "
+                                  "per opaque pixel. Can introduce grain in moving shadows.");
+        }
+        if (ImGui::Checkbox("Fast probe gather", &cone.fastProbeGather))
+        {
+            changes.probeSettings = true;
+        }
+        ImGui::SetItemTooltip("Keeps native resolution with fewer diffuse samples and simpler mirror edges. "
+                              "Fine reflected details can shimmer in motion.");
         ImGui::BeginDisabled(!cone.temporal);
         int frames = static_cast<int>(cone.anchoredProbeHistoryFrames);
         if (ImGui::SliderInt(
@@ -362,6 +380,18 @@ void DrawDenoiser(rc::VoxelGISettings& cone, GIChanges& changes)
 void DrawIndirect(rc::VoxelGISettings& cone, GIChanges& changes)
 {
     ImGui::SeparatorText("Indirect lighting");
+    if (cone.worldRadianceCache)
+    {
+        uint32_t budget = cone.worldCacheBudgetMiB;
+        if (ImGui::InputScalar("World cache budget (MiB)", ImGuiDataType_U32, &budget, nullptr, nullptr, "%u",
+                               ImGuiInputTextFlags_EnterReturnsTrue))
+        {
+            cone.worldCacheBudgetMiB = budget;
+            changes.probeSettings    = true;
+        }
+        ImGui::SetItemTooltip("Caps persistent world lighting data. Enter 0 for automatic sizing. "
+                              "Smaller tables may lose lighting history as the camera moves.");
+    }
     changes.content |= ImGui::Checkbox("Diffuse GI", &cone.indirectDiffuse);
     if (cone.indirectDiffuse)
     {

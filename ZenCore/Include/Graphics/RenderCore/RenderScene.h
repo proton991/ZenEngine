@@ -361,7 +361,7 @@ private:
     HeapVector<NormalMapBindings> m_normalMapBindings;
     // Records the source bindings and applies the normal-map setting. Every write of uploaded
     // material data from source data goes through here.
-    void StoreNormalMapBindings(size_t material, const sg::MaterialData& source, sg::MaterialData& uploaded);
+    void StoreMaterialBindings(size_t material, const sg::MaterialData& source, sg::MaterialData& uploaded);
     void ApplyNormalMapBindings(size_t material, sg::MaterialData& uploaded) const;
     void RefreshTransparency();
     bool IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTransformData& transform);

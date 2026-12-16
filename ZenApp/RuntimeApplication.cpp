@@ -1107,6 +1107,8 @@ private:
                 << ",\"giSpatialFilter\":" << (gi != nullptr && recordedSettings.filter ? "true" : "false")
                 << ",\"rayTracingPipeline\":" << (gi != nullptr && gi->UsesRayTracingPipeline() ? "true" : "false")
                 << ",\"anchoredProbeHistoryFrames\":" << recordedSettings.anchoredProbeHistoryFrames
+                << ",\"sampleLocalLightsRequested\":" << (recordedSettings.sampleLocalLights ? "true" : "false")
+                << ",\"fastProbeGather\":" << (probes && recordedSettings.fastProbeGather ? "true" : "false")
                 << ",\"worldCacheSeed\":" << (seed ? "true" : "false")
                 << ",\"giSamplingFrame\":" << (hybrid != nullptr ? hybrid->GetSamplingFrame() : 0u)
                 << ",\"historyResetReason\":" << std::quoted(hybrid != nullptr ? hybrid->GetResetReason() : "inactive")

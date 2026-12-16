@@ -6,7 +6,7 @@ namespace zen::editor
 bool DrawSceneProcessingSettings(SceneProcessingSettings& settings)
 {
     int  profile     = settings.desktop ? 1 : 0;
-    bool changed     = ImGui::Combo("Profile", &profile, "Reference\0Desktop (explicit options)\0");
+    bool changed      = ImGui::Combo("Profile", &profile, "Reference\0Desktop\0");
     settings.desktop = profile == 1;
     changed          |= ImGui::Checkbox("Store cache in a model directory", &settings.directoryCache);
     ImGui::TextWrapped("Applies to the next source open or explicit recook. Packages load as stored.");
@@ -20,7 +20,7 @@ bool DrawSceneProcessingSettings(SceneProcessingSettings& settings)
     changed                              |= ImGui::Checkbox("BC4 occlusion", &textures.compressBC4Occlusion);
     changed                              |= ImGui::Checkbox("BC6H environment", &textures.compressBC6HEnvironment);
     ImGui::TextWrapped(
-        "Compression is opt-in. Images outside the quality or compatibility limits retain their original pixels.");
+        "Desktop compresses eligible textures by default. Images that fail quality checks keep their original pixels. Choose Reference to preserve all source pixels.");
     if (ImGui::CollapsingHeader("Advanced processing"))
     {
         changed |= ImGui::InputScalar("Position bits (0 disables)", ImGuiDataType_U32, &geometry.positionQuantizationBits);

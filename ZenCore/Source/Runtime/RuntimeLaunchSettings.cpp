@@ -146,10 +146,13 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.LegacyField("localHistoryResponse");
     archive.Field("worldCacheTileSize", value.worldCacheTileSize, false);
     archive.Field("worldCacheHistory", value.worldCacheHistory, false);
+    archive.Field("worldCacheBudgetMiB", value.worldCacheBudgetMiB, false);
     archive.Field("worldCacheUnusedFrames", value.worldCacheUnusedFrames, false);
     archive.Field("screenProbeGI", value.screenProbeGI, false);
     archive.LegacyField("probeMode");
     archive.Field("anchoredProbeHistoryFrames", value.anchoredProbeHistoryFrames, false);
+    archive.Field("fastProbeGather", value.fastProbeGather, false);
+    archive.Field("sampleLocalLights", value.sampleLocalLights, false);
     archive.LegacyField("anchoredJunctionPlaneDiagnostic");
     archive.LegacyField("anchoredJunctionStart");
     archive.LegacyField("anchoredJunctionEnd");

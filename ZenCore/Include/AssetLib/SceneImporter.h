@@ -166,6 +166,14 @@ struct SceneImportSettings
     bool fallbackMissingNamedUVSets{true};
 };
 
+// Source loaders and the editor share a desktop cook. Leave the processor's
+// quality limits and geometry settings intact, including per-image fallback.
+inline constexpr zenasset::ProcessingSettings DefaultSourceProcessing{.textures = {.generateMipmaps      = true,
+                                                                                   .compressBC7          = true,
+                                                                                   .bc7Quality           = 2,
+                                                                                   .compressBC5Normals   = true,
+                                                                                   .compressBC4Occlusion = true}};
+
 struct SceneImportRequest
 {
     std::string                                       path;
@@ -180,9 +188,8 @@ struct SceneImportRequest
     std::string cacheDirectory;
     uint64_t    cacheBudgetBytes{64ull * 1024 * 1024 * 1024};
     // Source normalization is followed by the same cook used for packages.
-    // Reference preserves source data; desktop permits explicit processing.
-    zenasset::ProcessingSettings processing;
-    std::string                  profile{"reference"};
+    zenasset::ProcessingSettings processing{DefaultSourceProcessing};
+    std::string                  profile{"desktop"};
     // Source tools bypass a cache hit and await this job's atomic publication.
     // Canonical tool opens keep background publication. Runtime-only opens await
     // publication and reload deferred images before publishing the scene. This intent is not
@@ -193,6 +200,12 @@ struct SceneImportRequest
     bool retainCanonicalAsset{true};
     bool     directoryCache{false};
     uint32_t readWorkers{4};
+
+    void UseReferenceProfile()
+    {
+        profile    = "reference";
+        processing = {};
+    }
 };
 
 struct SceneImportContext

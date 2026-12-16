@@ -30,7 +30,7 @@ public:
     HeapVector<std::string> sources;
     std::string             outputDirectory;
     std::string             name{"scene"};
-    bool                    compressTextures{false};
+    bool                    compressTextures{true};
     uint32_t                workers{2};
     bool                    browseRequested{false};
     bool                    browseOutputRequested{false};
