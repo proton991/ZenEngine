@@ -718,6 +718,13 @@ bool WriteRuntimeFileAtomically(const std::filesystem::path& path, std::span<con
     const int64_t                stamp      = std::chrono::steady_clock::now().time_since_epoch().count();
     std::filesystem::path        temporary  = path;
     temporary                              += ".tmp-" + std::to_string(stamp) + "-" + std::to_string(sequence.fetch_add(1));
+    return WriteRuntimeFileAtomically(path, data, temporary);
+}
+
+bool WriteRuntimeFileAtomically(const std::filesystem::path& path,
+                                std::span<const char>        data,
+                                const std::filesystem::path& temporary)
+{
     std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
     file.write(data.data(), static_cast<std::streamsize>(data.size()));
     file.close();

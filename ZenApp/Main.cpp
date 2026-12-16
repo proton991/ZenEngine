@@ -221,7 +221,7 @@ bool ValidatePipelineCacheDestination(const std::string&           setupPath,
     namespace fs          = std::filesystem;
     const fs::path  cache = fs::u8path(options.pipelineCache);
     std::error_code code;
-    if (!cache.empty() && fs::exists(cache, code))
+    if (!cache.empty())
     {
         HeapVector<fs::path> inputs{fs::u8path(options.cameraPath), fs::u8path(options.lightPath),
                                     fs::u8path(overrides.giConfigPath)};
@@ -235,11 +235,21 @@ bool ValidatePipelineCacheDestination(const std::string&           setupPath,
                 AddCacheProtectedInputs(inputs, root / "frames" / fs::u8path(frame.id) / "scene.zenrender", frame.setup);
             }
         }
-        for (const fs::path& input : inputs)
+        for (const fs::path& destination : {cache, fs::path(cache) += ".recovery", fs::path(cache) += ".lock"})
         {
-            if (!input.empty() && fs::exists(input, code) && fs::equivalent(cache, input, code))
+            if (fs::exists(destination, code))
             {
-                error = "--pipeline-cache aliases a launch input: " + options.pipelineCache;
+                for (const fs::path& input : inputs)
+                {
+                    if (!input.empty() && fs::exists(input, code) && fs::equivalent(destination, input, code))
+                    {
+                        error = "--pipeline-cache aliases a launch input: " + options.pipelineCache;
+                    }
+                    if (code || !error.empty())
+                    {
+                        break;
+                    }
+                }
             }
             if (code || !error.empty())
             {

@@ -155,7 +155,7 @@ public:
         }
         if (result == RuntimeExit::Success && !m_options.pipelineCache.empty() && !m_device->AreSubmissionsBlocked())
         {
-            SavePipelineCache(m_options.pipelineCache, m_device->GetRHI());
+            m_pipelineCache.Save(m_device->GetRHI());
         }
         if (!m_error.empty())
         {
@@ -801,10 +801,11 @@ private:
             UniquePtr<platform::NativeWindow> window = RuntimeWindow::CreateNativeWindow(settings);
             if (!m_options.pipelineCache.empty())
             {
-                ReadPipelineCache(m_options.pipelineCache, rhiDesc);
+                m_pipelineCache.Load(m_options.pipelineCache, rhiDesc, uint64_t(m_setup.rendering.algorithm));
             }
             m_device =
                 rc::CreateRenderDevice(m_setup.run.framesInFlight, m_setup.run.rhiMode, m_setup.rendering.gi.asyncCompute);
+            rhiDesc.SetPipelineCacheSeed({});
             valid = rc::BuildShaderPrograms(*m_device, config.hybridHitStream);
             m_device->Init(nullptr);
             rc::RenderingSettings startupSettings = m_setup.rendering;
@@ -1154,6 +1155,7 @@ private:
     RHIBuffer*                       m_luminanceReadback{nullptr};
     const LightPathKey*              m_appliedPose{nullptr};
     RuntimeLaunchSettings            m_setup;
+    PipelineCacheFile                m_pipelineCache;
     const RuntimeOptions&            m_options;
     UniquePtr<rc::RenderDevice>      m_device;
     UniquePtr<rc::RendererServer>    m_server;

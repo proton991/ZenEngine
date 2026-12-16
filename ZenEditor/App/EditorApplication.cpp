@@ -149,14 +149,14 @@ public:
             rc::RenderConfig::GetInstance().rhiDevice.SetValidationEnabled(m_options.validation.value());
         }
 
-        m_settings         = m_options.settingsDirectory.empty() ? GetDefaultEditorSettingsDirectory()
-                                                                 : std::filesystem::u8path(m_options.settingsDirectory);
-        m_pipelineCache    = PathToUtf8(m_settings / "pipeline-cache.bin");
-        RHIDeviceDesc& rhi = rc::RenderConfig::GetInstance().rhiDevice;
+        m_settings = m_options.settingsDirectory.empty() ? GetDefaultEditorSettingsDirectory()
+                                                         : std::filesystem::u8path(m_options.settingsDirectory);
+        const std::string cachePath = PathToUtf8(m_settings / "pipeline-cache.bin");
+        RHIDeviceDesc&    rhi       = rc::RenderConfig::GetInstance().rhiDevice;
         rhi.SetGPUMemoryStats(true);
         rhi.SetPipelineTracing(m_options.fullPipelines || m_options.interactionTest || m_options.serialPipelines);
         Mark("seed_read");
-        runtime::ReadPipelineCache(m_pipelineCache, rhi);
+        m_pipelineCache.Load(cachePath, rhi, uint64_t(m_options.mode.value_or(rc::RenderOption::eVoxelGI)));
 
         Mark("seed_loaded");
         // Hidden until initialization completes; a pending maximize applies when shown.
@@ -184,6 +184,7 @@ public:
 
         m_device = rc::CreateRenderDevice(2, m_options.threaded ? RHIExecutionMode::eThreaded : RHIExecutionMode::eInline);
 
+        rhi.SetPipelineCacheSeed({});
         Mark("device_ready");
         int framebufferWidth                     = 0;
 
@@ -995,7 +996,7 @@ public:
 
             if (cleanExit && !m_device->AreSubmissionsBlocked())
             {
-                runtime::SavePipelineCache(m_pipelineCache, m_device->GetRHI());
+                m_pipelineCache.Save(m_device->GetRHI());
             }
 
             LOGI("Editor peak device bytes={}", m_device->GetGPUMemoryStats().peakDeviceLocalBytes);
@@ -1053,7 +1054,7 @@ private:
     UniquePtr<EditorContext>             m_context;
     UniquePtr<EditorWorkspace>           m_workspace;
     std::filesystem::path                m_settings;
-    std::string                          m_pipelineCache;
+    runtime::PipelineCacheFile           m_pipelineCache;
     bool                                 m_editorSyncedForPlay{false};
     bool                                 m_editorRenderPaused{false};
     bool                                 m_exitRequested{false};

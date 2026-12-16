@@ -59,5 +59,9 @@ bool DecodeRuntimeLaunchSettings(std::string_view json, RuntimeLaunchSettings& s
 // Transactional reads and atomic replacement. A failed write preserves the old file.
 bool ReadRuntimeLaunchSettings(const std::filesystem::path& path, RuntimeLaunchSettings& settings, std::string& error);
 bool WriteRuntimeFileAtomically(const std::filesystem::path& path, std::span<const char> data);
+// A serialized publisher can reuse its own reserved staging name after an interruption.
+bool WriteRuntimeFileAtomically(const std::filesystem::path& path,
+                                std::span<const char>        data,
+                                const std::filesystem::path& temporary);
 bool WriteRuntimeLaunchSettings(const std::filesystem::path& path, const RuntimeLaunchSettings& settings, std::string& error);
 } // namespace zen::runtime
