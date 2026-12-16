@@ -52,6 +52,13 @@ private:
 
     void DrawContents(EditorContext& context) override
     {
+        if (!context.cacheStatus.empty() && ImGui::CollapsingHeader("Pipeline cache"))
+        {
+            ImGui::TextWrapped("%s", context.cacheStatus.c_str());
+            ImGui::Text("Driver accepted %llu payload bytes at startup",
+                        static_cast<unsigned long long>(context.acceptedSeedBytes));
+            context.rebuildCache = ImGui::Button("Rebuild pipeline cache on next launch");
+        }
         ImGui::SetNextItemWidth(EditorControlWidth(240));
 
         ImGui::InputTextWithHint("##SearchOutput", "Filter output...", m_search, sizeof(m_search));

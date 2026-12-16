@@ -105,6 +105,22 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         {
             options.hidden = true;
         }
+        else if (argument.starts_with("--pipeline-workers="))
+        {
+            const std::string_view       value = argument.substr(19);
+            const std::from_chars_result parsed =
+                std::from_chars(value.data(), value.data() + value.size(), options.pipelineWorkers);
+            valid = valid && parsed.ec == std::errc() && parsed.ptr == value.data() + value.size()
+                 && options.pipelineWorkers >= 1 && options.pipelineWorkers <= 16;
+        }
+        else if (argument == "--pipeline-learn")
+        {
+            options.learnPipelines = true;
+        }
+        else if (argument == "--pipeline-original-order")
+        {
+            options.originalOrder = true;
+        }
         else if (argument == "--pipeline-full")
         {
             options.fullPipelines = true;
@@ -127,6 +143,13 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         }
     }
 
+    if (options.fullPipelines && !options.mode)
+    {
+        options.mode = zen::rc::RenderOption::eVoxelGI;
+    }
+#if !defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    valid = valid && !options.fullPipelines;
+#endif
     if ((options.fullPipelines || options.interactionTest) && !options.smokeTest && options.frames == 0)
     {
         options.frames = 3;
@@ -136,10 +159,12 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         options.frames = 40;
     }
 
-    valid = valid
-         && ((options.capture.empty() && options.sceneCapture.empty() && options.graphCapture.empty()) || options.frames != 0)
-         && (!options.interactionTest || (!options.hidden && options.frames >= 3))
-         && (options.environment.empty() || !options.scene.empty());
+    valid =
+        valid
+        && ((options.capture.empty() && options.sceneCapture.empty() && options.graphCapture.empty()) || options.frames != 0)
+        && (!options.fullPipelines || options.mode.value_or(zen::rc::RenderOption::eVoxelGI) == zen::rc::RenderOption::eVoxelGI)
+        && (!options.interactionTest || (!options.hidden && options.frames >= 3))
+        && (options.environment.empty() || !options.scene.empty());
 
     return valid;
 }
@@ -167,7 +192,7 @@ int EditorMain(int argc, char** argv)
             "[--enable-validation|--disable-validation] "
             "[--debug=final|depth|albedo|normal|shadow|voxels|voxel-slice|gi-raw|gi-reconstructed|gi-history|gi-hit-miss|gi-rejection] "
             "[--scale=1|1.5|2] [--settings-dir=path] [--capture=path.ppm] [--capture-scene=path.ppm] "
-            "[--capture-graph=path.ppm] [--graph-select=pass] [--pipeline-full] [--pipeline-serial] [--interaction-test] [--smoke-test] [--hidden] [--windowed]\n");
+            "[--capture-graph=path.ppm] [--graph-select=pass] [--pipeline-full] [--pipeline-workers=1..16] [--pipeline-original-order] [--pipeline-learn] [--pipeline-serial] [--interaction-test] [--smoke-test] [--hidden] [--windowed]\n");
         std::fprintf(stderr, "Supported scene extensions: %s\n", zen::asset::GetSourceSceneFileFilterExtensions().c_str());
     }
 

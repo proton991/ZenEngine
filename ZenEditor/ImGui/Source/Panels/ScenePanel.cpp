@@ -237,6 +237,17 @@ private:
             m_navigation = 0;
             m_sphere.Cancel();
         }
+        else if (context.preparingView && context.editor.GetViewport().HasScene())
+        {
+            const ImVec2 available = ImGui::GetContentRegionAvail();
+            if (available.x > 1 && available.y > 1)
+            {
+                context.editor.ResizeViewport(SceneRenderWidth, SceneRenderHeight);
+            }
+            DrawHint(context.pipelineStatus.c_str());
+            m_navigation = 0;
+            m_sphere.Cancel();
+        }
         else if (context.editor.GetScene().Get() == nullptr || !context.editor.GetViewport().HasScene())
         {
             if (context.editor.GetScene().Get() == nullptr)

@@ -175,10 +175,14 @@ public:
 
     runtime::RuntimeWindow&         GetPlaySession();
     runtime::RuntimeWindowSettings& GetRunSettings();
-    bool                            CanRun() const;
-    bool                            StartOrResumeRuntime();
-    void                            UpdatePlaySession();
-    bool                            IsPreviewFrozen() const;
+    void                            SetViewPipelinesReady(bool ready)
+    {
+        m_viewPipelinesReady = ready;
+    }
+    bool CanRun() const;
+    bool StartOrResumeRuntime();
+    void UpdatePlaySession();
+    bool IsPreviewFrozen() const;
 
 private:
     void RegisterActions();
@@ -240,6 +244,7 @@ private:
     HeapVector<EnvironmentTextureItem>       m_environmentTextures;
     std::string                              m_requestedEnvironment;
     std::string                              m_environmentError;
+    bool                                     m_viewPipelinesReady{true};
     bool                                     m_environmentPending{false};
     bool                                     m_environmentOpenRequested{false};
 };

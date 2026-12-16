@@ -22,6 +22,9 @@ struct EditorOptions
     uint32_t                        frames{0};
     float                           scale{0};
     bool                            threaded{true};
+    uint32_t                        pipelineWorkers{8};
+    bool                            learnPipelines{};
+    bool                            originalOrder{};
     bool                            fullPipelines{};
     bool                            interactionTest{};
     bool                            serialPipelines{};

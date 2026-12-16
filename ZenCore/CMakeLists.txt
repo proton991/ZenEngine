@@ -86,6 +86,7 @@ set(ZEN_CORE_SOURCES
     Source/Graphics/RenderCore/SceneLighting.cpp
     Source/Graphics/RenderCore/ScenePresentation.cpp
     Source/Graphics/RenderCore/SceneRendering.cpp
+    Source/Graphics/RenderCore/ViewPipelines.cpp
     Source/Graphics/RenderCore/SpatialTextureSampling.cpp
     Source/Graphics/RenderCore/TextureManager.cpp
     Source/Graphics/RenderCore/VoxelGISettings.cpp

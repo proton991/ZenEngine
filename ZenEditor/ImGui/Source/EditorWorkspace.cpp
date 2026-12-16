@@ -739,7 +739,17 @@ void EditorWorkspace::DrawStatusBar(EditorContext& context)
     else
     {
         const HeapVector<asset::SceneImportDiagnostic>& diagnostics = editor.GetImportDiagnostics();
-        if (diagnostics.empty())
+        if (!context.pipelineError.empty())
+        {
+            context.retryPipelines = ImGui::SmallButton("Retry pipelines");
+            ImGui::SameLine();
+            ImGui::TextUnformatted(context.pipelineError.c_str());
+        }
+        else if (!context.pipelineStatus.empty())
+        {
+            ImGui::TextDisabled("%s", context.pipelineStatus.c_str());
+        }
+        else if (diagnostics.empty())
         {
             ImGui::TextDisabled("Ready");
         }

@@ -3,6 +3,8 @@
 #include "ZenRender/Renderer/ShaderPrograms.h"
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
 #    include "ZenRender/Renderer/ScenePipelineWarmup.h"
+#    include "Graphics/RenderCore/ViewPipelines.h"
+#    include "Graphics/RenderCore/RenderScene.h"
 #endif
 #include "Graphics/RenderCore/RenderingSettings.h"
 #include "ZenRender/Scene/Math.h"
@@ -155,8 +157,12 @@ public:
         RHIDeviceDesc&    rhi       = rc::RenderConfig::GetInstance().rhiDevice;
         rhi.SetGPUMemoryStats(true);
         rhi.SetPipelineTracing(m_options.fullPipelines || m_options.interactionTest || m_options.serialPipelines);
+        const platform::ConfigLoader& settings  = platform::ConfigLoader::GetInstance();
+        bool                          giEnabled = true;
+        settings.ReadBool("voxel_gi_enabled", giEnabled);
+        const rc::RenderOption mode = m_options.mode.value_or(giEnabled ? rc::RenderOption::eVoxelGI : rc::RenderOption::ePBR);
         Mark("seed_read");
-        m_pipelineCache.Load(cachePath, rhi, uint64_t(m_options.mode.value_or(rc::RenderOption::eVoxelGI)));
+        m_pipelineCache.Load(cachePath, rhi, uint64_t(mode));
 
         Mark("seed_loaded");
         // Hidden until initialization completes; a pending maximize applies when shown.
@@ -207,11 +213,8 @@ public:
         const float scale = m_options.scale > 0 ? m_options.scale : m_window->GetUIScale();
         if (valid)
         {
-            const platform::ConfigLoader& settings = platform::ConfigLoader::GetInstance();
-            m_server       = MakeUnique<rc::RendererServer>(*m_device, rc::LoadRendererSettings(settings));
-            bool giEnabled = true;
-            settings.ReadBool("voxel_gi_enabled", giEnabled);
-            m_server->SetRenderOption(m_options.mode.value_or(giEnabled ? rc::RenderOption::eVoxelGI : rc::RenderOption::ePBR));
+            m_server = MakeUnique<rc::RendererServer>(*m_device, rc::LoadRendererSettings(settings));
+            m_server->SetRenderOption(mode);
             valid = m_ui.Init(*m_window, {true, scale, m_options.scale <= 0, 15.0f});
         }
         else
@@ -617,9 +620,15 @@ public:
         Mark("entry");
         bool valid = Initialize();
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
-        if (valid && m_server->GetRenderOption() == rc::RenderOption::eVoxelGI)
+        if (valid && !m_options.serialPipelines)
         {
-            valid = PrepareScenePipelines();
+            m_pipelines.Start(*m_device, m_options.pipelineWorkers, m_options.fullPipelines, m_options.originalOrder,
+                              m_options.learnPipelines ? m_settings / "pipeline-records.bin" : std::filesystem::path{});
+        }
+        else if (valid && m_server->GetRenderOption() == rc::RenderOption::eVoxelGI)
+        {
+            valid       = PrepareScenePipelines();
+            m_fullReady = valid && m_options.fullPipelines;
         }
 #endif
         if (valid && !m_window->ShouldClose() && !m_options.scene.empty())
@@ -641,7 +650,7 @@ public:
         while (valid && !m_window->ShouldClose() && !m_exitRequested && HasPendingFrames(frame))
         {
             m_windowChrome->ProcessPendingAction();
-            if (m_options.smokeTest && !m_controller->GetLoadState().IsActive())
+            if (m_options.smokeTest && !m_context->preparingView && !m_controller->GetLoadState().IsActive())
             {
                 SmokeActions(frame);
             }
@@ -652,11 +661,37 @@ public:
             const bool mainIdle = m_window->IsMinimized() || m_present->GetColorBackBuffer() == nullptr;
             if (mainIdle && (!play.GetWindow() || play.GetWindow()->IsMinimized()) && !m_graphWindow->NeedsRedraw())
             {
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+                // No latency-sensitive window is presenting. Do not snapshot while
+                // the current view or its optional recipes are still compiling.
+                const uint64_t creations = m_device->GetPipelineCacheMetrics().creations;
+                if (m_pipelines.Ready() && !m_pipelines.Progress().pending && creations != m_checkpointCreations
+                    && Clock::now() >= m_nextCheckpoint && !m_controller->GetLoadState().IsActive())
+                {
+                    m_pipelineCache.Checkpoint(m_device->GetRHI());
+                    m_checkpointCreations = creations;
+                    m_nextCheckpoint      = Clock::now() + std::chrono::minutes(5);
+                }
+#endif
                 platform::NativeWindow::WaitEvents(0.05, redraw);
             }
         }
 
-        valid = valid && (!m_options.interactionTest || m_interacted);
+        valid = valid && (!m_options.interactionTest || m_interacted) && (!m_options.fullPipelines || m_fullReady);
+        if (m_intervalCount)
+        {
+            uint64_t frames = 0;
+            size_t   p95    = 0;
+            while (p95 < m_frameIntervals.size() && frames * 100 < m_intervalCount * 95)
+            {
+                frames += m_frameIntervals[p95++];
+            }
+            if (p95 == m_frameIntervals.size())
+            {
+                p95 = m_worstUs / 1000 + 1;
+            }
+            LOGI("Editor submit intervals count={} p95_ms_upper={} worst_us={}", m_intervalCount, p95, m_worstUs);
+        }
         Mark("shutdown_begin");
         Shutdown(valid);
         Mark("shutdown_end");
@@ -666,7 +701,8 @@ public:
 
     bool HasPendingFrames(uint32_t frame) const
     {
-        return m_options.frames == 0 || frame < m_options.frames || m_graphWindow->IsFrameCapturePending();
+        return m_options.frames == 0 || frame < m_options.frames || (m_options.fullPipelines && !m_fullReady)
+            || m_graphWindow->IsFrameCapturePending();
     }
 
     bool ShouldPauseEditorRendering(const runtime::RuntimeWindow& play) const
@@ -684,6 +720,23 @@ public:
         return pause;
     }
 
+    void BeginInteraction()
+    {
+        // Schedule input independently of the frame rate. A late frame must
+        // include the time it spent waiting before the action was dispatched.
+        const int64_t now = Timestamp();
+        if (!m_actionUs && m_uiSubmitted && now >= m_nextActionUs)
+        {
+            m_actionUs = m_nextActionUs ? m_nextActionUs : now;
+            if (!m_interacted)
+            {
+                Mark("action");
+            }
+            m_controller->GetActions().Execute(actions::Preprocess);
+        }
+        m_context->focusPreprocess = m_actionUs != 0;
+    }
+
     bool ActionVisible()
     {
         const ImDrawData* data    = m_ui.GetDrawData();
@@ -695,6 +748,56 @@ public:
                 list->_OwnerName && std::string_view(list->_OwnerName).ends_with("###Preprocess") && list->IdxBuffer.Size > 0;
         }
         return visible;
+    }
+
+    void UpdatePipelines()
+    {
+        m_pipelineCache.FinishCheckpoint(false);
+        if (std::exchange(m_context->rebuildCache, false))
+        {
+            m_pipelineCache.RequestRebuild();
+        }
+        if (m_context->cacheStatus != m_pipelineCache.Status())
+        {
+            m_context->cacheStatus       = m_pipelineCache.Status();
+            m_context->acceptedSeedBytes = m_device->GetGPUInfo().pipelineCacheSeedBytes;
+        }
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+        if (!m_options.serialPipelines && !m_controller->IsPreviewFrozen())
+        {
+            EditorViewport&        viewport = m_controller->GetViewport();
+            const rc::RenderScene* scene    = viewport.GetRenderScene();
+            const rc::RenderView&  view     = viewport.GetRenderView();
+            // Let the scene dialog close and present the new layout before
+            // collecting the view, which also prepares the environment and TLAS.
+            const bool loading       = m_controller->GetLoadState().IsActive();
+            const bool closingDialog = std::exchange(m_sceneLoading, loading) && !loading;
+            if (std::exchange(m_context->retryPipelines, false) || loading)
+            {
+                m_pipelines.Cancel(*m_device);
+            }
+            if (!loading && !closingDialog && (!scene || (view.color && view.depth)))
+            {
+                const rc::ViewPipelines::Generation generation{
+                    m_controller->GetScene().GetGeneration(), m_controller->GetRenderingState().GetAppliedRevision(),
+                    viewport.GetTargetRevision(), m_device->GetPipelineCacheMetrics().invalidations,
+                    scene ? scene->GetSurfaceRevision() : 0};
+                m_pipelines.Update(*m_device, *m_server, generation, scene ? &view : nullptr, m_pipelineCache.Rebuilding());
+                m_fullReady = m_pipelines.FullReady();
+            }
+            const rc::PipelineProgress& progress = m_pipelines.Progress();
+            m_context->preparingView             = scene && !m_pipelines.Ready();
+            m_controller->SetViewPipelinesReady(!m_context->preparingView);
+            m_context->pipelineError = progress.error;
+            m_context->pipelineStatus.clear();
+            if (progress.ready < progress.total || m_context->preparingView)
+            {
+                m_context->pipelineStatus =
+                    fmt::format("View {}/{}   Background {}/{}   {}", progress.requiredReady, progress.required,
+                                progress.ready - progress.requiredReady, progress.total - progress.required, progress.slowest);
+            }
+        }
+#endif
     }
 
     bool RenderIteration(uint32_t& frame, std::chrono::steady_clock::time_point& previous)
@@ -811,16 +914,14 @@ public:
                     previous = std::chrono::steady_clock::now();
                 }
 
+                UpdatePipelines();
                 m_controller->ProcessPicks();
 
                 m_ui.BeginFrame(m_context->seconds, m_present->GetWidth(), m_present->GetHeight());
 
-                m_context->focusPreprocess = m_options.interactionTest && m_uiSubmitted && !m_interacted;
-                if (m_options.interactionTest && m_uiSubmitted && !m_actionStarted)
+                if (m_options.interactionTest)
                 {
-                    m_actionStarted = true;
-                    Mark("action");
-                    m_controller->GetActions().Execute(actions::Preprocess);
+                    BeginInteraction();
                 }
                 m_workspace->Draw(*m_context);
 
@@ -829,7 +930,7 @@ public:
                 EditorViewport& viewport      = m_controller->GetViewport();
 
                 rc::RDGDebugSnapshot* capture = nullptr;
-                if (!m_controller->GetPlaySession().IsActive())
+                if (!m_context->preparingView && !m_controller->GetPlaySession().IsActive())
                 {
                     capture = m_graphWindow->PrepareCapture(*m_controller, m_context->sceneVisible, m_window->IsMinimized());
                 }
@@ -843,22 +944,46 @@ public:
 
                 const bool submitted = result == rc::RenderFrameResult::eSubmitted;
 
+                if (submitted && (m_options.interactionTest || m_options.fullPipelines))
+                {
+                    const int64_t nowUs = Timestamp();
+                    if (m_lastSubmitUs)
+                    {
+                        const int64_t elapsed = nowUs - m_lastSubmitUs;
+                        ++m_frameIntervals[std::min<size_t>(elapsed / 1000, 1000)];
+                        ++m_intervalCount;
+                        m_worstUs = std::max(m_worstUs, elapsed);
+                    }
+                    m_lastSubmitUs = nowUs;
+                }
                 if (submitted && !m_uiSubmitted)
                 {
                     Mark("first_ui_submit");
                     m_uiSubmitted = true;
                 }
-                else if (submitted && m_options.interactionTest && !m_interacted && ActionVisible())
+                else if (submitted && m_actionUs && ActionVisible())
                 {
                     m_device->WaitForPreviousFrames();
-                    Mark("interaction");
-                    m_interacted = true;
+                    const int64_t now = Timestamp();
+                    LOGI("Editor interaction response_us={}", now - m_actionUs);
+                    if (!m_interacted)
+                    {
+                        Mark("interaction");
+                        m_interacted = true;
+                    }
+                    m_actionUs     = 0;
+                    m_nextActionUs = now + 100000;
                     m_workspace->SetPanelVisible("Preprocess", false);
                 }
                 if (submitted && !m_sceneSubmitted && viewport.HasScene() && m_context->sceneVisible
                     && !m_controller->IsPreviewFrozen() && !m_controller->GetLoadState().IsActive())
                 {
                     Mark("scene_submit");
+                    if (m_options.interactionTest || m_options.fullPipelines)
+                    {
+                        m_device->WaitForPreviousFrames();
+                        Mark("scene_complete");
+                    }
                     m_sceneSubmitted = true;
                 }
                 viewport.OnSubmitted(submitted && m_context->sceneVisible && !m_controller->IsPreviewFrozen());
@@ -866,12 +991,15 @@ public:
                 valid = m_controller->RecordRenderingResult(rc::ScriptedFrameResult(result, m_options.frames != 0),
                                                             m_context->sceneVisible && !m_controller->IsPreviewFrozen());
 
-                if (submitted && !m_options.capture.empty() && m_options.frames != 0 && frame + 1 == m_options.frames)
+                const bool countFrame = !m_context->preparingView && !m_controller->GetLoadState().IsActive()
+                                     && (!m_options.fullPipelines || m_fullReady);
+                if (countFrame && submitted && !m_options.capture.empty() && m_options.frames != 0
+                    && frame + 1 == m_options.frames)
                 {
                     valid = rc::CaptureSceneFrame(*m_device, m_present->GetColorBackBuffer(), m_options.capture);
                 }
 
-                if (valid && submitted && !m_options.sceneCapture.empty() && m_options.frames != 0
+                if (countFrame && valid && submitted && !m_options.sceneCapture.empty() && m_options.frames != 0
                     && frame + 1 == m_options.frames)
                 {
                     valid = viewport.HasScene() && viewport.GetRenderView().color != nullptr
@@ -881,8 +1009,14 @@ public:
                 m_device->NextFrame();
 
                 // Count scene captures and smoke actions from the end of asynchronous loading.
-                if ((!m_options.smokeTest && m_options.graphCapture.empty() && m_options.sceneCapture.empty())
-                    || !m_controller->GetLoadState().IsActive())
+                if (!m_context->pipelineError.empty()
+                    && (m_options.fullPipelines || (m_context->preparingView && m_options.frames)))
+                {
+                    valid = false;
+                }
+                if (countFrame
+                    || (m_options.scene.empty() && !m_options.fullPipelines && !m_options.smokeTest
+                        && m_options.sceneCapture.empty() && m_options.graphCapture.empty()))
                 {
                     ++frame;
                 }
@@ -938,6 +1072,7 @@ public:
 
     void Shutdown(bool cleanExit)
     {
+        m_pipelineCache.FinishCheckpoint(true);
         if (m_window)
         {
             m_window->Hide();
@@ -951,6 +1086,20 @@ public:
         if (m_device)
         {
             m_device->WaitForPreviousFrames();
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+            const bool priorityComplete = m_options.serialPipelines
+                                       || (m_pipelines.Ready()
+                                           && (m_controller->GetViewport().HasScene()
+                                               || m_pipelines.Progress().stock == m_pipelines.Progress().stockReady));
+            m_pipelines.Cancel(*m_device);
+            m_device->GetRHI().StopPipelineWorkers();
+            if (cleanExit && m_sceneSubmitted && !m_device->AreSubmissionsBlocked())
+            {
+                m_pipelines.SaveRecords(*m_device);
+            }
+#else
+            const bool priorityComplete = true;
+#endif
             m_graphWindow.Reset();
             m_playOverlay.Destroy();
             if (m_controller)
@@ -996,7 +1145,7 @@ public:
 
             if (cleanExit && !m_device->AreSubmissionsBlocked())
             {
-                m_pipelineCache.Save(m_device->GetRHI());
+                m_pipelineCache.Save(m_device->GetRHI(), priorityComplete);
             }
 
             LOGI("Editor peak device bytes={}", m_device->GetGPUMemoryStats().peakDeviceLocalBytes);
@@ -1030,7 +1179,12 @@ private:
     };
 
     FileDialogTarget                     m_fileDialog{FileDialogTarget::None};
-    bool                                 m_actionStarted{};
+    std::array<uint64_t, 1001>           m_frameIntervals{};
+    uint64_t                             m_intervalCount{};
+    int64_t                              m_lastSubmitUs{};
+    int64_t                              m_worstUs{};
+    int64_t                              m_actionUs{};
+    int64_t                              m_nextActionUs{};
     bool                                 m_uiSubmitted{};
     bool                                 m_interacted{};
     bool                                 m_sceneSubmitted{};
@@ -1054,10 +1208,17 @@ private:
     UniquePtr<EditorContext>             m_context;
     UniquePtr<EditorWorkspace>           m_workspace;
     std::filesystem::path                m_settings;
-    runtime::PipelineCacheFile           m_pipelineCache;
-    bool                                 m_editorSyncedForPlay{false};
-    bool                                 m_editorRenderPaused{false};
-    bool                                 m_exitRequested{false};
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    uint64_t          m_checkpointCreations{};
+    Clock::time_point m_nextCheckpoint{};
+    rc::ViewPipelines m_pipelines;
+    bool              m_sceneLoading{};
+#endif
+    bool                       m_fullReady{};
+    runtime::PipelineCacheFile m_pipelineCache;
+    bool                       m_editorSyncedForPlay{false};
+    bool                       m_editorRenderPaused{false};
+    bool                       m_exitRequested{false};
 };
 
 EditorApplication::EditorApplication(EditorOptions options) : m_state(MakeUnique<State>(std::move(options))) {}

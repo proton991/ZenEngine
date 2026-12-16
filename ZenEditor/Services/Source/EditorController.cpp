@@ -1039,8 +1039,8 @@ bool EditorController::IsPreviewFrozen() const
 bool EditorController::CanRun() const
 {
     std::string error;
-    return !IsPreviewFrozen() && m_viewport.HasScene() && !m_loadState.IsActive() && !m_environmentPending
-        && rc::ValidateRenderingSettings(m_rendering.GetDraft(), error);
+    return m_viewPipelinesReady && !IsPreviewFrozen() && m_viewport.HasScene() && !m_loadState.IsActive()
+        && !m_environmentPending && rc::ValidateRenderingSettings(m_rendering.GetDraft(), error);
 }
 
 bool EditorController::StartOrResumeRuntime()
