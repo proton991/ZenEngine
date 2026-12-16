@@ -22,6 +22,9 @@ struct EditorOptions
     uint32_t                        frames{0};
     float                           scale{0};
     bool                            threaded{true};
+    bool                            fullPipelines{};
+    bool                            interactionTest{};
+    bool                            serialPipelines{};
     bool                            smokeTest{false};
     bool                            hidden{false};
     bool                            windowed{false};

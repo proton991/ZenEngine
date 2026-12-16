@@ -105,6 +105,18 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         {
             options.hidden = true;
         }
+        else if (argument == "--pipeline-full")
+        {
+            options.fullPipelines = true;
+        }
+        else if (argument == "--pipeline-serial")
+        {
+            options.serialPipelines = true;
+        }
+        else if (argument == "--interaction-test")
+        {
+            options.interactionTest = true;
+        }
         else if (argument == "--smoke-test")
         {
             options.smokeTest = true;
@@ -115,6 +127,10 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         }
     }
 
+    if ((options.fullPipelines || options.interactionTest) && !options.smokeTest && options.frames == 0)
+    {
+        options.frames = 3;
+    }
     if (options.smokeTest && options.frames == 0)
     {
         options.frames = 40;
@@ -122,6 +138,7 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
 
     valid = valid
          && ((options.capture.empty() && options.sceneCapture.empty() && options.graphCapture.empty()) || options.frames != 0)
+         && (!options.interactionTest || (!options.hidden && options.frames >= 3))
          && (options.environment.empty() || !options.scene.empty());
 
     return valid;
@@ -150,7 +167,7 @@ int EditorMain(int argc, char** argv)
             "[--enable-validation|--disable-validation] "
             "[--debug=final|depth|albedo|normal|shadow|voxels|voxel-slice|gi-raw|gi-reconstructed|gi-history|gi-hit-miss|gi-rejection] "
             "[--scale=1|1.5|2] [--settings-dir=path] [--capture=path.ppm] [--capture-scene=path.ppm] "
-            "[--capture-graph=path.ppm] [--graph-select=pass] [--smoke-test] [--hidden] [--windowed]\n");
+            "[--capture-graph=path.ppm] [--graph-select=pass] [--pipeline-full] [--pipeline-serial] [--interaction-test] [--smoke-test] [--hidden] [--windowed]\n");
         std::fprintf(stderr, "Supported scene extensions: %s\n", zen::asset::GetSourceSceneFileFilterExtensions().c_str());
     }
 

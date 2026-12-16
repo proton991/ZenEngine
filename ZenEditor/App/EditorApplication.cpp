@@ -34,6 +34,17 @@ namespace zen::editor
 {
 namespace
 {
+using Clock = std::chrono::steady_clock;
+int64_t Timestamp()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+}
+
+void Mark(const char* event)
+{
+    LOGI("Editor timeline {} us={}", event, Timestamp());
+}
+
 class EditorLogSink final : public spdlog::sinks::base_sink<std::mutex>
 {
 public:
@@ -143,8 +154,11 @@ public:
         m_pipelineCache    = PathToUtf8(m_settings / "pipeline-cache.bin");
         RHIDeviceDesc& rhi = rc::RenderConfig::GetInstance().rhiDevice;
         rhi.SetGPUMemoryStats(true);
+        rhi.SetPipelineTracing(m_options.fullPipelines || m_options.interactionTest || m_options.serialPipelines);
+        Mark("seed_read");
         runtime::ReadPipelineCache(m_pipelineCache, rhi);
 
+        Mark("seed_loaded");
         // Hidden until initialization completes; a pending maximize applies when shown.
         const platform::WindowConfig config{platform::BuildApplicationTitle("ZenEditor"), true, 1440, 900, 0, false};
 
@@ -170,6 +184,7 @@ public:
 
         m_device = rc::CreateRenderDevice(2, m_options.threaded ? RHIExecutionMode::eThreaded : RHIExecutionMode::eInline);
 
+        Mark("device_ready");
         int framebufferWidth                     = 0;
 
         int framebufferHeight                    = 0;
@@ -180,10 +195,12 @@ public:
 
         framebufferHeight                        = int(framebuffer.height);
 
-        m_present  = m_device->CreateViewport(m_window->GetRHIWindowHandle(), uint32_t(std::max(framebufferWidth, 1)),
-                                              uint32_t(std::max(framebufferHeight, 1)), true);
+        m_present = m_device->CreateViewport(m_window->GetRHIWindowHandle(), uint32_t(std::max(framebufferWidth, 1)),
+                                             uint32_t(std::max(framebufferHeight, 1)), true);
 
+        Mark("programs_begin");
         bool valid = rc::BuildShaderPrograms(*m_device, rc::RenderConfig::GetInstance().hybridHitStream);
+        Mark("programs_end");
         m_device->Init(m_present);
 
         const float scale = m_options.scale > 0 ? m_options.scale : m_window->GetUIScale();
@@ -273,6 +290,7 @@ public:
 
             const platform::WindowExtent shown = m_window->GetFramebufferExtent();
 
+            Mark("initialized");
             LOGI("ZenEditor initialized: {} RHI, UI scale {}, framebuffer {}x{}, maximized={}",
                  m_options.threaded ? "threaded" : "inline", scale, shown.width, shown.height, m_window->IsMaximized());
         }
@@ -545,6 +563,7 @@ public:
         bool              valid = true;
         size_t            ready = 0;
         Clock::time_point redraw{};
+        Mark("admission");
         for (const rc::ScenePipelineWarmup& request : requests)
         {
             m_window->Update(false);
@@ -583,13 +602,18 @@ public:
                 }
             }
         }
+        if (ready == 27)
+        {
+            Mark("full_ready");
+        }
         LOGI("Editor startup pipelines ready: {}/{}", ready, requests.size());
-        return valid;
+        return valid && (!m_options.fullPipelines || ready == 27);
     }
 #endif
 
     int Run()
     {
+        Mark("entry");
         bool valid = Initialize();
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
         if (valid && m_server->GetRenderOption() == rc::RenderOption::eVoxelGI)
@@ -599,6 +623,7 @@ public:
 #endif
         if (valid && !m_window->ShouldClose() && !m_options.scene.empty())
         {
+            Mark("scene_request");
             m_controller->RequestLoad(m_options.scene);
         }
 
@@ -630,7 +655,10 @@ public:
             }
         }
 
+        valid = valid && (!m_options.interactionTest || m_interacted);
+        Mark("shutdown_begin");
         Shutdown(valid);
+        Mark("shutdown_end");
 
         return valid ? 0 : 1;
     }
@@ -653,6 +681,19 @@ public:
             pause                                   = hasSurface && !m_window->IsFocused() && synced;
         }
         return pause;
+    }
+
+    bool ActionVisible()
+    {
+        const ImDrawData* data    = m_ui.GetDrawData();
+        bool              visible = false;
+        for (int i = 0; data && !visible && i < data->CmdListsCount; ++i)
+        {
+            const ImDrawList* list = data->CmdLists[i];
+            visible =
+                list->_OwnerName && std::string_view(list->_OwnerName).ends_with("###Preprocess") && list->IdxBuffer.Size > 0;
+        }
+        return visible;
     }
 
     bool RenderIteration(uint32_t& frame, std::chrono::steady_clock::time_point& previous)
@@ -773,6 +814,13 @@ public:
 
                 m_ui.BeginFrame(m_context->seconds, m_present->GetWidth(), m_present->GetHeight());
 
+                m_context->focusPreprocess = m_options.interactionTest && m_uiSubmitted && !m_interacted;
+                if (m_options.interactionTest && m_uiSubmitted && !m_actionStarted)
+                {
+                    m_actionStarted = true;
+                    Mark("action");
+                    m_controller->GetActions().Execute(actions::Preprocess);
+                }
                 m_workspace->Draw(*m_context);
 
                 m_ui.EndFrame();
@@ -794,6 +842,24 @@ public:
 
                 const bool submitted = result == rc::RenderFrameResult::eSubmitted;
 
+                if (submitted && !m_uiSubmitted)
+                {
+                    Mark("first_ui_submit");
+                    m_uiSubmitted = true;
+                }
+                else if (submitted && m_options.interactionTest && !m_interacted && ActionVisible())
+                {
+                    m_device->WaitForPreviousFrames();
+                    Mark("interaction");
+                    m_interacted = true;
+                    m_workspace->SetPanelVisible("Preprocess", false);
+                }
+                if (submitted && !m_sceneSubmitted && viewport.HasScene() && m_context->sceneVisible
+                    && !m_controller->IsPreviewFrozen() && !m_controller->GetLoadState().IsActive())
+                {
+                    Mark("scene_submit");
+                    m_sceneSubmitted = true;
+                }
                 viewport.OnSubmitted(submitted && m_context->sceneVisible && !m_controller->IsPreviewFrozen());
 
                 valid = m_controller->RecordRenderingResult(rc::ScriptedFrameResult(result, m_options.frames != 0),
@@ -932,6 +998,7 @@ public:
                 runtime::SavePipelineCache(m_pipelineCache, m_device->GetRHI());
             }
 
+            LOGI("Editor peak device bytes={}", m_device->GetGPUMemoryStats().peakDeviceLocalBytes);
             m_device->Destroy();
 
             m_device.Reset();
@@ -962,6 +1029,10 @@ private:
     };
 
     FileDialogTarget                     m_fileDialog{FileDialogTarget::None};
+    bool                                 m_actionStarted{};
+    bool                                 m_uiSubmitted{};
+    bool                                 m_interacted{};
+    bool                                 m_sceneSubmitted{};
     EditorOptions                        m_options;
     EditorLog                            m_log;
     uint64_t                             m_playLogSequence{0};

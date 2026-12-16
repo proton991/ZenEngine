@@ -17,6 +17,7 @@ struct EditorContext
     ui::UITextureHandle appIcon;
     // Without a platform picker the frontend asks for a typed path when Open runs.
     bool  nativeFileDialog{false};
+    bool  focusPreprocess{};
     bool  sceneVisible{false};
     bool  focused{true};
     float seconds{0};

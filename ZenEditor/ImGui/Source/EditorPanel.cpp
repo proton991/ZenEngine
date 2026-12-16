@@ -15,8 +15,12 @@ void EditorPanel::Draw(EditorContext& context)
 
     if (visible)
     {
-        const int styles    = PushWindowStyle();
+        const int styles = PushWindowStyle();
 
+        if (context.focusPreprocess && std::string_view(m_desc.id) == "Preprocess")
+        {
+            ImGui::SetNextWindowFocus();
+        }
         const bool expanded = ImGui::Begin(m_windowName.c_str(), &visible);
 
         ImGui::PopStyleVar(styles);
