@@ -122,9 +122,24 @@ template <class Archive> void Fields(Archive& archive, rc::PixelGatherControls& 
     archive.Field("continuousReflectionReprojection", value.continuousReflectionReprojection, false);
 }
 
+class JsonReader;
 template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& value)
 {
     Fields(archive, static_cast<rc::PixelGatherControls&>(value));
+    if constexpr (std::is_same_v<Archive, JsonReader>)
+    {
+        // Setups predating the individual switches stored only the denoiser stages.
+        value.SetHistoryDefaults();
+    }
+    archive.Field("diffuseProbeHistory", value.diffuseProbeHistory, false);
+    archive.Field("specularProbeHistory", value.specularProbeHistory, false);
+    archive.Field("roughReflectionHistory", value.roughReflectionHistory, false);
+    archive.Field("roughReflectionSpatial", value.roughReflectionSpatial, false);
+    archive.Field("glossyReflectionHistory", value.glossyReflectionHistory, false);
+    archive.Field("worldCacheReuse", value.worldCacheReuse, false);
+    archive.Field("skyGuideHistory", value.skyGuideHistory, false);
+    archive.Field("restirHistory", value.restirHistory, false);
+    archive.Field("outputHistory", value.outputHistory, false);
     archive.Field("pixelGather", value.pixelGather, false);
     if (value.pixelGather)
     {
@@ -149,6 +164,17 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("worldCacheBudgetMiB", value.worldCacheBudgetMiB, false);
     archive.Field("worldCacheUnusedFrames", value.worldCacheUnusedFrames, false);
     archive.Field("screenProbeGI", value.screenProbeGI, false);
+    archive.Field("perPixelDiffuse", value.perPixelDiffuse, false);
+    archive.Field("perPixelSamples", value.perPixelSamples, false);
+    archive.Field("reblur", value.reblur, false);
+    archive.Field("reblurHistoryFrames", value.reblurSettings.historyFrames, false);
+    archive.Field("reblurStabilizationFrames", value.reblurSettings.stabilizationFrames, false);
+    archive.Field("reblurBlurRadius", value.reblurSettings.blurRadius, false);
+    archive.Field("reblurDiffusePrepassRadius", value.reblurSettings.diffusePrepassRadius, false);
+    archive.Field("reblurSpecularPrepassRadius", value.reblurSettings.specularPrepassRadius, false);
+    archive.Field("reblurAntiFirefly", value.reblurSettings.antiFirefly, false);
+    archive.Field("freezeDiffuseSampling", value.freezeDiffuseSampling, false);
+    archive.Field("higherBounces", value.higherBounces, false);
     archive.LegacyField("probeMode");
     archive.Field("anchoredProbeHistoryFrames", value.anchoredProbeHistoryFrames, false);
     archive.Field("fastProbeGather", value.fastProbeGather, false);

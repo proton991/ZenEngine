@@ -18,9 +18,10 @@ const char* const kMethodLabels[]   = {"Per-pixel",
                                        "Per-pixel + world cache",
                                        "Per-pixel ReSTIR + world cache",
                                        "Screen probes + world cache",
-                                       "Pixel gather"};
+                                       "Pixel gather",
+                                       "Per-pixel diffuse"};
 const char* const kTracingLabels[]  = {"Automatic", "Compute (distance field)", "Hardware ray queries", "Hardware RT pipeline"};
-const char* const kDenoiserLabels[] = {"Spatiotemporal", "Temporal only", "Spatial only", "Off"};
+const char* const kDenoiserLabels[] = {"Spatiotemporal", "Temporal only", "Spatial only", "Off", "NRD REBLUR"};
 const char* const kShadowLabels[]   = {"Shadow maps", "Ray traced", "Ray traced with reuse"};
 // The tiers offered for a method; ray queries remain only as a fallback (rc::IsGITracingOffered).
 const char* const kTierHeaders[] = {"Compute", "RT pipeline"};
@@ -36,15 +37,14 @@ struct GIChanges
 
 void CopyProbeControls(const rc::VoxelGISettings& source, rc::VoxelGISettings& target)
 {
-    target.worldCacheBudgetMiB        = source.worldCacheBudgetMiB;
-    target.anchoredProbeHistoryFrames = source.anchoredProbeHistoryFrames;
-    target.fastProbeGather            = source.fastProbeGather;
-    target.sampleLocalLights          = source.sampleLocalLights;
+    target.worldCacheBudgetMiB = source.worldCacheBudgetMiB;
+    target.fastProbeGather     = source.fastProbeGather;
+    target.sampleLocalLights   = source.sampleLocalLights;
 }
 
 bool IsPixelMethod(GIMethod method)
 {
-    return method != GIMethod::ScreenProbes;
+    return method != GIMethod::ScreenProbes && method != GIMethod::PerPixelDiffuse;
 }
 
 bool UsesReSTIR(GIMethod method)
@@ -96,7 +96,6 @@ std::string GetSummary(const rc::VoxelGIRuntimeSettings& settings, GITracing act
                                 : divisor == 2 ? " / half resolution"
                                                : " / quarter resolution";
     }
-    summary += std::string(" / ") + GetGIDenoiserLabel(rc::GetGIDenoiser(settings.cone)) + " denoiser";
     return summary;
 }
 
@@ -138,24 +137,12 @@ void DrawProbeSettings(rc::VoxelGISettings& cone, GITracing active, GIChanges& c
             ImGui::SetItemTooltip("Trace the strongest shadowed local light and one weighted sample of the rest "
                                   "per opaque pixel. Can introduce grain in moving shadows.");
         }
-        if (ImGui::Checkbox("Fast probe gather", &cone.fastProbeGather))
+        if (!cone.perPixelDiffuse)
         {
-            changes.probeSettings = true;
+            changes.probeSettings |= ImGui::Checkbox("Fast probe gather", &cone.fastProbeGather);
+            ImGui::SetItemTooltip("Keeps native resolution with fewer diffuse samples and simpler mirror edges. "
+                                  "Fine reflected details can shimmer in motion.");
         }
-        ImGui::SetItemTooltip("Keeps native resolution with fewer diffuse samples and simpler mirror edges. "
-                              "Fine reflected details can shimmer in motion.");
-        ImGui::BeginDisabled(!cone.temporal);
-        int frames = static_cast<int>(cone.anchoredProbeHistoryFrames);
-        if (ImGui::SliderInt(
-                "Probe history frames", &frames, static_cast<int>(rc::VoxelGISettings::kMinAnchoredProbeHistoryFrames),
-                static_cast<int>(rc::VoxelGISettings::kMaxAnchoredProbeHistoryFrames), "%d", ImGuiSliderFlags_AlwaysClamp))
-        {
-            cone.anchoredProbeHistoryFrames = static_cast<uint32_t>(frames);
-            changes.probeSettings           = true;
-        }
-        ImGui::SetItemTooltip("Controls how quickly screen probe lighting responds. 1 uses only the current frame's samples. "
-                              "The default is 32 frames. The final image also has a separate per-pixel history.");
-        ImGui::EndDisabled();
     }
 }
 
@@ -176,7 +163,10 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
             const char*       reason = rc::GetGIMethodUnavailableReason(candidate, active);
             const std::string label  = reason == nullptr ? std::string(GetGIMethodLabel(candidate))
                                                          : std::string(GetGIMethodLabel(candidate)) + " (switches tracing)";
-            if (ImGui::Selectable(label.c_str(), candidate == method))
+            const bool        available =
+                candidate != GIMethod::PerPixelDiffuse || SupportsTier(GITracing::RayTracingPipeline, context);
+            if (ImGui::Selectable(label.c_str(), candidate == method,
+                                  available ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled))
             {
                 rc::SetGIMethod(cone, candidate);
                 if (reason != nullptr)
@@ -203,7 +193,8 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
             {
                 continue;
             }
-            const bool supported = SupportsTier(candidate, context);
+            const bool supported =
+                SupportsTier(candidate, context) && (!cone.perPixelDiffuse || candidate != GITracing::Compute);
             if (ImGui::Selectable(GetGITracingLabel(candidate), candidate == tracing,
                                   supported ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled))
             {
@@ -231,7 +222,7 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
     const char* unavailable = rc::GetGIMethodUnavailableReason(method, active);
     if (unavailable != nullptr)
     {
-        ImGui::TextWrapped("%s; the per-pixel trace runs instead.", unavailable);
+        ImGui::TextWrapped(cone.perPixelDiffuse ? "%s" : "%s; the per-pixel trace runs instead.", unavailable);
     }
 
     if (IsPixelMethod(method))
@@ -248,7 +239,7 @@ void DrawMethod(rc::VoxelGIRuntimeSettings& settings, GITracing active, const GI
     }
     else
     {
-        ImGui::TextDisabled("Full-resolution probe gather");
+        ImGui::TextDisabled(cone.perPixelDiffuse ? "Full-resolution diffuse trace" : "Full-resolution probe gather");
         DrawProbeSettings(cone, active, changes);
     }
     if (UsesReSTIR(method) && active != GITracing::Compute)
@@ -341,22 +332,152 @@ void DrawCombinations(rc::VoxelGISettings& cone, GITracing active, const GIContr
     }
 }
 
-void DrawDenoiser(rc::VoxelGISettings& cone, GIChanges& changes)
+bool DrawCount(const char* label, uint32_t& value, uint32_t minimum, uint32_t maximum, ImGuiSliderFlags flags = 0)
 {
-    const GIMethod method   = rc::GetGIMethod(cone);
-    int            denoiser = static_cast<int>(rc::GetGIDenoiser(cone));
-    ImGui::SeparatorText("Denoiser");
-    if (ImGui::Combo("Denoiser", &denoiser, kDenoiserLabels, static_cast<int>(GIDenoiser::Count)))
+    return ImGui::SliderScalar(label, ImGuiDataType_U32, &value, &minimum, &maximum, "%u",
+                               flags | ImGuiSliderFlags_AlwaysClamp);
+}
+
+#if ZEN_ENABLE_REBLUR
+void DrawReblurSettings(rc::VoxelGISettings& cone, GIChanges& changes)
+{
+    ReblurSettings& settings  = cone.reblurSettings;
+    changes.configuration    |= DrawCount("History frames##REBLUR", settings.historyFrames, 1, ReblurSettings::kMaxFrames);
+    ImGui::SetItemTooltip("Maximum frames in REBLUR's main history. Changing settings restarts accumulation.");
+    changes.configuration |= DrawCount("Stabilization", settings.stabilizationFrames, 0, ReblurSettings::kMaxFrames);
+    ImGui::SetItemTooltip("Frame limit for final radiance stabilization. Zero skips the stabilization pass.");
+    changes.configuration |= ImGui::SliderFloat("Blur radius", &settings.blurRadius, 0.0f, ReblurSettings::kMaxRadius,
+                                                "%.1f px", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetItemTooltip("Maximum spatial radius after temporal accumulation. The pre-pass radii are independent.");
+    changes.configuration |= ImGui::SliderFloat("Diffuse pre-pass", &settings.diffusePrepassRadius, 0.0f,
+                                                ReblurSettings::kMaxRadius, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::BeginDisabled(!cone.specularOcclusion);
+    changes.configuration |= ImGui::SliderFloat("Specular pre-pass", &settings.specularPrepassRadius, 0.0f,
+                                                ReblurSettings::kMaxRadius, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetItemTooltip("Pre-filter radius for reflection lighting and hit-distance tracking.");
+    ImGui::EndDisabled();
+    changes.configuration |= ImGui::Checkbox("Anti-firefly##REBLUR", &settings.antiFirefly);
+    ImGui::SetItemTooltip("Suppress isolated bright samples. This can reduce reflected brightness.");
+    if (ImGui::Button("Reset REBLUR settings"))
     {
-        rc::SetGIDenoiser(cone, static_cast<GIDenoiser>(denoiser));
+        settings              = {};
         changes.configuration = true;
     }
-    Hint(IsPixelMethod(method)
-             ? "Pixel denoiser: temporal accumulation, history repair, edge-aware a-trous passes and an output stabilizer."
-             : "Probe filter: world-anchored temporal accumulation and two spatial passes across probes.");
-    if (static_cast<GIDenoiser>(denoiser) != GIDenoiser::Spatiotemporal)
+}
+#endif
+
+void DrawPerPixelLighting(rc::VoxelGISettings& cone, GIChanges& changes)
+{
+    ImGui::PushItemWidth(-ImGui::CalcTextSize("Samples per pixel").x - ImGui::GetStyle().ItemInnerSpacing.x);
+    ImGui::SeparatorText("Ray sampling");
+    changes.configuration |= DrawCount("Samples per pixel", cone.perPixelSamples, 1, rc::VoxelGISettings::kMaxPerPixelSamples,
+                                       ImGuiSliderFlags_Logarithmic);
+    ImGui::SetItemTooltip("Samples per enabled lobe per frame. Ctrl+click to enter an exact count from 1 to 1024.");
+    ImGui::TextDisabled("%u diffuse + %u specular per frame", cone.indirectDiffuse ? cone.perPixelSamples : 0u,
+                        cone.specularOcclusion ? cone.perPixelSamples : 0u);
+    if (cone.perPixelSamples > 2)
     {
-        Hint("Noisier than spatiotemporal; for comparisons.");
+        Hint("High sample counts are for quality checks and can make the editor slow to respond.");
+    }
+    changes.configuration |= DrawCount("Sampling phase", cone.samplingPhase, 0, 63);
+    ImGui::SetItemTooltip("Select the starting point in the ray sequence. Changing it resets history.");
+    changes.configuration |= ImGui::Checkbox("Freeze diffuse sampling", &cone.freezeDiffuseSampling);
+    ImGui::SetItemTooltip("Repeat the same diffuse directions for diagnostics. Reflection samples keep advancing.");
+    const char* modes[] = {"Off", "Fresh each frame", "Persistent"};
+    int         mode    = static_cast<int>(cone.higherBounces);
+    if (ImGui::Combo("Higher bounces", &mode, modes, 3))
+    {
+        cone.higherBounces    = static_cast<rc::GIHigherBounces>(mode);
+        changes.configuration = true;
+    }
+    ImGui::SetItemTooltip("Add indirect light at diffuse hits only.");
+
+    ImGui::SeparatorText("Per-pixel denoiser");
+    const GIDenoiser current  = rc::GetGIDenoiser(cone);
+    GIDenoiser       selected = GIDenoiser::Count;
+    if (ImGui::RadioButton("Off##perPixel", current == GIDenoiser::Off))
+    {
+        selected = GIDenoiser::Off;
+    }
+    if (ImGui::RadioButton("Per-pixel history", current == GIDenoiser::Temporal))
+    {
+        selected = GIDenoiser::Temporal;
+    }
+    ImGui::SetItemTooltip("Accumulate diffuse and specular lighting in Zen's temporal filter.");
+    if (current != GIDenoiser::Reblur)
+    {
+        ImGui::BeginDisabled(current != GIDenoiser::Temporal);
+        changes.configuration |= DrawCount("History frames", cone.historyFrames, 1, 256);
+        ImGui::EndDisabled();
+    }
+#if ZEN_ENABLE_REBLUR
+    if (ImGui::RadioButton("NRD REBLUR", current == GIDenoiser::Reblur))
+    {
+        selected = GIDenoiser::Reblur;
+    }
+    ImGui::SetItemTooltip("Experimental diffuse and specular reconstruction. Uses NRD's own history and spatial filtering.");
+    if (current == GIDenoiser::Reblur)
+    {
+        DrawReblurSettings(cone, changes);
+    }
+#else
+    ImGui::TextDisabled("NRD REBLUR unavailable in this build");
+#endif
+    if (selected != GIDenoiser::Count)
+    {
+        rc::SetGIDenoiser(cone, selected);
+        cone.roughReflectionSpatial = false;
+        changes.configuration = true;
+    }
+    else if (cone.filter || cone.UsesRoughReflectionSpatial())
+    {
+        Hint("Saved spatial filtering is active. Choose a denoiser to replace it.");
+    }
+    Hint("TAA stays off for per-pixel diffuse.");
+    ImGui::PopItemWidth();
+}
+
+void DrawLegacyDenoiser(rc::VoxelGISettings& cone, GIChanges& changes, bool temporalAA)
+{
+    const GIMethod method = rc::GetGIMethod(cone);
+    ImGui::SeparatorText("GI filtering and history");
+    changes.configuration |= ImGui::Checkbox("Spatial GI filter", &cone.filter);
+    ImGui::SetItemTooltip("Filter neighboring lighting samples within the current frame.");
+    if (cone.screenProbeGI)
+    {
+        changes.configuration |= ImGui::Checkbox("Diffuse probe history", &cone.diffuseProbeHistory);
+        ImGui::SetItemTooltip("Reuse diffuse lighting at matching probe locations as the camera moves.");
+        changes.configuration |= ImGui::Checkbox("Specular probe history", &cone.specularProbeHistory);
+        ImGui::SetItemTooltip("Reuse directional lighting at matching probes before gathering reflections.");
+        changes.configuration |= ImGui::Checkbox("Diffuse receiver history", &cone.temporal);
+        ImGui::SetItemTooltip("Accumulate sky and bounced light at each visible surface after the probe gather.");
+        changes.configuration |= ImGui::Checkbox("Rough reflection history", &cone.roughReflectionHistory);
+        ImGui::SetItemTooltip("Accumulate gathered reflection radiance at visible surfaces.");
+        changes.configuration |= ImGui::Checkbox("Glossy reflection history", &cone.glossyReflectionHistory);
+        ImGui::SetItemTooltip("Reproject traced reflection samples on the glossy receiver grid.");
+    }
+    else
+    {
+        changes.configuration |= ImGui::Checkbox("Temporal GI filter", &cone.temporal);
+        ImGui::SetItemTooltip("Accumulate lighting in the per-pixel denoiser.");
+        changes.configuration |= ImGui::Checkbox("Sky guide history", &cone.skyGuideHistory);
+        ImGui::SetItemTooltip("Learn sky sampling directions from previous frames while environment lighting is active.");
+        if (UsesReSTIR(method))
+        {
+            changes.configuration |= ImGui::Checkbox("ReSTIR reservoir history", &cone.restirHistory);
+            ImGui::SetItemTooltip("Reuse ray samples from the previous frame during reservoir resampling.");
+        }
+        changes.configuration |= ImGui::Checkbox("GI output history", &cone.outputHistory);
+        ImGui::SetItemTooltip("Stabilize the denoised lighting before scene composition.");
+    }
+    if (cone.worldRadianceCache)
+    {
+        changes.configuration |= ImGui::Checkbox("World cache history", &cone.worldCacheReuse);
+        ImGui::SetItemTooltip("Keep world-space lighting between frames. Turning this off clears the cache every frame.");
+    }
+    if (temporalAA)
+    {
+        Hint("TAA separately accumulates the final image.");
     }
     if (IsPixelMethod(method) && cone.temporal && ImGui::TreeNode("Denoiser details"))
     {
@@ -380,7 +501,7 @@ void DrawDenoiser(rc::VoxelGISettings& cone, GIChanges& changes)
 void DrawIndirect(rc::VoxelGISettings& cone, GIChanges& changes)
 {
     ImGui::SeparatorText("Indirect lighting");
-    if (cone.worldRadianceCache)
+    if (cone.worldRadianceCache && (!cone.perPixelDiffuse || cone.UsesHigherBounces()))
     {
         uint32_t budget = cone.worldCacheBudgetMiB;
         if (ImGui::InputScalar("World cache budget (MiB)", ImGuiDataType_U32, &budget, nullptr, nullptr, "%u",
@@ -485,7 +606,18 @@ bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContex
         rc::VoxelGIRuntimeSettings working = shown;
         DrawMethod(working, active, context, changes);
         DrawCombinations(working.cone, active, context, changes);
-        DrawDenoiser(working.cone, changes);
+        if (working.cone.perPixelDiffuse)
+        {
+            DrawPerPixelLighting(working.cone, changes);
+        }
+        else if (context.showLegacyDenoisers)
+        {
+            DrawLegacyDenoiser(working.cone, changes, context.temporalAA);
+        }
+        else
+        {
+            Hint("Select Per-pixel diffuse to configure the denoiser.");
+        }
         DrawIndirect(working.cone, changes);
         DrawShadows(working.cone, active, changes);
         if (changes.configuration)

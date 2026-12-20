@@ -20,7 +20,7 @@ bool LoadVoxelGIRuntimeSettings(const platform::ConfigLoader& config,
 struct GIConfigOption
 {
     const char* key;
-    const char* values;        // Accepted values, for help text.
+    const char* values;        // Advertised values. Empty for legacy inputs.
     bool        configuration; // Chosen by the optimal configuration; content options are kept.
 };
 

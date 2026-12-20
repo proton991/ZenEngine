@@ -1,5 +1,6 @@
 #include "ZenFoundation/Memory/Memory.h"
 #include "RuntimeApplication.h"
+#include "ZenRender/Features/Shared/LightingCapture.h"
 #include "Platform/ConfigLoader.h"
 #include "Platform/CommandLine.h"
 #include <charconv>
@@ -24,6 +25,7 @@ struct LaunchOverrides
     std::optional<bool>                             validation;
     std::optional<bool>                             asyncCompute;
     std::optional<bool>                             gpuCulling;
+    std::optional<bool>                             temporalAA;
     std::optional<uint32_t>                         width;
     std::optional<uint32_t>                         height;
     std::optional<rc::VoxelGISettings::RayProvider> backend;
@@ -91,6 +93,28 @@ void ParseToggle(std::string_view argument, std::optional<bool>& value, std::str
     }
 }
 
+void ParseGICapture(std::string_view argument, glm::uvec4& region, std::string& error)
+{
+    std::string_view fields = argument.substr(argument.find('=') + 1);
+    bool             valid  = true;
+    for (int i = 0; i < 4 && valid; ++i)
+    {
+        const size_t                 comma  = fields.find(',');
+        const std::string_view       value  = fields.substr(0, comma);
+        const std::from_chars_result parsed = std::from_chars(value.data(), value.data() + value.size(), region[i]);
+        valid                               = parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()
+                                           && (comma == std::string_view::npos) == (i == 3);
+        if (valid && i < 3)
+        {
+            fields.remove_prefix(comma + 1);
+        }
+    }
+    if (!valid || !region.z || !region.w || uint64_t(region.z) * region.w > ZEN_GI_CAPTURE_MAX_PIXELS)
+    {
+        error = "--capture-gi requires x,y,width,height with 1 to " + std::to_string(ZEN_GI_CAPTURE_MAX_PIXELS) + " pixels";
+    }
+}
+
 void ParseGIOverride(std::string_view argument, LaunchOverrides& overrides, std::string& error)
 {
     // Names come from the GI option table shared with engine.cfg and the editor's GI settings panel.
@@ -115,7 +139,10 @@ std::string GetGIOptionHelp()
     std::string help;
     for (const rc::GIConfigOption& option : rc::GetGIConfigOptions())
     {
-        help += "       [--gi-" + rc::GetGIConfigArgumentName(option) + "=" + option.values + "]\n";
+        if (option.values[0] != '\0')
+        {
+            help += "       [--gi-" + rc::GetGIConfigArgumentName(option) + "=" + option.values + "]\n";
+        }
     }
     return help;
 }
@@ -310,6 +337,10 @@ bool ParseOptions(int              argc,
         {
             ParseFrameList(argument, options.captureFrames, error);
         }
+        else if (argument.starts_with("--capture-gi="))
+        {
+            ParseGICapture(argument, options.captureGI, error);
+        }
         else if (argument.starts_with("--light-path=") || argument.starts_with("--scene-path="))
         {
             if (!options.lightPath.empty() || argument.size() == 13)
@@ -370,6 +401,10 @@ bool ParseOptions(int              argc,
         else if (argument.starts_with("--async-compute="))
         {
             ParseToggle(argument, overrides.asyncCompute, error);
+        }
+        else if (argument.starts_with("--taa="))
+        {
+            ParseToggle(argument, overrides.temporalAA, error);
         }
         else if (argument.starts_with("--gpu-culling="))
         {
@@ -509,6 +544,11 @@ bool ParseOptions(int              argc,
     {
         error = "--capture-linear and --capture-linear-rgb require --capture";
     }
+    if (error.empty() && options.captureGI.z
+        && (options.capture.empty() || options.captureFrames.empty() || !options.profile.empty() || options.hybridRayCounts))
+    {
+        error = "--capture-gi requires --capture and --capture-frames without profiling or ray counts";
+    }
     if (error.empty() && options.hybridRayCounts && (options.frames < 2 || !options.groundTruth.empty()))
     {
         error = "--hybrid-ray-counts requires --frames=2 or more and cannot be combined with --ground-truth";
@@ -555,7 +595,7 @@ int RuntimeMain(int argc, char** argv)
             << "ZenApp --setup=<file.zenrender> [--frames=N] [--read-workers=1..64] [--capture=scene.ppm] [--profile=prefix]\n"
                "       [--fullscreen[=0|1] | --windowed] [--width=N] [--height=N]\n"
                "       [--rhi=inline|threaded] [--async-compute=0|1] [--vsync=0|1] [--validation=0|1|required]\n"
-               "       [--backend=auto|compute|hardware] [--gpu-culling=0|1] [--disable-rt] [--gpu-markers] [--no-ui]\n"
+               "       [--backend=auto|compute|hardware] [--gpu-culling=0|1] [--taa=0|1] [--disable-rt] [--gpu-markers] [--no-ui]\n"
                "       [--gi-entry-frame=N (start in PBR and request the configured GI at scene frame N)]\n"
                "       [--warmup-frames=N (hidden scene frames at the first camera before frame 1; default 128)]\n"
                "       [--device-loss-diagnostics] [--rhi-stall-report-seconds=N] [--rhi-stall-fatal-seconds=N]\n"
@@ -571,6 +611,7 @@ int RuntimeMain(int argc, char** argv)
                "       [--capture-frames=a,b,c-d (writes <capture>.frame-N.ppm at only these frames)]\n"
                "       [--capture-linear (writes .luma.f32 and .age.f32 beside each capture)]\n"
                "       [--capture-linear-rgb (writes interleaved linear HDR .rgb.f32 beside each capture)]\n"
+               "       [--capture-gi=x,y,width,height (writes cropped GI signals to .gi.f32 for --capture-frames)]\n"
                "GI options, the engine.cfg keys voxel_gi_<name> and the editor's GI settings (Copy as ZenApp arguments):\n"
             << GetGIOptionHelp()
             << "ZenApp --ground-truth=<dataset-directory> --output=<new-run-directory> [--frames=128]\n"
@@ -593,7 +634,13 @@ int RuntimeMain(int argc, char** argv)
             valid               = ApplyOverrides(overrides, setup, error);
             options.rhiOverride = overrides.rhi.has_value();
             options.gpuCulling  = overrides.gpuCulling.value_or(true);
+            options.temporalAA  = overrides.temporalAA.value_or(false);
             valid               = valid && ValidateRuntimeLaunchSettings(setup, error);
+            if (valid && setup.rendering.gi.cone.perPixelDiffuse && options.hybridRayCounts)
+            {
+                error = "--hybrid-ray-counts measures HybridTrace and cannot be used with per-pixel-diffuse";
+                valid = false;
+            }
             if (valid && options.giEntryFrame
                 && (setup.rendering.algorithm != zen::rc::RenderAlgorithm::eVoxelGI || !options.groundTruth.empty()
                     || (options.frames && options.giEntryFrame > options.frames)))

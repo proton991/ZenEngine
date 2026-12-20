@@ -37,6 +37,7 @@ struct RuntimeOptions
     bool                         fixedStep{false};
     bool                         captureLinear{false};
     bool                         captureLinearRGB{false};
+    glm::uvec4                   captureGI{0};
     bool                         startPaused{false};
     bool                         rhiOverride{false};
     bool                         noUI{false};
@@ -50,6 +51,7 @@ struct RuntimeOptions
     bool                         disableRT{false};
     uint64_t                     deviceMemoryLimitMB{0}; // Zero uses the device's own heaps.
     bool                         gpuCulling{true};
+    bool                         temporalAA{false};
 };
 
 RuntimeExit RunApplication(const RuntimeLaunchSettings& setup, const RuntimeOptions& options);

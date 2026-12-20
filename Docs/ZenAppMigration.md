@@ -27,6 +27,30 @@ the GBuffer request and selected path,
 including any fallback reason. The Nsight runner accepts the same option as
 `--gpu-culling 0|1`; use the same executable/setup for both sides of a comparison.
 
+GI filtering and history default to off. Saved custom setups keep their explicit settings.
+For screen-probe GI, `--gi-denoiser=spatiotemporal` enables the spatial filter and screen-space histories.
+Add `--gi-world-cache-reuse=true` to retain world lighting between frames.
+The filter combines fresh probe rays with validated lighting from previous
+frames before material shading. The world radiance cache is independent.
+Capture JSON reports the effective diffuse probe limit in `anchoredProbeHistoryFrames`.
+It is 6 with diffuse probe history enabled and 1 with it disabled. The legacy probe
+window in a saved setup has no rendering effect.
+
+The default is `--taa=0`. On supported final views, `--taa=1` enables
+temporal AA before UI composition and leaves the GI filter setting intact.
+Use `--taa=1 --gi-denoiser=spatiotemporal` for both or `--taa=1 --gi-denoiser=off`
+for TAA alone. The renderer jitters rasterization while preserving the
+camera path and the projection recorded in capture metadata. A single fullscreen
+pass resolves the scene into the output and a per-view history. Hybrid opaque
+surfaces supply motion vectors. Other surfaces use camera motion and scene depth,
+so independently moving transparent layers can still trail.
+
+Use a full-size, single-sample view with sampleable depth. Diagnostic views and
+reference accumulation bypass TAA. Capture and profile JSON record
+`temporalAARequested` and `temporalAAResolved`. For screen probes, check
+`receiverGIFilter` as well and compare matched frames after warmup. Linear
+luminance readbacks precede the display resolve.
+
 ```powershell
 cmake --build --preset x64-windows-msvc-release --target ZenApp zen_editor --parallel 8
 ./build/x64-windows-msvc-release/bin/ZenApp.exe --setup=scene.zenrender --fullscreen

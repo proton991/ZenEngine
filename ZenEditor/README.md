@@ -358,6 +358,30 @@ fields and full-height dock. Save remains disabled in this viewer.
 
 ### Rendering configuration, lighting and diagnostics
 
+Choose **Rendering → GI settings → Custom → Per-pixel diffuse** on a GPU with the
+hardware RT pipeline to see the Phase 5 controls. Click **Apply** if changes are pending.
+
+- Under **Ray sampling**, **Samples per pixel** accepts 1–1,024 samples per enabled lighting term
+  per frame. The default is 1. Ctrl+click the slider to type an exact count. Changing the count
+  restarts both histories. Use high counts for quality checks, as the viewport may respond slowly.
+- Under **Per-pixel denoiser**, **Per-pixel history** accumulates diffuse and specular
+  lighting separately when surfaces match. **History frames** sets the limit from 1 to 256.
+- **Diffuse spatial filter** has 1–3 **Spatial passes** and **Edge strength** from 0.125 to 8.
+  **Rough reflection spatial filter** runs one separate pass and needs history and Specular GI.
+  Turn history and both filters off to inspect the raw samples.
+
+**Temporal anti-aliasing (TAA)** stays off for per-pixel diffuse. For other methods it is a
+separate session switch beside **Enable GI**. It starts off. Turning it on jitters the raster
+camera and accumulates final scene color. TAA pauses during
+diagnostic views and reference accumulation. The GI startup defaults and
+saved scene lighting are unchanged by the TAA switch.
+
+**Rendering → Materials → Anisotropic
+filtering** starts enabled for mipmapped raster textures, up to 16× within
+device limits. These defaults complement the hardware-aware **Optimal** GI
+preset. The scene target is 1920 × 1080 and scales to fit the dock. Compare
+scene captures at native resolution when evaluating sharpness.
+
 The Rendering panel owns an editable draft and an applied revision. Invalid edits
 keep the applied preview intact. Light values, environment scalars, GI lighting controls
 and output selection apply between frames. Resource changes such as shadow map resolution wait for **Apply**; other edits keep
@@ -458,7 +482,7 @@ resolved method and tracing tier. Editing a configuration control switches to **
 Lighting content (diffuse and specular GI, intensity, light sources, reflections, cast shadows)
 stays as set in either mode.
 
-- **Method**: screen probes with the world cache, or pixel gather. **All combinations** shows each
+- **Method** offers screen probes with the world cache, pixel gather and per-pixel diffuse. **All combinations** shows each
   method against Compute and the RT pipeline, marks what this GPU runs and the optimal cell, and
   selects a combination when clicked. A method the active tier cannot run names its requirement and
   renders the per-pixel trace. The other per-pixel methods and hardware ray queries remain only as
@@ -468,9 +492,8 @@ stays as set in either mode.
   RT pipeline and ray-traced shadows. Both switches default to off and work independently with
   **Optimal**. Sampling keeps the strongest local light and selects one more per opaque pixel.
   It can reduce shadow cost in scenes with many lights, but moving shadows may show grain.
-- **Denoiser**: spatiotemporal, temporal only, spatial only or off. Per-pixel methods use the pixel
-  denoiser (temporal accumulation, history repair, three à-trous passes and an output stabilizer;
-  its individual features are under **Denoiser details**); screen probes filter in probe space.
+- **Per-pixel denoiser** is the only denoiser in the editor. Older filter and history
+  settings remain available through the ZenApp overlay and saved configurations.
 - **Shadow method**: shadow maps, ray traced, or ray traced with reuse (a 4x4 coarse grid with exact
   rays where neighbours disagree; RT pipeline only).
 

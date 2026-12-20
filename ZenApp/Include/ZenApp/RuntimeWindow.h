@@ -50,7 +50,8 @@ public:
     bool                  Render(rc::RenderOverlay* overlay = nullptr, rc::RDGDebugSnapshot* capture = nullptr);
     bool                  BuildRenderGraph(rc::RenderGraph& graph, RHIViewport& viewport) override;
     bool                  IsActive() const;
-    bool                  IsClosing() const;
+    bool                                     IsClosing() const;
+    bool                  IsWarmingUp() const;
     runtime::RuntimeState GetState() const
     {
         return m_state;
@@ -95,7 +96,6 @@ public:
 
 private:
     bool ResizeSceneTarget(const platform::WindowExtent& extent);
-    bool IsWarmingUp() const;
     friend struct RuntimeWindowTestAccess;
     void OnInput(const platform::InputEvent& event);
     void ApplyInput(float seconds);

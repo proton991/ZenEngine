@@ -1,6 +1,7 @@
 #include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/RenderScene.h"
+#include "ZenRender/Features/Shared/MaterialSampling.h"
 #include "ZenRender/Features/GI/VoxelResourcePlanning.h"
 #include "ZenFoundation/Templates/FlatHashMap.h"
 #include <algorithm>
@@ -609,6 +610,9 @@ bool RenderScene::UpdateMaterial(uint32_t material, const sg::MaterialData& sour
     if (material < m_materialsData.size())
     {
         data.textureSampling.z = m_materialsData[material].textureSampling.z;
+        // RefreshTransparency recomputes derived opacity metadata after edits.
+        data.textureSampling.w +=
+            static_cast<float>(static_cast<uint32_t>(m_materialsData[material].textureSampling.w) & ZEN_MATERIAL_AREA_MASK);
     }
 
     const double attenuationDistance = static_cast<double>(data.volumeIridescence.y) * m_sceneUnitScale;

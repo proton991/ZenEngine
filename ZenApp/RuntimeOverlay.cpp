@@ -2,6 +2,7 @@
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "Graphics/RenderCore/RenderConfig.h"
 #include "ZenRender/Renderer/RendererServer.h"
+#include "ZenRender/Features/DeferredLightingRenderer.h"
 #include "ImGui/LightingBackendControls.h"
 #include "imgui.h"
 #include <algorithm>
@@ -72,15 +73,17 @@ bool RuntimeOverlay::Draw(RuntimeWindow&                    session,
     snapshot.logPath                            = logPath;
     const rc::VoxelGIRuntimeSettings giSettings = server.GetEffectiveVoxelGISettings();
     const rc::VoxelGISettings&       gi         = giSettings.cone;
-    snapshot.configuration =
-        fmt::format("{} -> {} | {}{}: {}, {}, {} denoiser{}", status.requested == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR",
-                    status.effective == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR", giSettings.optimal ? "optimal " : "",
-                    "GI", ui::GetGIMethodLabel(rc::GetGIMethod(gi)), ui::GetGITracingLabel(rc::GetGITracing(gi)),
-                    ui::GetGIDenoiserLabel(rc::GetGIDenoiser(gi)), sharedScene ? " | shared editor scene" : "");
+    const bool                       temporalAA = server.RequestDeferredLightingRenderer()->WasTemporalAAResolved();
+    snapshot.configuration                      = fmt::format(
+        "{} -> {} | {}{}: {}, {}, {}{}{}", status.requested == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR",
+        status.effective == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR", giSettings.optimal ? "optimal " : "", "GI",
+        ui::GetGIMethodLabel(rc::GetGIMethod(gi)), ui::GetGITracingLabel(rc::GetGITracing(gi)),
+        ui::GetGIDenoiserLabel(rc::GetGIDenoiser(gi)), temporalAA ? " | TAA" : "", sharedScene ? " | shared editor scene" : "");
     snapshot.graphCPUUs = metrics.compileCPUUs + metrics.executeCPUUs;
     snapshot.passes     = metrics.nodeCount;
     snapshot.resources  = metrics.resources;
     ui::GIControlsContext giContext;
+    giContext.temporalAA         = temporalAA;
     giContext.effective          = &giSettings;
     giContext.rayQueries         = device.GetGPUInfo().rayQuery.IsUsable();
     giContext.rayTracingPipeline = rc::SupportsHybridRayTracingPipeline(device.GetGPUInfo());

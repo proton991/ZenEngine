@@ -107,6 +107,10 @@ public:
     void PrepareBuffers();
 
     bool Update() override;
+    float    GetWorldUnitsPerMeter() const override
+    {
+        return m_sceneUnitScale;
+    }
 
     bool SetAnimation(uint32_t animation, bool loop = true);
 
@@ -364,6 +368,8 @@ private:
     void StoreMaterialBindings(size_t material, const sg::MaterialData& source, sg::MaterialData& uploaded);
     void ApplyNormalMapBindings(size_t material, sg::MaterialData& uploaded) const;
     void RefreshTransparency();
+    const HeapVector<asset::AlphaMipStatistics>& TextureAlphaStatistics(uint32_t texture, const sg::Texture& source);
+    bool HasAreaMask(const sg::MaterialData& material, const HeapVector<sg::Texture*>& sources);
     bool IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTransformData& transform);
 
     void UpdateAuthoredEnvironment();

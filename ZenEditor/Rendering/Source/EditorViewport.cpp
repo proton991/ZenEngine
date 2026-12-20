@@ -334,14 +334,15 @@ EditorRenderSnapshot EditorViewport::GetSnapshot() const
 {
     const rc::RendererServer& server = *m_device.GetRendererServer();
 
+    const rc::DeferredLightingRenderer& lighting = *server.RequestDeferredLightingRenderer();
     EditorRenderSnapshot snapshot{m_device.GetGPUMemoryStats(),
                                   server.GetRequestedVoxelGISettings(),
                                   server.GetRequestedRenderOption(),
                                   server.GetRenderOption(),
                                   server.GetRenderingStatus(),
                                   server.GetDebugOutputDescription(),
-                                  server.RequestDeferredLightingRenderer()->GetLightMarkersEnabled(),
-                                  server.RequestDeferredLightingRenderer()->GetLightMarkerSize(),
+                                  lighting.GetLightMarkersEnabled(),
+                                  lighting.GetLightMarkerSize(),
                                   server.RequestVoxelGI() != nullptr && server.RequestVoxelGI()->UsesHardwareQueries(),
                                   server.RequestVoxelGI() != nullptr ? server.RequestVoxelGI()->GetProviderReason()
                                                                      : "GI inactive"};
@@ -356,6 +357,8 @@ EditorRenderSnapshot EditorViewport::GetSnapshot() const
         rc::GetGITracingUnavailableReason(rc::GITracing::RayTracingPipeline, m_device.GetGPUInfo()) == nullptr;
     snapshot.preparingGI       = server.IsPreparingGI();
     snapshot.refiningGI        = server.IsRefiningGI();
+    snapshot.temporalAA         = lighting.IsTemporalAAEnabled();
+    snapshot.temporalAAResolved = lighting.WasTemporalAAResolved();
     snapshot.gpuTimingsEnabled = m_gpuTimingsEnabled;
     if (m_gpuTimingsEnabled)
     {
@@ -383,6 +386,11 @@ void EditorViewport::UpdateGPUTimings(const rc::RDGMetricsSnapshot& timings)
             }
         }
     }
+}
+
+void EditorViewport::SetTemporalAAEnabled(bool enabled)
+{
+    m_device.GetRendererServer()->RequestDeferredLightingRenderer()->SetTemporalAAEnabled(enabled);
 }
 
 void EditorViewport::SetGPUTimingsEnabled(bool enabled)

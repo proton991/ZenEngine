@@ -139,6 +139,7 @@ def main():
     parser.add_argument('--frames', type=int, default=30)
     parser.add_argument('--max-duration-ms', type=int, default=9000)
     parser.add_argument('--async-compute', type=int, choices=(0, 1), default=1)
+    parser.add_argument('--taa', type=int, choices=(0, 1), help='Override ZenApp temporal AA for the replay')
     parser.add_argument('--gpu-culling', type=int, choices=(0, 1), default=1,
                         help='Use compute culling/indirect draws, or force direct draws with 0')
     parser.add_argument('--fullscreen', action=argparse.BooleanOptionalAction, default=True)
@@ -188,6 +189,8 @@ def main():
                    '--rhi=threaded', f'--async-compute={args.async_compute}', f'--gpu-culling={args.gpu_culling}',
                    '--vsync=0', '--validation=0',
                    '--fixed-step', '--no-ui', '--gpu-markers', f'--frames={target_frames}']
+    if args.taa is not None:
+        application.append(f'--taa={args.taa}')
     if args.gi_entry_frame is not None:
         if not 1 <= args.gi_entry_frame <= target_frames:
             parser.error("--gi-entry-frame must be within the run")
@@ -256,7 +259,7 @@ def main():
     (out / 'inputs.json').write_text(json.dumps(inputs, indent=2) + '\n')
     actual = actual_state(log)
     gi_settings = setup['rendering']['gi']['cone']
-    divisor = (1 if gi_settings.get('referenceSamples', 0) or actual['gather'] == 'screen_probes'
+    divisor = (1 if gi_settings.get('referenceSamples', 0) or actual['gather'] in ('screen_probes', 'per_pixel_diffuse')
                else gi_settings.get('pixelResolutionDivisor', 2))
     assert (actual['gi_width'], actual['gi_height']) == ((args.width + divisor - 1) // divisor,
                                                        (args.height + divisor - 1) // divisor), \
@@ -270,6 +273,10 @@ def main():
     queries = [extension for extension in QUERY_EXTENSIONS if f'Enabled Device Extension: {extension}' in log]
     assert queries == (list(QUERY_EXTENSIONS) if args.backend == 'hardware' else []), queries
     report = summarize(out, args.frames)
+    if args.taa is not None:
+        resolved = any('TemporalAA' in name and entry['median_ms'] > 0 for name, entry in report['passes'].items())
+        assert resolved == bool(args.taa), 'Captured TemporalAA pass differs from the requested setting'
+        actual['temporal_aa'] = resolved
     report['revisions'] = {name: dict(commit=commit, state=state) for name, commit, state in
                            re.findall(r'ZenApp build: (\w+) (\S+) (clean|dirty|unknown)', log)}
     report.update(application='ZenApp', backend=args.backend, clocks=args.clocks, setup=str(source),

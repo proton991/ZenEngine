@@ -50,6 +50,7 @@ void ViewPipelines::ResolveRecords(RenderDevice& device, RendererServer& server)
     util::HashCombine(configuration, uint32_t(server.GetRequestedRenderOption()));
     util::HashCombine(configuration, settings.GetHardwareFeatureMask());
     util::HashCombine(configuration, settings.screenProbeGI);
+    util::HashCombine(configuration, settings.perPixelDiffuse);
     util::HashCombine(configuration, settings.worldRadianceCache);
     util::HashCombine(configuration, settings.rtShadows);
     RDGContext& context = device.GetRDGContext();

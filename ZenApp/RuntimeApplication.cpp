@@ -10,6 +10,7 @@
 #include "ZenTest/Version.h"
 #include "ZenSample/Version.h"
 #include "ZenRender/Scene/Math.h"
+#include "ZenRender/Scene/SceneDefs.h"
 #include "Utils/Errors.h"
 #include "RuntimeApplication.h"
 #include "Runtime/PipelineCacheFile.h"
@@ -42,6 +43,18 @@ namespace zen::runtime
 {
 namespace
 {
+const char* GatherName(const rc::HybridGIRenderer* hybrid)
+{
+    const char* name = "inactive";
+    if (hybrid && hybrid->IsHistoryValid())
+    {
+        name = hybrid->GetRecordedSettings().perPixelDiffuse ? "per_pixel_diffuse"
+             : hybrid->GetScreenProbeCount() != 0u           ? "screen_probes"
+                                                             : "pixel";
+    }
+    return name;
+}
+
 const char* GetRayProviderName(const rc::VoxelGIRenderer* gi, rc::VoxelGISettings::RayProvider requested)
 {
     const rc::VoxelGISettings::RayProvider provider = gi == nullptr            ? requested
@@ -389,11 +402,17 @@ private:
     bool CreateCaptureBuffers()
     {
         const uint32_t strides[] = {ZEN_LIGHTING_CAPTURE_BYTES_PER_PIXEL, ZEN_HYBRID_CAPTURE_BYTES_PER_PIXEL};
-        bool           valid     = true;
-        for (uint32_t index = 0; index < 4 && valid; ++index)
+        const bool     crop      = m_options.captureGI.z != 0;
+        const uint64_t cropBytes = rc::GICapture::Bytes(m_options.captureGI, m_target->GetView(), m_device->GetGPUInfo());
+        bool           valid     = !crop || cropBytes != 0;
+        if (!valid)
+        {
+            m_error = "GI capture rectangle is outside the view or exceeds device capabilities";
+        }
+        for (uint32_t index = 0; index < (crop ? 2u : 4u) && valid; ++index)
         {
             RHIBufferCreateInfo info;
-            info.size = uint64_t(m_setup.run.renderWidth) * m_setup.run.renderHeight * strides[index / 2];
+            info.size = crop ? cropBytes : uint64_t(m_setup.run.renderWidth) * m_setup.run.renderHeight * strides[index / 2];
             // Batch diagnostics are written only at capture frames. Keeping their two
             // large storage outputs in host memory avoids another 3 GB of resident VRAM
             // at 4K; the existing transfer/readback ordering still governs CPU access.
@@ -402,6 +421,35 @@ private:
                                      RHIBufferUsageFlagBits::eTransferDstBuffer);
             m_captureBuffers[index] = m_device->CreateBuffer(info);
             valid                   = m_captureBuffers[index] != nullptr;
+        }
+        return valid;
+    }
+
+    bool WriteGICapture(const std::string& path)
+    {
+        // CaptureSceneFrame has already waited for all producers and the transfer.
+        RHIBuffer& buffer = *m_captureBuffers[1];
+        bool       valid  = m_server->RequestDeferredLightingRenderer()->WasGICaptureRecorded();
+        if (!valid)
+        {
+            m_error = "GI crop requires screen probes or per-pixel-diffuse and four-sample receiver coverage on " + path;
+        }
+        else
+        {
+            const uint8_t* data = buffer.Map();
+            valid               = data != nullptr;
+            if (valid)
+            {
+                std::ofstream file(std::filesystem::u8path(path + ".gi.f32"), std::ios::binary);
+                file.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(buffer.GetRequiredSize()));
+                file.close();
+                valid = file.good();
+                buffer.Unmap();
+            }
+            if (!valid)
+            {
+                m_error = "Failed to read or write GI capture for " + path;
+            }
         }
         return valid;
     }
@@ -817,6 +865,7 @@ private:
             {
                 m_server = MakeUnique<rc::RendererServer>(*m_device, startupSettings);
                 m_server->RequestDeferredLightingRenderer()->SetGPUCullingEnabled(m_options.gpuCulling);
+                m_server->RequestDeferredLightingRenderer()->SetTemporalAAEnabled(m_options.temporalAA);
             }
             else
             {
@@ -872,7 +921,7 @@ private:
             }
             if (valid)
             {
-                valid = m_options.batch.empty() || CreateCaptureBuffers();
+                valid = (m_options.batch.empty() && !m_options.captureGI.z) || CreateCaptureBuffers();
             }
             if (valid)
             {
@@ -932,6 +981,12 @@ private:
                 renderer.SetLightingCapture(m_captureBuffers[0], m_captureBuffers[1]);
                 renderer.SetHybridCapture(m_captureBuffers[2], m_captureBuffers[3]);
             }
+        }
+        else if (m_options.captureGI.z)
+        {
+            const rc::GICapture crop{m_options.captureGI, m_captureBuffers[0], m_captureBuffers[1]};
+            const bool          capture = !m_session->IsWarmingUp() && IsCaptureFrame(previousFrame + 1);
+            m_server->RequestDeferredLightingRenderer()->SetGICapture(capture ? crop : rc::GICapture{});
         }
 #if defined(ZEN_RUNTIME_DIAGNOSTICS_UI)
         overlay = m_options.noUI ? nullptr : &m_overlay;
@@ -1003,10 +1058,8 @@ private:
                      GetRayProviderName(gi, m_setup.rendering.gi.cone.rayProvider),
                      m_device->GetGPUInfo().rayQuery.IsUsable() ? "available" : "unavailable", overlay != nullptr);
                 LOGI("ZenApp GI: gather={}, hardware-mask={}, field-traversal={}, voxel-lighting={}",
-                     activeGI && hybrid->IsHistoryValid() ? (hybrid->GetScreenProbeCount() != 0u ? "screen_probes" : "pixel")
-                                                          : "inactive",
-                     gi != nullptr ? gi->GetHardwareFeatureMask() : 0u, gi != nullptr && gi->UsesFieldTraversal(),
-                     gi != nullptr && gi->UsesVoxelLighting());
+                     GatherName(activeGI ? hybrid : nullptr), gi != nullptr ? gi->GetHardwareFeatureMask() : 0u,
+                     gi != nullptr && gi->UsesFieldTraversal(), gi != nullptr && gi->UsesVoxelLighting());
                 LOGI("ZenApp GI extent: {}x{}, output={}x{}", giExtent.x, giExtent.y, view.width, view.height);
             }
             if (GetSceneFrame() == 1)
@@ -1026,7 +1079,7 @@ private:
                     !perFrame ? m_options.capture : m_options.capture + ".frame-" + std::to_string(GetSceneFrame()) + ".ppm";
                 valid = rc::CaptureSceneFrame(*m_device, m_target->GetView().color, path);
                 valid = valid && (!(m_options.captureLinear || m_options.captureLinearRGB) || WriteLuminance(path))
-                     && WriteFrameSummary(path + ".json");
+                     && (!m_options.captureGI.z || WriteGICapture(path)) && WriteFrameSummary(path + ".json");
             }
         }
         if (!valid)
@@ -1069,9 +1122,9 @@ private:
         const rc::HybridGIRenderer*   hybrid   = server.RequestDeferredLightingRenderer()->GetHybridGI();
         const rc::VoxelGIRenderer*    gi       = server.RequestVoxelGI();
         const glm::uvec2              giExtent = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
-        const bool probes = hybrid != nullptr && hybrid->GetScreenProbeCount() != 0u && hybrid->IsHistoryValid();
-        const rc::VoxelGISettings& recordedSettings =
-            hybrid != nullptr && hybrid->IsHistoryValid() ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.cone;
+        const bool                    activeGI         = hybrid != nullptr && hybrid->IsHistoryValid();
+        const bool probes = activeGI && (hybrid->GetScreenProbeCount() != 0u || hybrid->GetRecordedSettings().perPixelDiffuse);
+        const rc::VoxelGISettings&    recordedSettings = activeGI ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.cone;
         const bool    seed = hybrid != nullptr && hybrid->GetWorldCacheCapacity() != 0 && gi != nullptr
                           && recordedSettings.worldCacheSeed && !probes;
         std::ofstream summary(std::filesystem::u8path(path));
@@ -1084,6 +1137,7 @@ private:
                 summary << (column == 0 && row == 0 ? "" : ",") << glm::floatBitsToUint(projectionView[column][row]);
             }
         }
+        const bool receiverHistory = recordedSettings.temporal || recordedSettings.reblur;
         summary << "],\"scenePathKeyFrame\":" << (m_appliedPose ? m_appliedPose->frame : 0u)
                 << ",\"sceneFrames\":" << GetSceneFrame() << ",\"sceneSeconds\":" << GetSceneSeconds()
                 << ",\"width\":" << view.width << ",\"height\":" << view.height << ",\"framebufferWidth\":" << framebuffer.width
@@ -1092,20 +1146,54 @@ private:
                 << ",\"backend\":" << std::quoted(GetRayProviderName(gi, m_setup.rendering.gi.cone.rayProvider))
                 << ",\"giMethod\":"
                 << std::quoted(gi != nullptr ? rc::GetGIMethodName(rc::GetGIMethod(recordedSettings)) : "inactive")
-                << ",\"gather\":"
-                << std::quoted(probes                                          ? "screen_probes"
-                               : hybrid != nullptr && hybrid->IsHistoryValid() ? "pixel"
-                                                                               : "inactive")
+                << ",\"gather\":" << std::quoted(GatherName(hybrid)) << ",\"freezeDiffuseSampling\":"
+                << (activeGI && recordedSettings.perPixelDiffuse && recordedSettings.freezeDiffuseSampling ? "true" : "false")
+                << ",\"specularGI\":" << (activeGI && recordedSettings.specularOcclusion ? "true" : "false")
+                << ",\"giHigherBounces\":"
+                << std::quoted(activeGI && recordedSettings.UsesHigherBounces()
+                                   ? rc::GetGIHigherBouncesName(recordedSettings.higherBounces)
+                                   : "off")
                 << ",\"giWidth\":" << giExtent.x << ",\"giHeight\":" << giExtent.y
                 << ",\"referenceSamples\":" << (gi != nullptr ? recordedSettings.referenceSamples : 0u)
                 << ",\"referenceTileStride\":" << (gi != nullptr ? recordedSettings.referenceTileStride : 1u)
                 << ",\"samplingPhase\":" << (gi != nullptr ? recordedSettings.samplingPhase : 0u)
-                << ",\"giDenoiser\":" << (!probes && gi != nullptr && recordedSettings.referenceSamples == 0 ? "true" : "false")
-                << ",\"glossyDenoiser\":" << (probes && gi != nullptr && recordedSettings.specularOcclusion ? "true" : "false")
+                << ",\"historyFrames\":" << (activeGI && recordedSettings.temporal ? recordedSettings.historyFrames : 0u)
+                << ",\"atrousPasses\":" << (activeGI && recordedSettings.filter ? recordedSettings.atrousPasses : 0u)
+                << ",\"reblur\":" << (activeGI && recordedSettings.reblur ? "true" : "false") << ",\"giDenoiser\":"
+                << (activeGI && (!probes || (recordedSettings.perPixelDiffuse && (receiverHistory || recordedSettings.filter)))
+                            && recordedSettings.referenceSamples == 0
+                        ? "true"
+                        : "false")
+                << ",\"perPixelSpecularHistory\":"
+                << (activeGI && recordedSettings.perPixelDiffuse && recordedSettings.temporal && recordedSettings.specularOcclusion
+                        ? "true"
+                        : "false")
+                << ",\"glossyDenoiser\":"
+                << (probes && gi != nullptr && recordedSettings.specularOcclusion
+                            && (recordedSettings.glossyReflectionHistory || recordedSettings.FiltersProbes())
+                        ? "true"
+                        : "false")
                 << ",\"nativeShadowReuse\":"
                 << (probes && gi != nullptr && recordedSettings.nativeShadowReuse && gi->UsesRayTracingPipeline() ? "true"
                                                                                                                   : "false")
-                << ",\"giSpatialFilter\":" << (gi != nullptr && recordedSettings.filter ? "true" : "false")
+                << ",\"giTemporalFilter\":"
+                << (activeGI && recordedSettings.temporal && recordedSettings.referenceSamples == 0 ? "true" : "false")
+                << ",\"giSpatialFilter\":"
+                << (activeGI && recordedSettings.referenceSamples == 0 && recordedSettings.filter ? "true" : "false")
+                << ",\"diffuseProbeHistory\":" << (probes && recordedSettings.diffuseProbeHistory ? "true" : "false")
+                << ",\"specularProbeHistory\":"
+                << (probes && recordedSettings.specularOcclusion && recordedSettings.specularProbeHistory ? "true" : "false")
+                << ",\"roughReflectionHistory\":"
+                << (probes && recordedSettings.specularOcclusion && recordedSettings.roughReflectionHistory ? "true" : "false")
+                << ",\"roughReflectionSpatial\":"
+                << (probes && recordedSettings.UsesRoughReflectionSpatial() ? "true" : "false")
+                << ",\"glossyReflectionHistory\":"
+                << (probes && recordedSettings.specularOcclusion && recordedSettings.glossyReflectionHistory ? "true" : "false")
+                << ",\"worldCacheReuse\":"
+                << (hybrid && hybrid->GetWorldCacheCapacity() != 0 && recordedSettings.worldCacheReuse ? "true" : "false")
+                << ",\"skyGuideHistory\":" << (activeGI && recordedSettings.skyGuideHistory ? "true" : "false")
+                << ",\"restirHistory\":" << (activeGI && recordedSettings.restirHistory ? "true" : "false")
+                << ",\"outputHistory\":" << (activeGI && recordedSettings.outputHistory ? "true" : "false")
                 << ",\"rayTracingPipeline\":" << (gi != nullptr && gi->UsesRayTracingPipeline() ? "true" : "false")
                 << ",\"anchoredProbeHistoryFrames\":" << recordedSettings.anchoredProbeHistoryFrames
                 << ",\"sampleLocalLightsRequested\":" << (recordedSettings.sampleLocalLights ? "true" : "false")
@@ -1115,6 +1203,7 @@ private:
                 << ",\"historyResetReason\":" << std::quoted(hybrid != nullptr ? hybrid->GetResetReason() : "inactive")
                 << ",\"radianceGeneration\":" << (gi != nullptr ? gi->GetRadianceGeneration() : 0u)
                 << ",\"worldCacheCapacity\":" << (hybrid != nullptr ? hybrid->GetWorldCacheCapacity() : 0u)
+                << ",\"stationaryReceiverFrames\":" << (probes ? hybrid->GetStationaryReceiverFrames() : 0u)
                 << ",\"screenProbeCount\":" << (hybrid != nullptr ? hybrid->GetScreenProbeCount() : 0u)
                 << ",\"radianceCacheKeyBits\":" << (m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32)
                 << ",\"bicubicHistory\":" << (!probes && gi != nullptr && recordedSettings.bicubicHistory ? "true" : "false")
@@ -1137,6 +1226,9 @@ private:
                 << ",\"lightingComponents\":" << ZEN_LIGHTING_CAPTURE_COMPONENTS
                 << ",\"hybridComponents\":" << ZEN_HYBRID_CAPTURE_COMPONENTS
                 << ",\"environmentCubeSize\":" << m_rendering->GetScene()->GetEnvTexture().pPrefiltered->GetWidth()
+                << ",\"temporalAARequested\":" << (m_options.temporalAA ? "true" : "false") << ",\"temporalAAResolved\":"
+                << (server.RequestDeferredLightingRenderer()->WasTemporalAAResolved() ? "true" : "false")
+                << ",\"receiverGIFilter\":" << (probes && receiverHistory ? "true" : "false")
                 << ",\"gpuCullingRequested\":" << (m_options.gpuCulling ? "true" : "false")
                 << ",\"gpuCullingPath\":" << std::quoted(rc::SceneCullingStatusName(culling.status))
                 << ",\"gpuCullingFallbackReason\":" << std::quoted(rc::SceneCullingFallbackReason(culling.status))

@@ -26,6 +26,8 @@ struct EditorRenderSnapshot
     std::string                    giTierFallbackReason; // HW failure that moved the automatic tier to Compute.
     bool                           preparingGI{false};   // RendererServer::IsPreparingGI.
     bool                           refiningGI{false};    // Published field still has pending updates/local volumes.
+    bool                           temporalAA{false};
+    bool                           temporalAAResolved{false};
     bool                           gpuTimingsEnabled{false};
     HeapVector<rc::RDGNodeMetrics> giPassTimings;
     rc::VoxelGIRuntimeSettings     effectiveSettings; // With the optimal configuration and provider resolved.
@@ -89,6 +91,8 @@ public:
     const rc::RenderScene* GetRenderScene() const;
 
     EditorRenderSnapshot GetSnapshot() const;
+
+    void SetTemporalAAEnabled(bool enabled);
 
     void SetGPUTimingsEnabled(bool enabled);
 

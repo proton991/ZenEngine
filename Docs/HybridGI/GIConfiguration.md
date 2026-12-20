@@ -3,6 +3,7 @@
 The editor's **Rendering → GI settings** panel, `Data/engine.cfg` and ZenApp's `--gi-*` arguments now
 share one option table (`GetGIConfigOptions` in `VoxelGISettings.cpp`). The default configuration,
 **optimal**, gathers screen probes at native render resolution with the world radiance cache.
+GI filtering and all GI history switches start off. The cache is rebuilt each frame.
 Device capabilities determine how the probes are traced. [Native 4K measurements](../NativeGIWorldCachePlan.md#native-4k-startup)
 
 ## One option list
@@ -11,21 +12,39 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
 |---|---|---|---|
 | `voxel_gi_enabled` | `--gi-enabled` | Enable GI | `true`, `false` |
 | `voxel_gi_preset` | `--gi-preset` | Optimal / Custom | `optimal`, `custom` |
-| `voxel_gi_method` | `--gi-method` | Method, All combinations | `screen-probes`, `pixel-gather` ([fallback methods](#fallback-methods-and-the-ray-query-tier) also load) |
+| `voxel_gi_method` | `--gi-method` | Method, All combinations | `screen-probes`, `pixel-gather`, `per-pixel-diffuse` ([fallback methods](#fallback-methods-and-the-ray-query-tier) also load) |
 | `voxel_gi_tracing` | `--gi-tracing` | Tracing, All combinations | `auto`, `compute`, `rt-pipeline` (`ray-queries` also loads) |
 | `voxel_gi_pixel_resolution_divisor` | `--gi-pixel-resolution-divisor` | GI resolution | `auto`, `1`, `2`, `4` |
 | `voxel_gi_world_cache_budget_mib` | `--gi-world-cache-budget-mib` | World cache budget (MiB) | `768` by default, `0` for automatic sizing |
-| `voxel_gi_anchored_probe_history_frames` | `--gi-anchored-probe-history-frames` | Probe history frames | `1`–`128` (default `32`) |
 | `voxel_gi_sample_local_lights` | `--gi-sample-local-lights` | Sample local lights | `true`, `false` (default `false`) |
 | `voxel_gi_fast_probe_gather` | `--gi-fast-probe-gather` | Fast probe gather | `true`, `false` (default `false`) |
 | `voxel_gi_restir_spatial`, `voxel_gi_restir_spatial_samples` | `--gi-restir-spatial(-samples)` | Spatial reuse, Reuse neighbors | `true`/`false`, `1`–`4` |
 | `voxel_gi_field_resolution`, `voxel_resolution` | `--gi-field-resolution`, `--gi-voxel-resolution` | Compute: distance field cells, material voxels | `32`/`64`, `64`/`128`/`256` |
-| `voxel_gi_denoiser` | `--gi-denoiser` | Denoiser | `spatiotemporal`, `temporal`, `spatial`, `off` |
+| `voxel_gi_per_pixel_samples` | `--gi-per-pixel-samples` | Samples per pixel | `1`–`1024` per enabled lobe per frame (default `1`) |
+| `voxel_gi_denoiser` | `--gi-denoiser` | Per-pixel denoiser | `off`, `temporal`, `reblur` (optional), `spatiotemporal`, `spatial` |
+| `voxel_gi_history_frames` | `--gi-history-frames` | Zen history frames | `1`–`256` |
+| `voxel_gi_reblur_*` | `--gi-reblur-*` | [NRD REBLUR controls](#optional-nrd-reblur-evaluation) | Independent of Zen history |
+| `voxel_gi_atrous_passes` | `--gi-atrous-passes` | Spatial passes | `1`–`3` when enabled, `0` also accepted in files and on the CLI |
+| `voxel_gi_atrous_edge_strength` | `--gi-atrous-edge-strength` | Edge strength | `0.125`–`8` |
+| `voxel_gi_higher_bounces` | `--gi-higher-bounces` | Higher bounces (Per-pixel diffuse) | `off` (default), `fresh`, `persistent` |
+| `voxel_gi_diffuse_probe_history` | `--gi-diffuse-probe-history` | Diffuse probe history | `true`, `false` |
+| `voxel_gi_specular_probe_history` | `--gi-specular-probe-history` | Specular probe history | `true`, `false` |
+| `voxel_gi_rough_reflection_spatial` | `--gi-rough-reflection-spatial` | Rough reflection spatial filter | `false` (default), `true` |
+| `voxel_gi_rough_reflection_history` | `--gi-rough-reflection-history` | Rough reflection history | `true`, `false` |
+| `voxel_gi_glossy_reflection_history` | `--gi-glossy-reflection-history` | Glossy reflection history | `true`, `false` |
+| `voxel_gi_sampling_phase` | `--gi-sampling-phase` | Sampling phase | `0`–`63` |
+| `voxel_gi_freeze_diffuse_sampling` | `--gi-freeze-diffuse-sampling` | Freeze diffuse sampling | `true`, `false` (default `false`) |
+| `voxel_gi_world_cache_reuse` | `--gi-world-cache-reuse` | World cache history | `true`, `false` |
+| `voxel_gi_sky_guide_history` | `--gi-sky-guide-history` | Sky guide history | `true`, `false` |
+| `voxel_gi_restir_history` | `--gi-restir-history` | ReSTIR reservoir history | `true`, `false` |
+| `voxel_gi_output_history` | `--gi-output-history` | GI output history | `true`, `false` |
 | `voxel_gi_bicubic_history`, `voxel_gi_data_driven_anti_lag`, `voxel_gi_anti_firefly`, `voxel_gi_young_receiver_samples`, `voxel_gi_footprint_receivers` | same names | Denoiser details | `true`, `false` |
 | `voxel_gi_shadows`, `shadow_map_resolution` | `--gi-shadows`, `--gi-shadow-map-resolution` | Shadow method, Shadow map size | `maps`, `ray-traced`, `ray-traced-reuse`; `128`–`2048` |
 | `voxel_gi_indirect_diffuse`, `voxel_gi_indirect_intensity`, `voxel_gi_analytic_lighting`, `voxel_gi_environment_lighting`, `voxel_gi_emissive_lighting`, `voxel_gi_specular_occlusion`, `voxel_gi_reflections`, `voxel_gi_shadow_enabled` | same names | Indirect lighting, Cast shadows | content |
 
 - The ZenApp name is the key without `voxel_gi_`, with `-` for `_`. `ZenApp --help` prints the table.
+- The per-pixel editor offers Off, Per-pixel history and optional NRD REBLUR. Saved setups and
+  command-line arguments can still select the earlier spatial filters.
 - **Copy engine.cfg lines** and **Copy ZenApp arguments** export the panel's values.
   **Save as startup defaults** replaces the GI lines of `Data/engine.cfg` (older GI keys included)
   and keeps every other line and comment.
@@ -41,6 +60,108 @@ Device capabilities determine how the probes are traced. [Native 4K measurements
   `voxel_gi_relax_denoiser` (ignored in engine.cfg; `--gi-history-response` is rejected). `.zenrender` setups that
   carry the removed GI fields (the hit cache, the probe benchmark and the probe experiments) still load; the fields
   are ignored (`kRemovedGIFields` in `RuntimeLaunchSettings.cpp`).
+
+## Per-pixel diffuse
+
+Select **Rendering → GI settings → Custom → Per-pixel diffuse** or use `--gi-method=per-pixel-diffuse`
+on the hardware RT pipeline. The default method remains screen probes.
+
+Under **Ray sampling**, **Samples per pixel** defaults to one cosine-weighted diffuse sample
+and one independent reflection sample with Specular GI enabled. Ctrl+click to enter any integer
+up to 1,024. High counts are intended for quality checks and can make the editor unresponsive.
+The renderer processes strips of pixels, reuses hit storage and averages all samples before
+denoising the frame. Both histories reset when this count changes.
+**Sampling phase** selects the start of the sequence. **Freeze diffuse
+sampling** repeats the same diffuse directions while reflections continue advancing.
+Rough and anisotropic surfaces sample GGX visible normals. Smooth isotropic mirrors reuse
+one deterministic intersection. Both paths share hit lighting and compact sky visibility.
+With `--gi-reflections=true`, the first opaque reflection hit samples its diffuse or specular
+response by material reflectance. The specular choice can trace one additional scene segment
+within the existing transmission path limit. The final hit can still receive direct light and
+visible sky. This work is independent of the diffuse **Higher bounces** setting and the denoiser.
+No screen probe grid or glossy lattice is built. Compute, ray queries, reference sampling and
+`--hybrid-ray-counts` are incompatible with this explicit request.
+
+Use `--gi-denoiser=off --gi-higher-bounces=off --taa=0` to inspect raw lighting without higher diffuse bounces.
+Use **Per-pixel history** or `--gi-denoiser=temporal --gi-history-frames=32` for the
+[Phase 5C review](PerPixelTemporalPhase5C.md). Diffuse and enabled specular lighting accumulate
+separately on matching surfaces. Each frame contributes its mean, so **History frames** caps the
+effective weight in frames at any sample count. Older observations then decay exponentially.
+TAA stays off for per-pixel diffuse.
+`--gi-specular-occlusion=false` skips reflection tracing and restores the unoccluded environment.
+Check `perPixelSpecularHistory` for effective reflection accumulation. The probe and glossy
+lattice history flags stay off on this path.
+
+**Higher bounces** controls the optional indirect contribution at diffuse hits. It overrides
+`--gi-world-cache-reuse` for this method. `off` disables that contribution, `fresh` rebuilds
+records each frame and `persistent` keeps compatible records. A missing record contributes zero.
+The raw specular pass does not read the table. With higher bounces off, zero capacity is expected.
+Check the effective `giHigherBounces`, `worldCacheReuse` and `worldCacheCapacity` in frame metadata.
+
+To reproduce the earlier [Phase 5D review](PerPixelSpatialPhase5D.md) with both spatial filters,
+use `--gi-denoiser=spatiotemporal --gi-history-frames=32 --gi-atrous-passes=2 --gi-rough-reflection-spatial=true`.
+For reflections alone, keep the rough switch on and select `--gi-denoiser=temporal`. The rough
+switch requires **Specular GI** and Zen receiver history.
+Frame metadata reports the effective `roughReflectionSpatial` separately from `giSpatialFilter`.
+The method still uses zero screen probes.
+
+The diffuse and reflection sequences advance on accepted submissions. To freeze only diffuse,
+use `--gi-sampling-phase=0 --gi-freeze-diffuse-sampling=true`. See the [capture layout](GICapture.md)
+and [evaluation plan](PerPixelDiffuseGIPlan.md).
+
+### Optional NRD REBLUR evaluation
+
+Select **NRD REBLUR** under **Per-pixel denoiser**. For a first look, leave **Samples per pixel**
+at 1 and **Higher bounces** off. Toggle **Specular GI** to compare combined diffuse and specular
+reconstruction with diffuse alone. Equivalent ZenApp overrides for a setup with GI enabled are
+
+```text
+--gi-preset=custom --gi-method=per-pixel-diffuse --gi-tracing=rt-pipeline --gi-denoiser=reblur --gi-per-pixel-samples=1 --gi-higher-bounces=off --gi-specular-occlusion=true --taa=0
+```
+
+REBLUR replaces Zen's temporal and spatial filters for this method. Selecting **NRD REBLUR**
+shows its own controls. Changing them restarts accumulation. **Reset REBLUR settings** restores
+the values below and preserves Zen's separate **Per-pixel history** settings.
+
+| Editor | ZenApp option | Default | Range |
+|---|---|---:|---|
+| History frames | `--gi-reblur-history-frames` | 30 | 1–63 frames |
+| Stabilization | `--gi-reblur-stabilization-frames` | 63 | 0–63 frames, 0 skips final stabilization |
+| Blur radius | `--gi-reblur-blur-radius` | 30 | 0–128 pixels |
+| Diffuse pre-pass | `--gi-reblur-diffuse-prepass-radius` | 30 | 0–128 pixels |
+| Specular pre-pass | `--gi-reblur-specular-prepass-radius` | 50 | 0–128 pixels |
+| Anti-firefly | `--gi-reblur-anti-firefly` | true | true or false |
+
+Use the corresponding `voxel_gi_reblur_` keys with underscores in engine.cfg. For example,
+`voxel_gi_reblur_blur_radius=15` sets the main radius. Radii are in render pixels. The pre-passes
+operate before accumulation. Setting the main radius to zero leaves the pre-passes and history
+repair available. Anti-firefly suppresses isolated bright samples. REBLUR also limits outliers
+during accumulation and history repair, so disabling this checkbox can still leave bright reflections dimmer.
+
+The denoiser combines residual sky and diffuse bounce before the primary material response.
+Mirror reflections use REBLUR with the reflected hit distance. Their rays include the full sky,
+so the resolve skips the separate compact sky contribution. Other lobes add compact sky sources
+after reconstruction. With **Specular GI** on, scenes containing a clear-coat material use
+separate diffuse and specular dispatches. The diffuse guide retains the base normal and roughness.
+The specular guide and hit-distance normalization follow the lobe that was traced, including
+the coat when selected by the G-buffer. Other scenes keep the combined dispatches.
+See the [capture layout](GICapture.md) for the channel split.
+Check `reblur` in frame metadata for the effective selection. An unavailable SDK or missing
+Vulkan storage image features produce a warning and fall back to Off.
+
+The optional `ZenRayDenoiser` module uses a source checkout of
+[NRD v4.18.0](https://github.com/NVIDIA-RTX/NRD/tree/v4.18.0) and the Vulkan SDK's DXC.
+From a Developer PowerShell with an existing Release build directory, run the following
+commands once, skipping the clone if that checkout already exists.
+
+```powershell
+git clone --depth 1 --branch v4.18.0 https://github.com/NVIDIA-RTX/NRD.git build/NRD-4.18.0
+cmake -S . -B build/x64-windows-msvc-release -DZEN_UPDATE_SUBPROJECTS=OFF "-DZEN_NRD_SOURCE_DIR=$PWD/build/NRD-4.18.0"
+cmake --build build/x64-windows-msvc-release --target ZenApp zen_editor
+```
+
+NRD generates a shader configuration header in its checkout and fetches build dependencies.
+Configure with `-DZEN_NRD_SOURCE_DIR=` to disable the module. New build directories default to disabled.
 
 ## Optional native-resolution settings
 
@@ -91,8 +212,8 @@ ZenApp reports the selected capacity and table bytes in the `World radiance cach
 
 | Device capability | Optimal choice |
 |---|---|
-| Usable RT pipeline | Screen probes and world cache, RT pipeline, native-resolution gather, spatiotemporal filtering, ray-traced shadows with reuse |
-| Ray queries only or no hardware RT | Screen probes and world cache, compute distance field, native-resolution gather, spatiotemporal filtering, shadow maps |
+| Usable RT pipeline | Screen probes and world cache, RT pipeline, native-resolution gather, ray-traced shadows with reuse |
+| Ray queries only or no hardware RT | Screen probes and world cache, compute distance field, native-resolution gather, shadow maps |
 
 Forcing `--backend=hardware` on a ray-query-only device selects the per-pixel ReSTIR fallback with automatic
 resolution. The world cache supports RT pipelines and compute field traversal. Per-pixel automatic
@@ -100,7 +221,7 @@ resolution keeps at least 540 GI lines when the view is that large (`ResolvePixe
 
 Capability decides, never device or driver identity. `ZenApp` and the editor log the result, for example
 `GI preset optimal: ray_query_available; method=screen-probes tracing=rt-pipeline
-resolution_divisor=1 denoiser=spatiotemporal shadows=ray-traced-reuse`.
+resolution_divisor=1 denoiser=off shadows=ray-traced-reuse`.
 
 ## Methods and tracing tiers
 
@@ -162,23 +283,156 @@ ZenApp can override this default.
 
 The [eye-check instructions](ProbeFreeGatherPlan.md#e-the-users-eye-check) include scripted motion for New Sponza.
 
-### Screen-probe layout
+### Isolating history
 
-Screen probes use the Anchored layout. **Probe history frames** sets the maximum temporal window for probe lighting (1–128, default 32). At 1, the probes use the current frame’s radiance. Receiver-pixel history is independent. Pixel Gather has its own history settings.
+For the [per-pixel denoiser](#per-pixel-diffuse), use **Per-pixel history** in the editor.
+For other methods, use **GI filtering and history** in the ZenApp overlay. Turning off
+**World cache history** clears the world radiance cache at the start of each frame.
+The current frame still builds and uses the cache.
 
-At one frame, each world anchor retraces a repeatable set of directions against current geometry and lights.
-With specular GI enabled it traces 48 directions, the same budget that newly placed multi-frame probes use.
-Mature multi-frame probes trace 32 directions and accumulate across frames.
+New configurations and the **Optimal** preset start with every GI history switch off,
+including the Pixel Gather histories. Both **Spatial GI filter** and **Temporal GI filter**
+start off. Enable **Spatial GI filter** to filter only within the current frame.
+**Temporal anti-aliasing (TAA)** controls final image accumulation separately on supported methods.
+With history disabled, more sampling noise can be visible during motion.
 
-Older setups containing `probeMode` or `lumenMaxRayIntensity` still load. Remove `--gi-probe-mode` and `--gi-lumen-max-ray-intensity` from saved ZenApp command lines.
+Saved custom setups preserve each switch. For older setups and `--gi-denoiser`, the temporal
+stage supplies defaults for probe, reflection and ReSTIR history. GI output history
+defaults to on when both spatial and temporal filtering are on. World cache and sky
+guide history stay off unless enabled separately. Individual history options override these defaults.
 
-With the December 5 capture inputs present under `build/checks`, run
-`python tools/gi_cleanup_replay.py --tag local-check --suite scroll --conds matched --no-profile`
-to replay the stair scroll at 4K. The replay checks the gather method, framebuffer and GI extents,
-and the Anchored history limit recorded by ZenApp. Its default modes are Anchored at 1 and 32
-frames and half-resolution Pixel Gather.
+Pixel Gather still runs its reconstruction passes with both filters off. Its capture metadata
+can show `giDenoiser=true` because it uses that pipeline. Check `giTemporalFilter`,
+`giSpatialFilter` and the individual history flags to verify which options are active.
 
-## Screen-probe junction drift
+### Single-frame screen probes
+
+In **Screen probes**, disable **Diffuse probe history**, **Specular probe history**,
+**Diffuse receiver history**, both reflection histories and **World cache history**.
+For a test without any spatial denoising or final image accumulation, turn off
+**Spatial GI filter** and **Temporal anti-aliasing (TAA)** too. The equivalent ZenApp
+overrides on a setup without explicit history overrides are
+`--gi-method=screen-probes --gi-denoiser=off --gi-world-cache-reuse=false --taa=0`.
+
+In this mode the ray sequence stays fixed for a given sampling phase. World paths
+choose directions by path ID. GPU scheduling can change both the hash slot and arrival
+order of samples that share a cell, so neither is a stable sampling coordinate.
+The table only needs space for one frame of paths. Current-frame transport still
+includes multiple bounces.
+
+In a fresh world cache a single path can supply many secondary hits. One cell
+may span a thin wall or two sides of a recess. When exactly one observation
+contributes, the cache records its position within the cell and its geometric
+normal. Hardware screen probes with sky lighting check that plane at the hit
+before using the indirect component. A rejected observation leaves the direct
+component and the explicit sky visibility query in place. Mixed cells do not
+use the first writer's plane, since the order of concurrent paths can vary.
+
+In a single frame, base and adaptive probes in a cell share a rotated hemisphere
+pattern. Opposing azimuths sample adjacent elevation strata. Environment samples
+and secondary path seeds stay with the draw as its visible probes change. The
+number of directions and the mixture used to weight them stay the same.
+
+With the hardware RT pipeline and sky lighting, **ScreenProbeShadeCurrent** consumes
+the active probe list directly. This skips the cache-hit classification and compact
+miss list. It replaces the dominant sky tile's contribution in the sampled cell
+with the tile's integrated energy and a visibility query at the hit. A cache miss
+also samples the remaining sky with one cosine-weighted ray. These queries cost GPU
+time. The compute field backend keeps its existing hit lighting.
+
+With a two-pixel stride, single-frame placement staggers the receiver samples
+within each tile and fixes the offset per tile. A narrow moving edge then
+crosses the sample positions in different tiles at different times.
+
+Single-frame placement ranks candidate patches by the weight their own face
+already receives from the base grid. Fully covered patches keep their original
+coverage. A draw with no compatible base gets priority equivalent to one row of
+candidate samples. If no adjacent draw has a geometrically compatible base, it
+gets a second row of priority. A fixed sampling pattern varies that choice
+across neighboring tiles. Faces of a draw with the same dominant geometric
+normal axis keep their relative ranking.
+A patch with at least twice the score of its competitors wins this initial ranking.
+
+With one adaptive probe per tile, the two placement passes split those probes
+across a checkerboard. The second pass can reassign a redundant winner if two
+adjacent tiles already cover its face. All three anchors must be within one grid
+spacing of each other. Each connection checks the draw and plane at both ends
+and at three intermediate points. The replacement targets an unsupported side
+face at a nearby inward-facing junction of the same draw as a base probe.
+On a curved strip, the two neighboring probes may cover different facets.
+The original winner must be inside both gather footprints in orientation and
+plane, and one neighbor must also cover the connecting segment. In this case
+the replacement targets a connected exposed side on a convex edge. An
+adaptive probe on a different draw cannot guarantee coverage along that side.
+
+For a pair of parallel strips at different depths a single neighboring
+adaptive probe can keep covering the first strip. The endpoints and three
+intermediate points must share its draw and plane. Only an unsupported side
+on a different draw can use the freed slot, and it must form a convex edge
+with a base on its own draw. The gather still tests each plane independently.
+
+If the grid and the adaptive choice both land on nearly parallel foreground
+strips, placement checks for a visible background plane on opposite sides
+of the center. It can move the adaptive probe to a visible point on that
+plane in the same tile. The base stays on the foreground. Both retained
+probes and replacements trace current lighting.
+
+Near an edge, the trace origin moves toward the center of a short, connected
+span of the same draw and plane. Each axis checks up to two pixels on each side.
+The projected center must still land on that face in the original tile. Placement
+does not increase the probe or ray limits. The gather independently checks the
+geometry of every contribution.
+
+The full single-frame gather normalizes diffuse weights in FP32. Small weights
+can contribute to the mean even when they round to zero in the FP16 support
+image. Only representable taps bound the slope correction. With no such taps,
+the gather uses the weighted mean without extrapolation.
+
+The gather reconstructs irradiance from the current probe footprint. Irradiance
+can cross draw boundaries where the surfaces agree in orientation and position.
+The receiver's projected pixel area controls how rapidly contributions decay
+with plane separation. Within one draw, the single-frame gather extends diffuse
+support from two to three probe spacings on the same plane. Rough reflections
+use up to one and a half spacings in their inner search. Both extensions fade
+out as the receiver and anchor planes diverge. The optional spatial filter
+still runs separately.
+
+This mode removes frame-to-frame randomization for a held view. Moving the camera
+can still change the sampled surfaces, coverage, and which world cells receive paths.
+Use the history-enabled mode for comparison when judging motion.
+
+### Screen-probe filtering
+
+Probes are placed and traced from the current G-buffer. Each active probe uses 32 directions
+with reflections, or 80 for diffuse only. The GI filter combines spatial reconstruction with
+reprojection at visible surfaces. During motion, the previous probe grid supplies lighting
+for the part of each pixel footprint that moved. The match checks motion, surface identity,
+plane and geometric normal. Diffuse estimates have an effective length of up to six frames.
+Rough reflections reuse up to three frames of incident radiance and sky visibility in
+matching world directions. Sharper reflections keep their own directional history.
+
+Spatial filtering follows probe reuse. The pixel filter shortens its moving window to
+account for the time already spent in the probe estimate. Once the footprint stops moving,
+the pixel filter integrates fresh observations directly. With receiver history off, the
+corresponding probe can reuse the full matching footprint even at rest.
+Direct lighting, compact environment
+sources and the final image stay outside these histories.
+
+The GI filter and temporal anti-aliasing (TAA) are independent. TAA jitters the
+raster samples and accumulates final scene color. The probe filter uses the
+jittered projections to find matching history samples. It removes the jitter
+difference when estimating camera motion, so a held view can keep integrating
+indirect light. The same-pixel shortcut still requires identical raster positions.
+Switching the GI filter resets TAA's color history.
+
+The legacy `anchoredProbeHistoryFrames` setup value round-trips for compatibility.
+ZenApp records the effective diffuse probe cap of 6 with diffuse probe history active
+and 1 with it disabled.
+Historical replays comparing probe windows of 1 and 32 require the previous renderer.
+
+## Historical measurements of junction drift with accumulated probes
+
+The following observations describe the retired anchored layout. They predate the surface GI filter.
 
 **The artifact.** Soft dark shading drifts along concave junctions (wall–floor lines, the foot of a bench) while the
 camera turns from a fixed eye. It disappears with Diffuse GI off and starts in the screen probes' gathered diffuse

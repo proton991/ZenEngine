@@ -13,6 +13,8 @@ struct GIControlsContext
     const char*                       reason{""};                // Why hardware RT is not active.
     bool                              rayQueries{false};         // The device supports ray queries.
     bool                              rayTracingPipeline{false}; // The device supports the RT pipeline.
+    bool                              temporalAA{false};         // The final view also resolves display history.
+    bool                              showLegacyDenoisers{true}; // The runtime overlay also supports the older methods.
 };
 
 // Resolve the Optimal display from the last renderer frame while retaining the latest editable settings.

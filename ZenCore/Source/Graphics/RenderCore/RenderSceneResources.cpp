@@ -5,11 +5,13 @@
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/RenderScene.h"
 #include "ZenRender/Features/RendererUtils.h"
+#include "ZenRender/Features/Shared/MaterialSampling.h"
 #include "ZenRender/Features/ForwardDrawCache.h"
 #include "ZenRender/Features/GI/VoxelResourcePlanning.h"
 #include "SceneGraph/Texture.h"
 #include "AssetLib/AssetHash.h"
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 
 namespace zen::rc
@@ -23,6 +25,76 @@ bool RenderScene::SetTransparencySettings(const TransparencySettings& settings)
         m_transparencyDirty = true;
     }
     return valid;
+}
+
+const HeapVector<asset::AlphaMipStatistics>& RenderScene::TextureAlphaStatistics(uint32_t texture, const sg::Texture& source)
+{
+    HashMap<uint32_t, HeapVector<asset::AlphaMipStatistics>>::iterator found = m_textureAlphaStatistics.find(texture);
+    if (found == m_textureAlphaStatistics.end())
+    {
+        HeapVector<asset::AlphaMipStatistics> statistics = source.alphaMips;
+        if (statistics.empty())
+        {
+            SharedPtr<const asset::ImagePixels, MultiThreadCounter> pixels;
+            const bool         deferred = source.UsesSharedPixels() && source.pixels->payloadSource;
+            std::string        error;
+            bool               valid = !deferred || asset::ResolveImagePixels(source.pixels, pixels, &error);
+            const sg::Texture  resident(source, pixels);
+            const sg::Texture& input  = deferred ? resident : source;
+            const uint32_t     levels = static_cast<uint32_t>(std::max(size_t(1), input.GetMipBytes().size()));
+            uint32_t           width  = input.width;
+            uint32_t           height = input.height;
+            for (uint32_t level = 0; valid && level < levels; ++level)
+            {
+                asset::AlphaMipStatistics mip;
+                valid = asset::AnalyzeImageAlpha(input.format, width, height, input.GetLayerMipBytes(level),
+                                                 input.GetAtlasRegion(), mip, error);
+                statistics.push_back(mip);
+                width  = std::max(1u, width / 2);
+                height = std::max(1u, height / 2);
+            }
+            if (!valid)
+            {
+                statistics.clear();
+                LOGD("Opacity statistics unavailable for '{}': {}", source.GetName(), error);
+            }
+        }
+        found = m_textureAlphaStatistics.emplace(texture, std::move(statistics)).first;
+    }
+    return found->second;
+}
+
+bool RenderScene::HasAreaMask(const sg::MaterialData& material, const HeapVector<sg::Texture*>& sources)
+{
+    bool enabled = false;
+    if (material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Mask))
+    {
+        const double slot =
+            material.surfaceProperties.w > .5f ? double(material.featureTextures[2].properties.x) : double(material.bcTexIndex);
+        if (slot >= 0 && slot < static_cast<double>(m_sceneTextures.size()) && slot < static_cast<double>(sources.size())
+            && std::floor(slot) == slot)
+        {
+            const uint32_t     index  = static_cast<uint32_t>(slot);
+            const sg::Texture* source = sources[index];
+            // Only runtime-generated mips of a binary alpha channel are area
+            // averages. Preserve authored chains and never hydrate deferred
+            // image payloads solely for this optional classification.
+            if (source && m_sceneTextures[index] && m_sceneTextures[index]->GetTexture()->GetNumMipmaps() > 1
+                && source->GetMipBytes().empty() && source->GetAtlasRegion() == asset::ImageRegion{}
+                && (source->alphaMips.size() == 1
+                    || (!(source->UsesSharedPixels() && source->pixels->payloadSource) && !source->GetBytes().empty())))
+            {
+                const HeapVector<asset::AlphaMipStatistics>& stats = TextureAlphaStatistics(index, *source);
+                if (stats.size() == 1)
+                {
+                    const asset::AlphaMipStatistics& base = stats.front();
+                    enabled =
+                        base.zeroTexels > 0 && base.zeroTexels < base.texels && base.oneTexels == base.texels - base.zeroTexels;
+                }
+            }
+        }
+    }
+    return enabled;
 }
 
 bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTransformData& transform)
@@ -49,40 +121,7 @@ bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTrans
     }
     if (valid)
     {
-        HashMap<uint32_t, HeapVector<asset::AlphaMipStatistics>>::iterator found = m_textureAlphaStatistics.find(texture);
-        if (found == m_textureAlphaStatistics.end())
-        {
-            const sg::Texture&                    source     = *textures[texture];
-            HeapVector<asset::AlphaMipStatistics> statistics = source.alphaMips;
-            if (statistics.empty())
-            {
-                SharedPtr<const asset::ImagePixels, MultiThreadCounter> pixels;
-                const bool  deferred = source.UsesSharedPixels() && source.pixels->payloadSource;
-                std::string error;
-                valid = !deferred || asset::ResolveImagePixels(source.pixels, pixels, &error);
-                const sg::Texture  resident(source, pixels);
-                const sg::Texture& input  = deferred ? resident : source;
-                const uint32_t     levels = static_cast<uint32_t>(std::max(size_t(1), input.GetMipBytes().size()));
-                uint32_t           width  = input.width;
-                uint32_t           height = input.height;
-                for (uint32_t level = 0; valid && level < levels; ++level)
-                {
-                    asset::AlphaMipStatistics mip;
-                    valid = asset::AnalyzeImageAlpha(input.format, width, height, input.GetLayerMipBytes(level),
-                                                     input.GetAtlasRegion(), mip, error);
-                    statistics.push_back(mip);
-                    width  = std::max(1u, width / 2);
-                    height = std::max(1u, height / 2);
-                }
-                if (!valid)
-                {
-                    statistics.clear();
-                    LOGD("Opaque-core statistics unavailable for '{}': {}", source.GetName(), error);
-                }
-            }
-            found = m_textureAlphaStatistics.emplace(texture, std::move(statistics)).first;
-        }
-        const HeapVector<asset::AlphaMipStatistics>& statistics = found->second;
+        const HeapVector<asset::AlphaMipStatistics>& statistics = TextureAlphaStatistics(texture, *textures[texture]);
         valid                                                   = !statistics.empty() && statistics.size() >= sampledLevels;
         for (uint32_t level = 0; valid && level < sampledLevels; ++level)
         {
@@ -110,8 +149,10 @@ bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTrans
 
 void RenderScene::RefreshTransparency()
 {
+    static_assert((1u << static_cast<uint32_t>(sg::MaterialFeatureTexture::Count)) < ZEN_MATERIAL_AREA_MASK);
     HeapVector<uint8_t> selected(m_materialsData.size(), 0);
     const bool          deferred = SupportsDeferredOpaque(m_materialsData);
+    bool                hasMasks = false;
     for (uint32_t index = 0; index < m_materialsData.size(); ++index)
     {
         const sg::MaterialData& material = m_materialsData[index];
@@ -124,7 +165,8 @@ void RenderScene::RefreshTransparency()
                  && (material.bcTexIndex < 0
                      || IsNearlyBinaryTexture(static_cast<uint32_t>(material.bcTexIndex), material.textureTransforms[0]));
         }
-        selected[index] = split ? 1 : 0;
+        selected[index]  = split ? 1 : 0;
+        hasMasks        |= material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Mask);
     }
     if (m_transparency.coreMode == TransparencyCoreMode::eAutomatic)
     {
@@ -143,12 +185,22 @@ void RenderScene::RefreshTransparency()
             }
         }
     }
+    HeapVector<sg::Texture*> sources;
+    if (hasMasks && m_pScene)
+    {
+        sources = m_pScene->GetComponents<sg::Texture>();
+    }
     for (uint32_t index = 0; index < m_materialsData.size(); ++index)
     {
-        const float cutoff = selected[index] != 0 ? m_transparency.coreCutoff : 0.0f;
-        if (m_materialsData[index].textureSampling.z != cutoff)
+        const float       cutoff   = selected[index] != 0 ? m_transparency.coreCutoff : 0.0f;
+        sg::MaterialData& material = m_materialsData[index];
+        const uint32_t    previous = static_cast<uint32_t>(material.textureSampling.w);
+        const uint32_t    flags =
+            (previous & ~ZEN_MATERIAL_AREA_MASK) | (HasAreaMask(material, sources) ? ZEN_MATERIAL_AREA_MASK : 0u);
+        if (material.textureSampling.z != cutoff || previous != flags)
         {
-            m_materialsData[index].textureSampling.z = cutoff;
+            material.textureSampling.z = cutoff;
+            material.textureSampling.w = static_cast<float>(flags);
             m_materialBuffers.MarkDirty(index * sizeof(sg::MaterialData), sizeof(sg::MaterialData));
             m_materialRevisions[index]  = m_surfaceRevision + 1;
             m_materialsDirty            = true;

@@ -22,6 +22,21 @@ const char* const kRemovedConfigurationKeys[] = {"voxel_gi_mode",
                                                  "voxel_gi_probe_mode",
                                                  "voxel_gi_lumen_max_ray_intensity"};
 
+bool ReadHistorySwitches(const platform::ConfigLoader& config, VoxelGISettings& settings)
+{
+    bool valid  = true;
+    valid      &= config.ReadBool("voxel_gi_diffuse_probe_history", settings.diffuseProbeHistory);
+    valid      &= config.ReadBool("voxel_gi_specular_probe_history", settings.specularProbeHistory);
+    valid      &= config.ReadBool("voxel_gi_rough_reflection_history", settings.roughReflectionHistory);
+    valid       &= config.ReadBool("voxel_gi_rough_reflection_spatial", settings.roughReflectionSpatial);
+    valid      &= config.ReadBool("voxel_gi_glossy_reflection_history", settings.glossyReflectionHistory);
+    valid      &= config.ReadBool("voxel_gi_world_cache_reuse", settings.worldCacheReuse);
+    valid      &= config.ReadBool("voxel_gi_sky_guide_history", settings.skyGuideHistory);
+    valid      &= config.ReadBool("voxel_gi_restir_history", settings.restirHistory);
+    valid      &= config.ReadBool("voxel_gi_output_history", settings.outputHistory);
+    return valid;
+}
+
 } // namespace
 bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& output, const VoxelGISettings& defaults)
 {
@@ -45,6 +60,14 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadNumber("voxel_gi_reference_samples", settings.referenceSamples);
     valid &= config.ReadNumber("voxel_gi_reference_tile_stride", settings.referenceTileStride);
     valid &= config.ReadNumber("voxel_gi_sampling_phase", settings.samplingPhase);
+    valid &= config.ReadNumber("voxel_gi_per_pixel_samples", settings.perPixelSamples);
+    valid &= config.ReadNumber("voxel_gi_reblur_history_frames", settings.reblurSettings.historyFrames);
+    valid &= config.ReadNumber("voxel_gi_reblur_stabilization_frames", settings.reblurSettings.stabilizationFrames);
+    valid &= config.ReadNumber("voxel_gi_reblur_blur_radius", settings.reblurSettings.blurRadius);
+    valid &= config.ReadNumber("voxel_gi_reblur_diffuse_prepass_radius", settings.reblurSettings.diffusePrepassRadius);
+    valid &= config.ReadNumber("voxel_gi_reblur_specular_prepass_radius", settings.reblurSettings.specularPrepassRadius);
+    valid &= config.ReadBool("voxel_gi_reblur_anti_firefly", settings.reblurSettings.antiFirefly);
+    valid &= config.ReadBool("voxel_gi_freeze_diffuse_sampling", settings.freezeDiffuseSampling);
     valid &= config.ReadNumber("voxel_gi_history_frames", settings.historyFrames);
     valid &= config.ReadBool("voxel_gi_temporal", settings.temporal);
     if (config.GetString("voxel_gi_pixel_resolution_divisor", "") == "auto")
@@ -78,6 +101,11 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadBool("voxel_gi_restir_spatial_visibility", settings.restirSpatialVisibility);
     valid &= config.ReadBool("voxel_gi_restir_specular", settings.restirSpecular);
     valid &= config.ReadBool("voxel_gi_filter", settings.filter);
+    if (config.HasKey("voxel_gi_temporal") || config.HasKey("voxel_gi_filter"))
+    {
+        settings.SetHistoryDefaults();
+    }
+    valid &= ReadHistorySwitches(config, settings);
     valid &= config.ReadBool("voxel_gi_data_driven_anti_lag", settings.dataDrivenAntiLag);
     valid &= config.ReadBool("voxel_gi_young_receiver_samples", settings.youngReceiverSamples);
     valid &= config.ReadBool("voxel_gi_world_radiance_cache", settings.worldRadianceCache);
@@ -151,7 +179,7 @@ constexpr GIConfigOption kOptions[] = {
     {"voxel_gi_preset", "optimal|custom", false},
     // Help lists only the offered methods and tiers (IsGIMethodOffered, IsGITracingOffered); configs and arguments still
     // accept the others, so a saved fallback configuration loads.
-    {"voxel_gi_method", "screen-probes|pixel-gather", true},
+    {"voxel_gi_method", "screen-probes|pixel-gather|per-pixel-diffuse", true},
     {"voxel_gi_tracing", "auto|compute|rt-pipeline", true},
     {"voxel_gi_fallback_ray_provider", "auto|voxel|hardware", true},
     {"voxel_gi_fallback_ray_tracing_pipeline", "true|false", true},
@@ -181,13 +209,32 @@ constexpr GIConfigOption kOptions[] = {
     {"voxel_gi_restir_spatial_samples", "1..4", true},
     {"voxel_gi_field_resolution", "32|64", true},
     {"voxel_resolution", "64|128|256", true},
-    {"voxel_gi_denoiser", "spatiotemporal|temporal|spatial|off", true},
+    {"voxel_gi_denoiser", "spatiotemporal|temporal|spatial|off|reblur", true},
+    {"voxel_gi_diffuse_probe_history", "true|false", true},
+    {"voxel_gi_specular_probe_history", "true|false", true},
+    {"voxel_gi_rough_reflection_history", "true|false", true},
+    {"voxel_gi_rough_reflection_spatial", "true|false", true},
+    {"voxel_gi_glossy_reflection_history", "true|false", true},
+    {"voxel_gi_sampling_phase", "0..63", true},
+    {"voxel_gi_per_pixel_samples", "1..1024", true},
+    {"voxel_gi_reblur_history_frames", "1..63", true},
+    {"voxel_gi_reblur_stabilization_frames", "0..63", true},
+    {"voxel_gi_reblur_blur_radius", "0..128", true},
+    {"voxel_gi_reblur_diffuse_prepass_radius", "0..128", true},
+    {"voxel_gi_reblur_specular_prepass_radius", "0..128", true},
+    {"voxel_gi_reblur_anti_firefly", "true|false", true},
+    {"voxel_gi_freeze_diffuse_sampling", "true|false", true},
+    {"voxel_gi_higher_bounces", "off|fresh|persistent", true},
+    {"voxel_gi_world_cache_reuse", "true|false", true},
+    {"voxel_gi_sky_guide_history", "true|false", true},
+    {"voxel_gi_restir_history", "true|false", true},
+    {"voxel_gi_output_history", "true|false", true},
     ZEN_PIXEL_OPTION("bicubic_history", "true|false"),
     ZEN_PIXEL_OPTION("data_driven_anti_lag", "true|false"),
     ZEN_PIXEL_OPTION("anti_firefly", "true|false"),
     ZEN_PIXEL_OPTION("young_receiver_samples", "true|false"),
     ZEN_PIXEL_OPTION("footprint_receivers", "true|false"),
-    {"voxel_gi_anchored_probe_history_frames", "1..128", false},
+    {"voxel_gi_anchored_probe_history_frames", "", false},
     {"voxel_gi_fast_probe_gather", "true|false", false},
     {"voxel_gi_sample_local_lights", "true|false", false},
     ZEN_PIXEL_OPTION("world_cache_secondary_specular", "true|false"),
@@ -327,6 +374,82 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     else if (key == "voxel_gi_filter")
     {
         value = FormatBool(cone.filter);
+    }
+    else if (key == "voxel_gi_diffuse_probe_history")
+    {
+        value = FormatBool(cone.diffuseProbeHistory);
+    }
+    else if (key == "voxel_gi_specular_probe_history")
+    {
+        value = FormatBool(cone.specularProbeHistory);
+    }
+    else if (key == "voxel_gi_rough_reflection_history")
+    {
+        value = FormatBool(cone.roughReflectionHistory);
+    }
+    else if (key == "voxel_gi_rough_reflection_spatial")
+    {
+        value = FormatBool(cone.roughReflectionSpatial);
+    }
+    else if (key == "voxel_gi_glossy_reflection_history")
+    {
+        value = FormatBool(cone.glossyReflectionHistory);
+    }
+    else if (key == "voxel_gi_sampling_phase")
+    {
+        value = std::to_string(cone.samplingPhase);
+    }
+    else if (key == "voxel_gi_per_pixel_samples")
+    {
+        value = std::to_string(cone.perPixelSamples);
+    }
+    else if (key == "voxel_gi_reblur_history_frames")
+    {
+        value = fmt::format("{}", cone.reblurSettings.historyFrames);
+    }
+    else if (key == "voxel_gi_reblur_stabilization_frames")
+    {
+        value = fmt::format("{}", cone.reblurSettings.stabilizationFrames);
+    }
+    else if (key == "voxel_gi_reblur_blur_radius")
+    {
+        value = fmt::format("{}", cone.reblurSettings.blurRadius);
+    }
+    else if (key == "voxel_gi_reblur_diffuse_prepass_radius")
+    {
+        value = fmt::format("{}", cone.reblurSettings.diffusePrepassRadius);
+    }
+    else if (key == "voxel_gi_reblur_specular_prepass_radius")
+    {
+        value = fmt::format("{}", cone.reblurSettings.specularPrepassRadius);
+    }
+    else if (key == "voxel_gi_reblur_anti_firefly")
+    {
+        value = FormatBool(cone.reblurSettings.antiFirefly);
+    }
+    else if (key == "voxel_gi_freeze_diffuse_sampling")
+    {
+        value = FormatBool(cone.freezeDiffuseSampling);
+    }
+    else if (key == "voxel_gi_higher_bounces")
+    {
+        value = GetGIHigherBouncesName(cone.higherBounces);
+    }
+    else if (key == "voxel_gi_world_cache_reuse")
+    {
+        value = FormatBool(cone.worldCacheReuse);
+    }
+    else if (key == "voxel_gi_sky_guide_history")
+    {
+        value = FormatBool(cone.skyGuideHistory);
+    }
+    else if (key == "voxel_gi_restir_history")
+    {
+        value = FormatBool(cone.restirHistory);
+    }
+    else if (key == "voxel_gi_output_history")
+    {
+        value = FormatBool(cone.outputHistory);
     }
     else if (key == "voxel_gi_restir_specular")
     {
@@ -528,7 +651,16 @@ bool WritesGIOption(const GIConfigOption& option, const VoxelGIRuntimeSettings& 
 {
     const std::string_view key   = option.key;
     bool                   write = !IsOptimalVoxelGIConfiguration(settings) || !option.configuration;
-    if (key.starts_with(kFallbackPrefix))
+    if (key.starts_with("voxel_gi_reblur_"))
+    {
+        write = write && (settings.cone.reblur || settings.cone.reblurSettings != ReblurSettings{});
+    }
+    else if (key == "voxel_gi_anchored_probe_history_frames")
+    {
+        // Preserve explicitly stored legacy values without emitting the retired control for new scenes.
+        write = settings.cone.anchoredProbeHistoryFrames != VoxelGISettings::kMinAnchoredProbeHistoryFrames;
+    }
+    else if (key.starts_with(kFallbackPrefix))
     {
         write = false;
         if (settings.cone.pixelGather)
@@ -591,8 +723,9 @@ bool ReadCombinedControls(const platform::ConfigLoader& config, VoxelGISettings&
     GITracing  tracing  = GetGITracing(settings);
     GIDenoiser denoiser = GetGIDenoiser(settings);
     GIShadows  shadows  = GetGIShadows(settings);
-    const bool valid    = ReadName(config, "voxel_gi_tracing", GetGITracingName, tracing)
+    bool       valid    = ReadName(config, "voxel_gi_tracing", GetGITracingName, tracing)
                        && ReadName(config, "voxel_gi_denoiser", GetGIDenoiserName, denoiser)
+                       && ReadName(config, "voxel_gi_higher_bounces", GetGIHigherBouncesName, settings.higherBounces)
                        && ReadName(config, "voxel_gi_shadows", GetGIShadowsName, shadows);
     if (valid)
     {
@@ -603,6 +736,8 @@ bool ReadCombinedControls(const platform::ConfigLoader& config, VoxelGISettings&
         if (config.HasKey("voxel_gi_denoiser"))
         {
             SetGIDenoiser(settings, denoiser);
+            // Individual switches take precedence over the legacy bundle.
+            valid = ReadHistorySwitches(config, settings);
         }
         if (config.HasKey("voxel_gi_shadows"))
         {

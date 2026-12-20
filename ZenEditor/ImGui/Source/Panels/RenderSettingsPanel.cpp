@@ -523,8 +523,25 @@ private:
                 draft.debug.output = rc::DebugOutput::eFinal;
             }
 
-            ImGui::BeginDisabled(!enabled);
             ui::GIControlsContext context;
+            context.showLegacyDenoisers = false;
+            const bool perPixel = rc::IsOptimalVoxelGIConfiguration(settings) ? snapshot.effectiveSettings.cone.perPixelDiffuse
+                                                                              : settings.cone.perPixelDiffuse;
+            if (!enabled || !perPixel)
+            {
+                bool temporalAA = snapshot.temporalAA;
+                if (ImGui::Checkbox("Temporal anti-aliasing (TAA)", &temporalAA))
+                {
+                    editor.GetViewport().SetTemporalAAEnabled(temporalAA);
+                }
+                ImGui::SetItemTooltip("Accumulate final scene color independently of GI history.");
+                if (temporalAA && snapshot.temporalAA && !snapshot.temporalAAResolved)
+                {
+                    DrawHint("TAA is paused for this view.");
+                }
+            }
+
+            ImGui::BeginDisabled(!enabled);
             context.effective           = &snapshot.effectiveSettings;
             context.hardwareReady       = snapshot.hardwareQueries;
             context.reason              = snapshot.rayQueryReason.c_str();

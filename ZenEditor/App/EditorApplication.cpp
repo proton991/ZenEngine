@@ -1,6 +1,7 @@
 #include "Graphics/RenderCore/RenderCoreDefs.h"
 #include "Graphics/RenderCore/RenderConfig.h"
 #include "ZenRender/Renderer/ShaderPrograms.h"
+#include "ZenRender/Features/DeferredLightingRenderer.h"
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
 #    include "ZenRender/Renderer/ScenePipelineWarmup.h"
 #    include "Graphics/RenderCore/ViewPipelines.h"
@@ -1004,6 +1005,8 @@ public:
                 {
                     valid = viewport.HasScene() && viewport.GetRenderView().color != nullptr
                          && rc::CaptureSceneFrame(*m_device, viewport.GetRenderView().color, m_options.sceneCapture);
+                    LOGI("Scene capture {}x{}, temporal AA resolved={}", viewport.GetRenderView().width,
+                         viewport.GetRenderView().height, m_server->RequestDeferredLightingRenderer()->WasTemporalAAResolved());
                 }
 
                 m_device->NextFrame();
