@@ -92,6 +92,7 @@ zenasset::SceneReadLimits ProcessedLimits(const SceneAssetReadLimits& source)
     limits.maxStringBytes          = source.maxStringBytes;
     limits.maxSourceDocumentBytes  = source.maxStringBytes;
     limits.maxRuntimeGeometryBytes = source.maxRuntimeGeometryBytes;
+    limits.deferIndexedPayloads    = source.deferIndexedPayloads;
     return limits;
 }
 

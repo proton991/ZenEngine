@@ -180,9 +180,4 @@ void Scene::LoadDefaultTextures(uint32_t startIndex)
 
     m_defaultTextures.pOcclusion          = CreateDefaultTexture("DefaultOcclusion", startIndex + 4, {255, 0, 0, 255});
 }
-
-Scene::DefaultTextures Scene::GetDefaultTextures() const
-{
-    return m_defaultTextures;
-}
 } // namespace zen::sg

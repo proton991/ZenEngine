@@ -13,18 +13,27 @@ rendering; Quit Play returns it to the editor. Rendering preset files belong to 
 ## Preprocess models
 
 Open **File → Preprocess Models…** to prepare one or several glTF, GLB, FBX or OBJ
-files. Add sources with **Browse model…** or a model path, choose an output folder
-with **Browse folder…** (or enter its path), enter a scene name, then choose
-**Preprocess models**. **Open processed scene** loads
-the result after the compiler succeeds. The dockable page also appears in the
-Panels menu.
+files, or to build an existing version 2 JSON placement manifest. Choose **Model list**
+to add sources with **Browse model…** or a model path, choose an output folder with
+**Browse folder…** (or enter its path), enter a scene name, then choose **Preprocess models**.
+Choose **Placement manifest (v2 JSON)** to enter a manifest path or select one with
+**Browse manifest…**, then choose **Build manifest**. Manifest mode validates version 2
+JSON with the asset processor's manifest reader, passes the original manifest path to
+the compiler so relative source paths stay intact, leaves the manifest file untouched,
+and uses its `outputDirectory` and `assembly` name.
+**Open processed scene** loads the built `.zenscene` after the compiler succeeds. The
+dockable page also appears in the Panels menu.
 
 The compiler runs in a separate process, with a progress bar, current build stage,
 cancellation and a compiler log on the page. Progress follows completed build
 milestones; it is not an estimate of remaining time. **Import workers** sets the
-maximum CPU threads used within one model's import. Hover it for details. Models
-are processed sequentially. Imported lights are preserved; their runtime controls
-belong in **Rendering**, not the preprocessing page.
+maximum CPU threads used within one model's import. **Planning budget (MiB)**
+(default 64, positive) sets the `--planning-budget` allowance for manifest and
+assembly planning metadata in both modes, independently of compiler job and total
+memory budgets. For Harbor Ward, use **256 MiB** and **6** import workers.
+Hover either control for details. Models are processed sequentially.
+Imported lights are preserved; their runtime controls belong in **Rendering**, not
+the preprocessing page.
 
 Outputs are a `.zenscene` assembly and reusable `.zenasset` files
 in `models/`; keep them together. Models retain their authored coordinates.
@@ -182,6 +191,30 @@ The first open can take longer and use more CPU memory while textures are decode
 and encoded. Later opens reuse the cache when the inputs and settings match.
 The Desktop and Reference profiles have separate cache keys.
 
+### Opening a saved view automatically
+
+Copy a trusted ZenApp setup to `SceneDefaults/<asset stem>.zenrender` under the
+editor settings directory. For example, `SceneDefaults/BistroExterior.zenrender`
+can serve both `BistroExterior.gltf` and `BistroExterior.zenasset` when the setup
+names both files. The editor checks file identity against `sourcePath` or
+`packagePath` and verifies the normalization center and scale. A different
+asset with the same name keeps the usual overview.
+
+For an ordinary Desktop source open, a Desktop setup also supplies the
+texture processing settings recorded in its package metadata. This keeps
+mipmaps and compression consistent with the package. The editor still imports
+the actual source. An explicit source processing edit or **Recook from Source**
+uses the settings in Assets. The draft stays independent of the saved view.
+
+The saved view supplies the camera, fly speed, environment override, exposure,
+contrast and tone curve. A camera explicitly selected in an assembly takes priority.
+The editor keeps its GI policy, imported lights, material controls, TAA setting
+and target size. Use an explicit environment texture path in the setup to
+match a standalone sky. Opening an asset without a saved view restores the
+session sky and tone settings. Remove the copy to stop applying it on open.
+
+### Source processing
+
 Choose **Reference** to keep the original pixels, or adjust individual Desktop
 operations and quality limits under **Advanced processing**. The selection applies
 to the next source open. **Scene → Recook from Source** (also in Assets)
@@ -296,16 +329,18 @@ editor. Native macOS behavior is untested.
   share both as the `eye` and `target` arrays used in ZenApp camera paths. To
   restore a view in the same scene, paste each triple into its field and click
   **Apply view**. Open the tab from **View → Panels → Camera Settings** if hidden.
-- **Camera Settings** also configures fly movement speed from 0.001 to
-  100 scene units per second (default 1). Type a value in the text box or use the
-  **−/+** buttons to change it by 0.1 (hold Ctrl for steps of 1);
-  **Reset** restores the default. Imported models have a longest extent of
-  one scene unit, so the saved speed stays consistent across glTF source sizes and
-  after framing a selection. Shift multiplies it by three; diagonal flight is
-  capped at the same speed. Pan and wheel zoom continue to follow the view distance.
-- F frames the selection; Home or Frame All frames the scene. **Rendering → View
-  projection** selects perspective or orthographic projection. The camera is
-  independent of cameras authored in the glTF.
+- **Camera Settings → Automatic speed** is on by default. With no saved view,
+  the camera starts far enough back to fit the scene through the narrower
+  viewport axis. Fly speed covers a quarter of the framed diagonal per second,
+  slowing down when the eye gets closer to the orbit target. Imported models
+  have a longest extent of one scene unit. A saved opening speed lasts until
+  you frame something else. Run starts with the current speed.
+- Press **F** to frame a selection for closer work or **Home** to frame the
+  entire scene. **Rendering → View projection** selects perspective or
+  orthographic projection. Shift triples fly speed.
+- Turn off **Automatic speed** for a fixed speed of 0.001 to 100 scene units
+  per second. **−/+** changes it by 0.01, or 0.1 with Ctrl. **Reset** restores
+  the manual value of 1. Existing custom speeds stay in manual mode.
 - The Scene toolbar's **Controls** checkbox shows a list of these mouse and keyboard
   controls over the bottom-left of the scene. The frame shortcuts come from the
   action registry. The setting is saved with the editor preferences, and the list
@@ -358,22 +393,24 @@ fields and full-height dock. Save remains disabled in this viewer.
 
 ### Rendering configuration, lighting and diagnostics
 
-Choose **Rendering → GI settings → Custom → Per-pixel diffuse** on a GPU with the
-hardware RT pipeline to see the Phase 5 controls. Click **Apply** if changes are pending.
+On hardware with an RT pipeline, **Rendering → GI settings** starts in **Optimal** with
+**Per-pixel diffuse**, temporal **ReSTIR GI** and **NRD REBLUR** when available.
+Click **Apply** if changes are pending.
 
-- Under **Ray sampling**, **Samples per pixel** accepts 1–1,024 samples per enabled lighting term
-  per frame. The default is 1. Ctrl+click the slider to type an exact count. Changing the count
-  restarts both histories. Use high counts for quality checks, as the viewport may respond slowly.
-- Under **Per-pixel denoiser**, **Per-pixel history** accumulates diffuse and specular
-  lighting separately when surfaces match. **History frames** sets the limit from 1 to 256.
-- **Diffuse spatial filter** has 1–3 **Spatial passes** and **Edge strength** from 0.125 to 8.
-  **Rough reflection spatial filter** runs one separate pass and needs history and Specular GI.
-  Turn history and both filters off to inspect the raw samples.
+- Under **Ray sampling**, **Samples per pixel** offers **0.25 (Quarter)**, **0.5 (Half)**
+  and **1 (Full)**. Full is the default for each enabled lobe. Half alternates checkerboard
+  pixels. Quarter rotates through a 2×2 block. Changing rate resets history.
+- Under **ReSTIR GI**, **Enable sample reuse** lets indirect diffuse hits contribute across
+  frames or nearby pixels. **History samples** limits temporal reuse. **Spatial reuse**
+  starts off and can sample up to four neighbors.
+- Under **Per-pixel denoiser**, **NRD REBLUR** filters both diffuse and reflection signals.
+  For raw lighting, use **1 (Full)**,
+  turn off **Enable sample reuse** and TAA, and set the denoiser to **Off**.
 
-**Temporal anti-aliasing (TAA)** stays off for per-pixel diffuse. For other methods it is a
-separate session switch beside **Enable GI**. It starts off. Turning it on jitters the raster
-camera and accumulates final scene color. TAA pauses during
-diagnostic views and reference accumulation. The GI startup defaults and
+**Temporal anti-aliasing (TAA)** appears beside **Enable GI**. It starts off and can
+be toggled independently of GI, ReSTIR and NRD. It jitters the raster camera and
+accumulates final scene color. TAA pauses during diagnostic views and reference accumulation.
+The GI startup defaults and
 saved scene lighting are unchanged by the TAA switch.
 
 **Rendering → Materials → Anisotropic
@@ -444,16 +481,14 @@ separately from direct light, specular IBL and the
 skybox. The panel reports resource errors.
 
 **Debug output** provides final color, raw/linear depth, albedo, world normals,
-shadow maps by light and point-light face, 3D surface voxels and axis-aligned voxel
-slices. Both voxel views display surface albedo in sRGB, independent of lighting.
-Surface slices expose mip zero; radiance and additional material channels
-are deferred. Ranges and decoding run on the GPU. Selection bounds and light
+shadow maps by light and point-light face, and raw and reconstructed GI.
+Ranges and decoding run on the GPU. Selection bounds and light
 markers are suppressed in diagnostics. Albedo/normals require the deferred path;
 forward material scenes show an explicit unavailable reason and a cleared image.
 Depth describes surfaces which write the scene depth target. Output resources are
 built in the current graph and never cached as transient UI textures.
 
-For repeatable captures, `--debug=final|depth|albedo|normal|shadow|voxels|voxel-slice`
+For repeatable captures, `--debug=final|depth|albedo|normal|shadow|gi-raw|gi-reconstructed`
 selects an output and `--capture-scene=path.ppm --frames=N` captures the scene target
 without workspace chrome. `--capture=path.ppm` still captures the full workspace.
 Use `--smoke-test --frames=3` to wait for asynchronous loading before a short
@@ -475,27 +510,10 @@ current pan and zoom.
 
 ### Environment and skybox
 
-**Rendering → GI settings** controls the preview and the Run window. **Optimal** (the default)
-gathers screen probes at native render resolution with the world radiance cache. It traces with the
-hardware RT pipeline when available and the compute distance field otherwise. The panel shows the
-resolved method and tracing tier. Editing a configuration control switches to **Custom**. [GI configuration](../Docs/HybridGI/GIConfiguration.md)
-Lighting content (diffuse and specular GI, intensity, light sources, reflections, cast shadows)
-stays as set in either mode.
-
-- **Method** offers screen probes with the world cache, pixel gather and per-pixel diffuse. **All combinations** shows each
-  method against Compute and the RT pipeline, marks what this GPU runs and the optimal cell, and
-  selects a combination when clicked. A method the active tier cannot run names its requirement and
-  renders the per-pixel trace. The other per-pixel methods and hardware ray queries remain only as
-  fallbacks; a configuration that names one still loads and shows it as the current method.
-- **Tracing**: Automatic, Compute (distance field) or the hardware RT pipeline.
-- **Sample local lights** appears beside **Fast probe gather** when screen probes use the hardware
-  RT pipeline and ray-traced shadows. Both switches default to off and work independently with
-  **Optimal**. Sampling keeps the strongest local light and selects one more per opaque pixel.
-  It can reduce shadow cost in scenes with many lights, but moving shadows may show grain.
-- **Per-pixel denoiser** is the only denoiser in the editor. Older filter and history
-  settings remain available through the ZenApp overlay and saved configurations.
-- **Shadow method**: shadow maps, ray traced, or ray traced with reuse (a 4x4 coarse grid with exact
-  rays where neighbours disagree; RT pipeline only).
+The **Optimal** GI preset uses per-pixel diffuse with hardware ray queries and an RT pipeline. Devices without
+these features use PBR. Editing a configuration control switches to **Custom**.
+See [GI configuration](../Docs/HybridGI/GIConfiguration.md) for supported settings.
+**Shadow method** selects shadow maps, ray tracing or ray tracing with visibility reuse.
 
 The panel, `Data/engine.cfg` and ZenApp share one option list: each `voxel_gi_<name>` key is
 ZenApp's `--gi-<name>` argument (`_` written as `-`), and `ZenApp --help` prints the list.
@@ -505,18 +523,11 @@ The editor reads `Data/engine.cfg` at startup. ZenApp reads the settings saved i
 setup, which records whether they are optimal; setups saved before this option keep their explicit
 configuration. Pass `--gi-config=Data/engine.cfg` to use the editor's startup GI settings, or
 `--gi-preset=optimal` to choose for the GPU. Options such as
-`--gi-method=pixel-gather --gi-denoiser=temporal --gi-pixel-resolution-divisor=2` override the
+`--gi-per-pixel-samples=0.5 --gi-denoiser=reblur` override the
 setup. Use `voxel_gi_enabled=false` or `--gi-enabled=false` for PBR.
 
-Local detail volumes preserve smaller openings around lamps. Cold scene activation shows
-PBR and environment lighting while the distance field is prepared, with the fallback
-reason reported in the status bar. Field-based GI replaces it after initial preparation.
-Initial field construction favors throughput and can briefly stall rendering;
-dispatch sizes adapt to GPU timings. Later geometry edits use smaller background batches.
-The field stays available across warm backend switches. Preparation or unavailable
-geometry is reported explicitly. Set `ZEN_VULKAN_DEVICE` to a substring
-of an adapter name to select that GPU. Legacy triangle/brick traversal settings
-migrate to fields; no software triangle BVH remains.
+Set `ZEN_VULKAN_DEVICE` to a substring of an adapter name to select that GPU.
+
 
 Open **Rendering → Environment** to select a skybox and image-based lighting
 texture together. The repository includes the papermill cubemap. An optional
@@ -534,6 +545,27 @@ they do not edit or save the glTF. **Scene / engine default** restores the selec
 scene's authored image-based light when present, otherwise `environment_texture`
 from engine configuration. A missing/unsupported file preserves the active texture
 and reports an error. Open a scene with renderable geometry to enable these controls.
+
+Use **Display exposure** to adjust brightness after lighting. Each additional EV
+doubles the radiance entering the tone curve. **Display contrast** steepens the
+curve around 18% display-linear gray. **Filmic tone mapping** gives deeper
+shadows and a smooth highlight roll-off while keeping that gray point fixed.
+These controls affect lit surfaces and the visible sky. They leave light
+intensities and GI transport unchanged. Editing any of them resets the
+display history used by TAA.
+
+In a `.zenrender` setup, `rendering.exposureEV` accepts −8 to +8 and defaults to
+0. `rendering.displayContrast` accepts 1 to 2 and defaults to 1.
+`rendering.filmicToneMapping` defaults to `false` for the original Reinhard
+curve. Start with indirect intensity at 1 and adjust exposure before changing
+the balance of direct and indirect lighting.
+
+**Rendering → Materials → Anisotropic filtering** requests up to 16× filtering
+for trilinear material textures, especially useful on receding ground planes.
+Set `rendering.anisotropicFiltering` to `true` to enable it in a setup. It defaults
+to off to preserve authored filtering. The renderer keeps the original samplers
+for ray queries, spatial atlases, streaming worlds and devices without enough
+sampler slots.
 
 Texture changes run between frames. HDR decoding/conversion runs on the CPU; upload,
 irradiance generation, reflection prefiltering and drawing use the existing RDG/RHI
@@ -607,7 +639,7 @@ absolute location, including when using an offline ImGui checkout. The adapter's
 default font remains the fallback. Editor styling does not change the runtime UI.
 
 The ImGui layout lives in `imgui-layout-v2.ini`. Toolkit-independent preferences
-(panel visibility keyed by stable panel ID, and recent files) live in
+(panel visibility, recent files and camera speed) live in
 `preferences-v3.txt`, which the model layer reads and replaces atomically. The
 directory is `%LOCALAPPDATA%/ZenEngine/ZenEditor` on Windows, or
 `$XDG_CONFIG_HOME/ZenEngine/ZenEditor` (`~/.config/ZenEngine/ZenEditor` fallback).
@@ -811,7 +843,7 @@ graph declaration. Runtime launch and native-window tests cover the standalone l
 
 `--smoke-test` runs 40 frames with resize, minimize/restore, hide/show, picks,
 camera/projection changes, layout reset and asset selection. Combine it with `--rhi=inline` or
-`--rhi=threaded`, `--mode=pbr|gi|voxels`, `--hidden`, and `--enable-validation` for native validation.
+`--rhi=threaded`, `--mode=pbr|gi`, `--hidden`, and `--enable-validation` for native validation.
 Validation defaults to on in Debug and off in Release and Performance. Use
 `--enable-validation` or `--disable-validation` to override the default; conflicting
 flags are rejected.

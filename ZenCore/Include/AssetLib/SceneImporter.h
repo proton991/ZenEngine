@@ -174,6 +174,23 @@ inline constexpr zenasset::ProcessingSettings DefaultSourceProcessing{.textures 
                                                                                    .compressBC5Normals   = true,
                                                                                    .compressBC4Occlusion = true}};
 
+// The render frame is fixed for a world. The camera eye is in render units,
+// the center is relative to the authored origin, and radii are in meters.
+struct WorldLoadSettings
+{
+    Vec3     eye{0};
+    Vec3     center{0};
+    float    scale{1};
+    double   radiusMeters{240};
+    double   preloadMeters{0};
+    double   hysteresisMeters{30};
+    uint64_t readerBudgetBytes{2ull << 30};
+    // Set to zero for a fixed-origin comparison.
+    double rebaseMeters{1024};
+    // Only reserved if the directory contains models outside the initial scene.
+    uint64_t modelPoolBytes{128ull << 20};
+};
+
 struct SceneImportRequest
 {
     std::string                                       path;
@@ -197,9 +214,14 @@ struct SceneImportRequest
     bool forceRecook{false};
     // Native runtime hosts can transfer geometry instead of keeping a second
     // canonical asset. Tools retain the historical owning result by default.
-    bool retainCanonicalAsset{true};
+    bool     retainCanonicalAsset{true};
     bool     directoryCache{false};
     uint32_t readWorkers{4};
+    // Runtime-only native packages. Tools retain strict whole-payload checks.
+    bool deferIndexedPayloads{false};
+    // Optional native .zengeo files, named for their source model in this directory.
+    std::string geometryPageDirectory;
+    WorldLoadSettings world;
 
     void UseReferenceProfile()
     {

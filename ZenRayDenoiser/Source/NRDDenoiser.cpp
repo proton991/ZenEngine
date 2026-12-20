@@ -144,8 +144,10 @@ struct PackConstants
     float viewDepth[4];
     float hitParams[3];
     float metersPerUnit;
+    float motionBias[2];
+    float padding[2];
 };
-static_assert(sizeof(PackConstants) == 32);
+static_assert(sizeof(PackConstants) == 48);
 
 struct Resources
 {
@@ -280,7 +282,7 @@ bool RayDenoiser::State::Init()
             {
                 RHITexture* texture =
                     device.CreateTextureStorage(Texture(width, height, format, info.downsampleFactor),
-                                                {.copyUsage = false},
+                                                {.copyUsage = false, .memoryCategory = RHIGPUMemoryCategory::eGIHistory},
                                                 NameID(fmt::format("REBLURHistory{}", i)));
                 ok = texture != nullptr;
                 if (ok)
@@ -330,6 +332,8 @@ bool RayDenoiser::State::ValidateDispatch(const nrd::DispatchDesc& dispatch)
         {
             case Resource::PERMANENT_POOL: valid = r.indexInPool < history.size(); break;
             case Resource::TRANSIENT_POOL: valid = r.indexInPool < desc->transientPoolSize; break;
+            case Resource::IN_SPEC_CONFIDENCE:
+            case Resource::IN_DIFF_CONFIDENCE:
             case Resource::IN_SPEC_RADIANCE_HITDIST:
             case Resource::OUT_SPEC_RADIANCE_HITDIST: valid = specular; break;
             case Resource::IN_VIEWZ:
@@ -349,10 +353,18 @@ bool RayDenoiser::State::Update(const DenoiserFrame& frame)
     lightingRevision        = frame.lightingRevision;
     common.accumulationMode = reset ? nrd::AccumulationMode::CLEAR_AND_RESTART : nrd::AccumulationMode::CONTINUE;
     common.frameIndex       = frameIndex;
+    common.isHistoryConfidenceAvailable = specular;
     const uint16_t extent[] = {static_cast<uint16_t>(width), static_cast<uint16_t>(height)};
     for (uint32_t i = 0; i < 2; ++i)
     {
         common.resourceSize[i] = common.resourceSizePrev[i] = common.rectSize[i] = common.rectSizePrev[i] = extent[i];
+        // A projection offset moves the sample location in the opposite direction.
+        // Prepare.hlsl converts raster motion to UV. Cancel its jitter delta only for NRD.
+        const float sampleOffset   = -frame.rasterJitter[i];
+        common.cameraJitterPrev[i] = reset ? sampleOffset : common.cameraJitter[i];
+        common.cameraJitter[i]     = sampleOffset;
+        common.motionVectorBias[i] = (common.cameraJitterPrev[i] - sampleOffset) / float(extent[i]);
+        constants.motionBias[i]    = common.motionVectorBias[i];
     }
 
     // NRD reconstructs a positive-Y projection in meters. Both motion axes in
@@ -429,6 +441,13 @@ void RayDenoiser::State::Pack(rc::RenderGraph& graph, Resources& images, const D
         images[Resource::IN_SPEC_RADIANCE_HITDIST] = Scratch(resources, rgba, "REBLURSpecIn");
         pass.BindSeparateTexture("nrd_0_7", inputs.specular);
         pass.BindStorageImage("nrd_0_8", images[Resource::IN_SPEC_RADIANCE_HITDIST], full);
+        // REBLUR enables both confidence inputs together. The diffuse
+        // estimator keeps its default confidence at every pixel.
+        images[Resource::IN_SPEC_CONFIDENCE] =
+            Scratch(resources, Texture(width, height, DataFormat::eR8UNORM), "REBLURSpecConfidence");
+        images[Resource::IN_DIFF_CONFIDENCE] = Scratch(resources, Texture(1, 1, DataFormat::eR8UNORM), "REBLURDiffConfidence");
+        pass.BindStorageImage("nrd_0_15", images[Resource::IN_SPEC_CONFIDENCE], full);
+        pass.BindStorageImage("nrd_0_16", images[Resource::IN_DIFF_CONFIDENCE], full);
     }
     pass.BindStorageImage("nrd_0_9", images[Resource::IN_DIFF_RADIANCE_HITDIST], full);
     pass.BindStorageImage("nrd_0_10", images[Resource::IN_VIEWZ], full);
@@ -502,9 +521,9 @@ RayDenoiser::~RayDenoiser() = default;
 bool RayDenoiser::Prepare(rc::RenderDevice& device, const DenoiserFrame& frame)
 {
     bool ok = frame.width && frame.height && frame.width <= UINT16_MAX && frame.height <= UINT16_MAX
-           && frame.worldUnitsPerMeter > 0 && std::isfinite(frame.worldUnitsPerMeter)
-           && device.GetGPUInfo().supportStorageImageWithoutFormat && frame.settings.IsValid()
-           && (!frame.separateSpecularGuide || frame.specular);
+           && frame.worldUnitsPerMeter > 0 && std::isfinite(frame.worldUnitsPerMeter) && std::abs(frame.rasterJitter[0]) <= 0.5f
+           && std::abs(frame.rasterJitter[1]) <= 0.5f && device.GetGPUInfo().supportStorageImageWithoutFormat
+           && frame.settings.IsValid() && (!frame.separateSpecularGuide || frame.specular);
     if (ok
         && (!m_state || &device != &m_state->device || frame.width != m_state->width || frame.height != m_state->height
             || frame.specular != m_state->specular || frame.separateSpecularGuide != m_state->separateGuide

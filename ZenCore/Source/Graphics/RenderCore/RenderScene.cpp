@@ -1,6 +1,8 @@
 #include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/RenderScene.h"
+#include "Graphics/RenderCore/GeometryStreaming.h"
+#include "Graphics/RenderCore/WorldStreaming.h"
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "ZenRender/Features/RendererUtils.h"
 #include "SceneGraph/Texture.h"
@@ -34,9 +36,11 @@ std::string EnvironmentPath(const std::string& file)
     return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
 }
 
-void GenerateMissingSmoothTangents(const sg::Scene&            scene,
-                                   const HeapVector<uint32_t>& indices,
-                                   HeapVector<asset::Vertex>&  vertices)
+} // namespace
+
+void RenderScene::GenerateMissingSmoothTangents(const sg::Scene&            scene,
+                                                const HeapVector<uint32_t>& indices,
+                                                HeapVector<asset::Vertex>&  vertices)
 {
     bool anyMissingTangent = false;
     for (const asset::Vertex& vertex : vertices)
@@ -59,18 +63,10 @@ void GenerateMissingSmoothTangents(const sg::Scene&            scene,
                 if (subMesh != nullptr && subMesh->topology == sg::MeshTopology::Triangles && subMesh->GetIndexCount() >= 3u
                     && subMesh->GetMaterial() != nullptr)
                 {
-                    const sg::MaterialData& mat      = subMesh->GetMaterial()->data;
-                    const bool              needsTan = mat.normalTexIndex >= 0 || mat.featureTextures[6].properties.x >= 0.0f
-                                                    || mat.iridescenceAnisotropy.z > 0.0f;
-                    if (needsTan)
+                    const TangentMapping tangent(subMesh->GetMaterial()->data);
+                    if (tangent.set >= 0)
                     {
-                        const int32_t             texSet = mat.normalTexIndex >= 0 ? mat.normalTexSet : mat.bcTexSet;
-                        asset::TangentUVTransform uvTransform;
-                        if (mat.normalTexIndex >= 0)
-                        {
-                            uvTransform.row0 = mat.textureTransforms[2].row0;
-                            uvTransform.row1 = mat.textureTransforms[2].row1;
-                        }
+                        const int32_t          texSet = tangent.set;
                         VectorView<const Vec2> uvView;
                         if (texSet > 0)
                         {
@@ -92,12 +88,40 @@ void GenerateMissingSmoothTangents(const sg::Scene&            scene,
                             uvView = MakeVecView(uvScratch);
                         }
                         asset::GenerateSmoothTangents(vertices, indices, subMesh->GetFirstIndex(), subMesh->GetIndexCount(),
-                                                      uvView, uvTransform);
+                                                      uvView, tangent.transform);
                     }
                 }
             }
         }
     }
+}
+
+namespace
+{
+GeometryCapacity PlanGeometryCapacity(const SceneData& data, uint32_t uvStride, const RHIGPUInfo& gpu)
+{
+    GeometryCapacity capacity;
+    if (data.geometryPages && data.geometryPoolBytes)
+    {
+        uint64_t vertices = 0, indices = 0, records = 0;
+        for (const asset::GeometrySection& section : data.geometryPages->sections)
+        {
+            if (!section.placements.empty())
+            {
+                const std::span<const zenasset::GeometryLevel> levels  = data.geometryPages->Levels(section);
+                vertices                                              += levels.front().vertexCount;
+                indices                                               += levels.front().indexCount;
+                records += (levels.front().indexCount - levels.back().indexCount) / 3 * section.placements.size();
+            }
+        }
+        capacity.vertices      = static_cast<uint32_t>(std::min<uint64_t>(vertices, UINT32_MAX));
+        capacity.indices       = static_cast<uint32_t>(std::min<uint64_t>(indices, UINT32_MAX));
+        capacity.triangleBytes = std::min<uint64_t>(records, UINT32_MAX) * sizeof(glm::uvec4);
+        capacity.Fit({data.numVertices, data.numIndices}, uvStride, data.geometryPoolBytes, gpu.maxStorageBufferRange);
+        LOGI("Geometry detail capacity {} vertices, {} indices, {} stream bytes and {} placed triangle bytes",
+             capacity.vertices, capacity.indices, capacity.StreamBytes(uvStride), capacity.triangleBytes);
+    }
+    return capacity;
 }
 } // namespace
 
@@ -109,6 +133,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     m_envTextureName(sceneData.envTextureName.empty() ? "papermill.ktx" : sceneData.envTextureName),
     m_environmentOverride(sceneData.environmentOverride)
 {
+    m_deferVoxelTriangles = sceneData.deferVoxelTriangles;
     static std::atomic<uint64_t> nextIdentity{1};
     m_identity = nextIdentity.fetch_add(1, std::memory_order_relaxed);
 
@@ -164,7 +189,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
         }
     }
 
-    BuildMeshVertexIndices();
+    BuildMeshVertexIndices(*m_pScene, 0);
 
     const bool animated    = !m_pScene->GetAssetData().animations.empty();
 
@@ -213,8 +238,28 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
         }
     }
 
+    const GeometryCapacity capacity =
+        PlanGeometryCapacity(sceneData, static_cast<uint32_t>(uvStride), m_pRenderDevice->GetGPUInfo());
+    const uint32_t vertexCapacity = sceneData.numVertices + capacity.vertices;
+    const uint32_t   indexCapacity  = sceneData.numIndices + capacity.indices;
+    GeometryCapacity worldRoom;
+    if (sceneData.worldSource)
+    {
+        const asset::LoadedScene& source = *sceneData.worldSource;
+        if (source.world->Active().models.size() < source.world->Directory()->models.size())
+        {
+            // The immutable prefix and detail pages precede the incoming model pool.
+            // Six indices per vertex is the regular triangle grid upper estimate.
+            const uint32_t maxVertices = static_cast<uint32_t>(
+                std::min<uint64_t>(source.worldSettings.modelPoolBytes / sizeof(asset::Vertex), UINT32_MAX / 6));
+            worldRoom = {maxVertices, maxVertices * 6, 0};
+            worldRoom.Fit({vertexCapacity, indexCapacity}, static_cast<uint32_t>(uvStride), source.worldSettings.modelPoolBytes,
+                          m_pRenderDevice->GetGPUInfo().maxStorageBufferRange);
+        }
+    }
     m_uvBuffers.Update(*m_pRenderDevice, m_uvCoordinates.data(), static_cast<uint32_t>(sizeof(Vec2) * m_uvCoordinates.size()),
-                       "scene_uv_coordinates");
+                       "scene_uv_coordinates", false, nullptr,
+                       static_cast<uint32_t>((1 + (vertexCapacity + worldRoom.vertices) * uvStride) * sizeof(Vec2)));
 
     m_nodesData.reserve(m_pScene->GetRenderableCount());
 
@@ -230,7 +275,16 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     HeapVector<ShadowCaster> shadowCasters;
     SubMeshWorldBounds       subMeshBounds;
 
-    m_geometryReady = ComputeGeometryBounds(bounds, shadowCasters, subMeshBounds);
+    if (capacity.vertices || worldRoom.vertices)
+    {
+        m_meshRevisions = HeapVector<uint64_t>(m_pScene->GetRenderableCount(), m_pageGeneration);
+    }
+    if (sceneData.worldSource)
+    {
+        m_worldStreaming = MakeUnique<WorldStreaming>(*sceneData.worldSource, *this,
+                                                      asset::GeometryRange{vertexCapacity, indexCapacity}, worldRoom);
+    }
+    m_geometryReady = m_geometryReady && ComputeGeometryBounds(bounds, shadowCasters, subMeshBounds);
 
     if (m_geometryReady)
     {
@@ -250,14 +304,23 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     const uint32_t emptyIndex = 0;
 
     m_vertexBuffers.Update(*m_pRenderDevice, m_vertices.empty() ? &emptyVertex : m_vertices.data(),
-                           std::max(sceneData.numVertices, 1u) * sizeof(asset::Vertex), "scene_vertices", true);
-
-    m_pIndexBuffer = m_pRenderDevice->CreateIndexBuffer(
-        std::max(sceneData.numIndices, 1u) * sizeof(uint32_t),
-        reinterpret_cast<const uint8_t*>(m_indices.empty() ? &emptyIndex : m_indices.data()));
+                           std::max(sceneData.numVertices, 1u) * sizeof(asset::Vertex), "scene_vertices", true, nullptr,
+                           static_cast<uint32_t>((vertexCapacity + worldRoom.vertices) * sizeof(asset::Vertex)));
+    m_indexBuffers.Update(*m_pRenderDevice, m_indices.empty() ? &emptyIndex : m_indices.data(),
+                          std::max(sceneData.numIndices, 1u) * sizeof(uint32_t), "scene_indices", false, nullptr,
+                          static_cast<uint32_t>((indexCapacity + worldRoom.indices) * sizeof(uint32_t)));
+    if (capacity.vertices && GetVertexBuffer() && GetUVBuffer() && GetIndexBuffer())
+    {
+        m_vertices.resize(vertexCapacity);
+        m_indices.resize(indexCapacity);
+        m_uvCoordinates.resize(1 + vertexCapacity * uvStride);
+        m_dirtyShadowVertices = HeapVector<uint8_t>(vertexCapacity, 0);
+        m_geometryStreaming   = MakeUnique<GeometryStreaming>(
+            sceneData.geometryPages, asset::GeometryRange{sceneData.numVertices, sceneData.numIndices}, capacity);
+    }
 }
 
-bool RenderScene::Init(const SceneTextureVisitor& visitTexture)
+bool RenderScene::Init(const SceneTextureVisitor& visitTexture, uint32_t materialMipSkip, bool streamIndexed)
 {
     bool valid = true;
     for (const sg::Texture* texture : m_pScene->GetComponents<sg::Texture>())
@@ -271,7 +334,7 @@ bool RenderScene::Init(const SceneTextureVisitor& visitTexture)
     if (valid)
     {
         LoadSceneMaterials();
-        LoadSceneTextures(visitTexture);
+        LoadSceneTextures(visitTexture, materialMipSkip, streamIndexed);
         RefreshTransparency();
         if (m_geometryReady)
         {
@@ -292,20 +355,26 @@ void RenderScene::LoadSceneMaterials()
     m_normalMapBindings.clear();
 
     m_materialsData.reserve(sgMaterials.size());
-    m_normalMapBindings.resize(sgMaterials.size());
-    m_materialRevisions = HeapVector<uint64_t>(sgMaterials.size(), m_surfaceRevision);
-
-    for (const sg::Material* pMat : sgMaterials)
+    m_normalMapBindings.reserve(sgMaterials.size());
+    m_materialRevisions.clear();
+    m_materialRevisions.reserve(sgMaterials.size());
+    for (const sg::Material* material : sgMaterials)
     {
-        m_materialsData.emplace_back(pMat->data);
-        StoreMaterialBindings(m_materialsData.size() - 1, pMat->data, m_materialsData.back());
-        m_materialsData.back().textureSampling = MaterialTextureSampling(pMat->data);
-
-        const double attenuationDistance       = static_cast<double>(pMat->data.volumeIridescence.y) * m_sceneUnitScale;
-
-        m_materialsData.back().volumeIridescence.y =
-            attenuationDistance > std::numeric_limits<float>::max() ? 0.0f : static_cast<float>(attenuationDistance);
+        AppendMaterial(material->data);
     }
+}
+
+void RenderScene::AppendMaterial(const sg::MaterialData& material)
+{
+    m_materialsData.push_back(material);
+    m_normalMapBindings.emplace_back();
+    m_materialRevisions.push_back(m_surfaceRevision);
+    sg::MaterialData& uploaded = m_materialsData.back();
+    StoreMaterialBindings(m_materialsData.size() - 1, material, uploaded);
+    uploaded.textureSampling         = MaterialTextureSampling(material);
+    const double attenuationDistance = static_cast<double>(material.volumeIridescence.y) * m_sceneUnitScale;
+    uploaded.volumeIridescence.y =
+        attenuationDistance > std::numeric_limits<float>::max() ? 0.0f : static_cast<float>(attenuationDistance);
 }
 
 // Encode the feature textures referenced by this material. Zero is reserved for
@@ -325,31 +394,100 @@ Vec4 RenderScene::MaterialTextureSampling(const sg::MaterialData& material) cons
     return sampling;
 }
 
-void RenderScene::LoadSceneTextures(const SceneTextureVisitor& visitTexture)
+RHISampler* RenderScene::SceneSampler(const sg::Sampler& source)
+{
+    RHISamplerCreateInfo info = RHISamplerCreateInfo::CreateLinearRepeat();
+    // MaxEnum is a valid absent field in a package, never a backend enum.
+    if (source.minFilter != asset::TextureFilter::MaxEnum)
+    {
+        info.minFilter = static_cast<RHISamplerFilter>(source.minFilter);
+    }
+    if (source.magFilter != asset::TextureFilter::MaxEnum)
+    {
+        info.magFilter = static_cast<RHISamplerFilter>(source.magFilter);
+    }
+    if (source.mipFilter != asset::TextureFilter::MaxEnum)
+    {
+        info.mipFilter = static_cast<RHISamplerFilter>(source.mipFilter);
+    }
+    if (source.wrapS != asset::SamplerAddressMode::MaxEnum)
+    {
+        info.repeatU = static_cast<RHISamplerRepeatMode>(source.wrapS);
+    }
+    if (source.wrapT != asset::SamplerAddressMode::MaxEnum)
+    {
+        info.repeatV = static_cast<RHISamplerRepeatMode>(source.wrapT);
+    }
+    info.maxLod = source.useMipmaps ? 1e20f : 0.0f;
+    return m_pRenderDevice->CreateSampler(info);
+}
+
+void RenderScene::SetAnisotropicFiltering(bool enabled)
+{
+    const bool wasEnabled = !m_rasterSamplers.empty();
+    if (enabled && !wasEnabled)
+    {
+        PrepareRasterSamplers();
+    }
+    else if (!enabled)
+    {
+        m_rasterSamplers.clear();
+    }
+    if (wasEnabled != !m_rasterSamplers.empty())
+    {
+        m_dirtyClasses        |= GI_ALL;
+        m_dirtySurfaceClasses |= GI_ALL;
+    }
+}
+
+void RenderScene::PrepareRasterSamplers()
+{
+    // The bindless heap is shared across passes. Keep the original samplers for ray
+    // coverage and explicit LOD reads. Streaming worlds can grow the original bank.
+    const size_t   count = m_sceneSamplers.size() + 1;
+    const uint32_t slots = m_pRenderDevice->GetGPUInfo().bindlessHeapCapacities.Get(RHIBindlessHeapType::eSampler);
+    if (!m_worldStreaming && m_pRenderDevice->GetGPUInfo().supportSamplerAnisotropy && count <= slots / 2)
+    {
+        m_rasterSamplers.reserve(count);
+        for (size_t index = 0; index < count; ++index)
+        {
+            RHISampler* sampler = index == 0 ? m_pRenderDevice->CreateSampler(RHISamplerCreateInfo::CreateLinearRepeat())
+                                             : m_sceneSamplers[index - 1];
+            if (!sampler)
+            {
+                m_rasterSamplers.clear();
+                break;
+            }
+            RHISamplerCreateInfo info = sampler->GetCreateInfo();
+            if (info.maxLod > 0.0f && info.minFilter == RHISamplerFilter::eLinear && info.magFilter == RHISamplerFilter::eLinear
+                && info.mipFilter == RHISamplerFilter::eLinear)
+            {
+                info.useAnisotropy = true;
+                info.maxAnisotropy = 16.0f; // Capped at the device limit by the backend.
+                if (RHISampler* filtered = m_pRenderDevice->CreateSampler(info))
+                {
+                    sampler = filtered;
+                }
+            }
+            m_rasterSamplers.push_back(sampler);
+        }
+    }
+}
+
+void RenderScene::LoadSceneTextures(const SceneTextureVisitor& visitTexture, uint32_t materialMipSkip, bool streamIndexed)
 {
     m_textureContentHashes.clear();
     m_textureAlphaStatistics.clear();
-    m_transparencyDirty = true;
+    m_streamableTextureIndices.clear();
+    m_streamIndexedTextures = streamIndexed;
+    m_transparencyDirty     = true;
     for (const sg::Sampler* source : m_pScene->GetComponents<sg::Sampler>())
     {
-        RHISamplerCreateInfo info = RHISamplerCreateInfo::CreateLinearRepeat();
-
-        info.minFilter            = static_cast<RHISamplerFilter>(source->minFilter);
-
-        info.magFilter            = static_cast<RHISamplerFilter>(source->magFilter);
-
-        info.mipFilter            = static_cast<RHISamplerFilter>(source->mipFilter);
-
-        info.repeatU              = static_cast<RHISamplerRepeatMode>(source->wrapS);
-
-        info.repeatV              = static_cast<RHISamplerRepeatMode>(source->wrapT);
-
-        info.maxLod               = source->useMipmaps ? 1e20f : 0.0f;
-
-        m_sceneSamplers.push_back(m_pRenderDevice->CreateSampler(info));
+        m_sceneSamplers.push_back(SceneSampler(*source));
     }
-
-    m_textures.LoadSceneTextures(m_pScene, m_sceneTextures, visitTexture);
+    const uint32_t initialMipSkip = streamIndexed && materialMipSkip == 0u ? 4u : materialMipSkip;
+    m_textures.LoadSceneTextures(m_pScene, m_sceneTextures, visitTexture, initialMipSkip,
+                                 streamIndexed ? &m_streamableTextureIndices : nullptr);
 
     // environment texture
     const sg::SceneAssetData& data = m_pScene->GetAssetData();
@@ -395,9 +533,11 @@ bool RenderScene::SetEnvironmentTexture(const std::string& path, std::string& er
     }
 
     // Drain candidate uploads even on partial failure. Reset bindings only when
-    // publishing a complete replacement; no frame can observe mixed resources.
-    const bool drained =
-        valid ? m_pRenderDevice->PrepareForSceneReplacement() : m_pRenderDevice->PrepareForResourceReconfiguration();
+    // publishing a complete replacement on a non-versioned scene; environments
+    // are separately sampled and versioned scenes keep their active heap slots.
+    const bool drained = (valid && !static_cast<bool>(m_textureVersionTable))
+                           ? m_pRenderDevice->PrepareForSceneReplacement()
+                           : m_pRenderDevice->PrepareForResourceReconfiguration();
 
     valid = valid && drained;
 
@@ -465,41 +605,25 @@ void RenderScene::PrepareBuffers()
 {
     HeapVector<InstanceTriangleRange> ranges;
     HeapVector<uint32_t>              materialTriangles;
-    const HeapVector<glm::uvec4>      voxelTriangles = BuildTriangleRecords(ranges, materialTriangles, m_restingDecals);
-
     m_pRenderDevice->DestroyBuffer(m_pVoxelTriangleBuffer);
-
     m_pVoxelTriangleBuffer = nullptr;
-
-    m_voxelTriangleCount   = static_cast<uint32_t>(voxelTriangles.size());
-
-    if (!voxelTriangles.empty())
+    m_triangleRecordsDirty = !BuildTriangleLayout(ranges, materialTriangles, m_voxelTriangleCount);
+    if (!m_triangleRecordsDirty && !m_deferVoxelTriangles)
     {
-        m_pVoxelTriangleBuffer =
-            m_pRenderDevice->CreateStorageBuffer(static_cast<uint32_t>(sizeof(glm::uvec4) * voxelTriangles.size()),
-                                                 reinterpret_cast<const uint8_t*>(voxelTriangles.data()), "voxel_triangles");
+        m_triangleRecordsDirty = !PrepareVoxelTriangles();
     }
-
-    m_triangleRecordsDirty = !voxelTriangles.empty() && m_pVoxelTriangleBuffer == nullptr;
 
     const sg::NodeData emptyNode{};
 
-    const sg::MaterialData emptyMaterial{};
-
     const uint32_t nodeBytes = static_cast<uint32_t>(sizeof(sg::NodeData) * std::max(m_nodesData.size(), size_t(1)));
-    const uint32_t materialBytes =
-        static_cast<uint32_t>(sizeof(sg::MaterialData) * std::max(m_materialsData.size(), size_t(1)));
     m_nodeBuffers.MarkDirty(0, nodeBytes);
-    m_materialBuffers.MarkDirty(0, materialBytes);
     // Init runs this on empty rings: a failed allocation leaves no buffer, which
     // HasRequiredResources reports.
-    const bool nodesReady = m_nodeBuffers.Update(*m_pRenderDevice, m_nodesData.empty() ? &emptyNode : m_nodesData.data(),
-                                                 nodeBytes, "node_data_ssbo");
-    const bool materialsReady =
-        m_materialBuffers.Update(*m_pRenderDevice, m_materialsData.empty() ? &emptyMaterial : m_materialsData.data(),
-                                 materialBytes, "material_data_ssbo");
+    const bool nodesReady     = m_nodeBuffers.Update(*m_pRenderDevice, m_nodesData.empty() ? &emptyNode : m_nodesData.data(),
+                                                     nodeBytes, "node_data_ssbo");
+    const bool materialsReady = UploadMaterialBuffer("material_data_ssbo", m_sceneTextureSlots.Get(), true);
     if (m_geometryReady && !m_triangleRecordsDirty && nodesReady && materialsReady && GetVertexBuffer() != nullptr
-        && m_pIndexBuffer != nullptr && GetUVBuffer() != nullptr)
+        && GetIndexBuffer() != nullptr && GetUVBuffer() != nullptr)
     {
         m_instanceTriangleRanges = std::move(ranges);
         m_materialTriangleCounts = std::move(materialTriangles);
@@ -653,18 +777,13 @@ void RenderScene::SetGIEnclosures(const HeapVector<RenderingLight>& lights, bool
     }
 }
 
-HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords() const
+bool RenderScene::BuildTriangleLayout(HeapVector<InstanceTriangleRange>& ranges,
+                                      HeapVector<uint32_t>&              materialTriangles,
+                                      uint32_t&                          count,
+                                      bool                               pageUpdate) const
 {
-    HeapVector<InstanceTriangleRange> ranges;
-    HeapVector<uint32_t>              materialTriangles;
-    return BuildTriangleRecords(ranges, materialTriangles, m_restingDecals);
-}
-
-HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(HeapVector<InstanceTriangleRange>& ranges,
-                                                         HeapVector<uint32_t>&              materialTriangles,
-                                                         const HeapVector<glm::uvec2>&      decals) const
-{
-    HeapVector<glm::uvec4> voxelTriangles;
+    count      = 0;
+    bool valid = true;
     ranges.clear();
     ranges.resize(m_instanceClasses.size());
     materialTriangles.clear();
@@ -674,30 +793,38 @@ HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(HeapVector<InstanceTria
     {
         const uint32_t         instance = pNode->GetRenderableIndex();
         InstanceTriangleRange& range    = ranges[instance];
-        range.firstTriangle             = static_cast<uint32_t>(voxelTriangles.size());
+        range.firstTriangle             = count;
         range.committedMask             = GetInstanceMask(instance);
+        // A recycled world slot can name a different mesh at the same
+        // vertex/index offsets. Its distance-field sizing data is stale.
+        const bool                      reuse = instance < m_instanceTriangleRanges.size() && !m_verticesDirty
+                                             && (!(pageUpdate || m_worldStreaming) || !m_dirtyShadowInstances[instance]);
         glm::dvec4                      triangleSums(0.0);
         const HeapVector<sg::SubMesh*>& subMeshes = pNode->GetComponent<sg::Mesh>()->GetSubMeshes();
         for (uint32_t subMeshIndex = 0; subMeshIndex < subMeshes.size(); ++subMeshIndex)
         {
             const sg::SubMesh* pMesh    = subMeshes[subMeshIndex];
             const uint32_t     material = pMesh->GetMaterial()->index;
-            const uint32_t     mask =
-                (IsGIEnclosureDisabled(instance, material)
-                 || std::find(decals.begin(), decals.end(), glm::uvec2(instance, subMeshIndex)) != decals.end())
-                    ? 0u
-                    : range.committedMask;
-            // Preserve triangle offsets shared with the raster draw list.
-            for (uint32_t i = 0; pMesh->topology == sg::MeshTopology::Triangles && i + 2 < pMesh->GetIndexCount(); i += 3)
+            const uint32_t triangles = pMesh->topology == sg::MeshTopology::Triangles ? pMesh->GetIndexCount() / 3 : 0;
+            if (triangles > UINT32_MAX / sizeof(glm::uvec4) - count)
             {
-                const uint32_t first = pMesh->GetFirstIndex() + i;
-                voxelTriangles.push_back(glm::uvec4(first, instance, material, mask));
-                if (material < materialTriangles.size())
+                valid = false;
+                break;
+            }
+            count += triangles;
+            if (material < materialTriangles.size())
+            {
+                materialTriangles[material] += triangles;
+            }
+            if (!reuse)
+            {
+                for (uint32_t i = 0; i < triangles; ++i)
                 {
-                    ++materialTriangles[material];
-                }
-                if (first + 2 < m_indices.size())
-                {
+                    const uint32_t first = pMesh->GetFirstIndex() + 3 * i;
+                    if (first + 2 >= m_indices.size())
+                    {
+                        break;
+                    }
                     const Vec3   a(m_vertices[m_indices[first]].pos);
                     const Vec3   b(m_vertices[m_indices[first + 1]].pos);
                     const Vec3   c(m_vertices[m_indices[first + 2]].pos);
@@ -707,30 +834,167 @@ HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(HeapVector<InstanceTria
                 }
             }
         }
-        range.triangleCount = static_cast<uint32_t>(voxelTriangles.size()) - range.firstTriangle;
-        range.triangleSums  = Vec4(triangleSums);
+        if (!valid)
+        {
+            break;
+        }
+        range.triangleCount = count - range.firstTriangle;
+        range.triangleSums  = reuse ? m_instanceTriangleRanges[instance].triangleSums : Vec4(triangleSums);
     }
 
-    return voxelTriangles;
+    return valid;
+}
+
+HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords() const
+{
+    return BuildTriangleRecords(m_restingDecals, m_voxelTriangleCount);
+}
+
+HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(const HeapVector<glm::uvec2>& decals, uint32_t count) const
+{
+    HeapVector<glm::uvec4> records;
+    records.reserve(count);
+    // Preserve submesh order and offsets shared with the raster draw list.
+    for (const sg::Node* node : m_pScene->GetRenderableNodes())
+    {
+        const uint32_t                  instance     = node->GetRenderableIndex();
+        const uint32_t                  instanceMask = GetInstanceMask(instance);
+        const HeapVector<sg::SubMesh*>& parts        = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+        for (uint32_t part = 0; part < parts.size(); ++part)
+        {
+            const sg::SubMesh& mesh = *parts[part];
+            if (mesh.topology == sg::MeshTopology::Triangles)
+            {
+                const uint32_t material = mesh.GetMaterial()->index;
+                const uint32_t mask = (IsGIEnclosureDisabled(instance, material)
+                                       || std::find(decals.begin(), decals.end(), glm::uvec2(instance, part)) != decals.end())
+                                        ? 0u
+                                        : instanceMask;
+                for (uint32_t i = 0; i < mesh.GetIndexCount() / 3; ++i)
+                {
+                    records.emplace_back(mesh.GetFirstIndex() + 3 * i, instance, material, mask);
+                }
+            }
+        }
+    }
+    return records;
+}
+
+RHIBuffer* RenderScene::UploadTriangleRecords(const HeapVector<glm::uvec2>& decals, uint32_t count)
+{
+    RHIBuffer* buffer = nullptr;
+    if (count != 0)
+    {
+        const HeapVector<glm::uvec4> records = BuildTriangleRecords(decals, count);
+        if (records.size() == count)
+        {
+            buffer = m_pRenderDevice->CreateStorageBuffer(static_cast<uint32_t>(sizeof(glm::uvec4) * count),
+                                                          reinterpret_cast<const uint8_t*>(records.data()), "voxel_triangles",
+                                                          RHIGPUMemoryCategory::eGeometry);
+        }
+    }
+    return buffer;
+}
+
+bool RenderScene::PrepareVoxelTriangles()
+{
+    if (!m_triangleRecordsDirty && !m_pVoxelTriangleBuffer && m_voxelTriangleCount)
+    {
+        m_pVoxelTriangleBuffer = UploadTriangleRecords(m_restingDecals, m_voxelTriangleCount);
+    }
+    return !m_triangleRecordsDirty && (m_voxelTriangleCount == 0 || m_pVoxelTriangleBuffer != nullptr);
+}
+
+bool RenderScene::StartTextureStreaming()
+{
+    bool valid = !m_streamIndexedTextures || m_streamableTextureIndices.empty();
+    if (valid && m_worldStreaming && !m_textureVersionTable)
+    {
+        valid = ActivateTextureVersions();
+    }
+    else if (!valid && !m_streaming && ActivateTextureVersions())
+    {
+        m_streaming     = MakeUnique<TextureStreaming>(*m_pRenderDevice, *this, *m_pScene);
+        m_textureDemand = MakeUnique<TextureDemand>(*this, *m_pScene);
+        valid           = m_streaming->GetImageStatuses().size() == m_streamableTextureIndices.size();
+    }
+    return valid;
+}
+
+bool RenderScene::SetGeometryErrorPixels(float pixels)
+{
+    const bool valid = std::isfinite(pixels) && pixels >= 0;
+    if (valid)
+    {
+        m_geometryErrorPixels = pixels;
+    }
+    return valid;
+}
+
+void RenderScene::SetTexturePoolBytes(uint64_t bytes)
+{
+    if (m_streaming)
+    {
+        m_streaming->SetPoolBytes(bytes);
+    }
+}
+
+const GeometryStreamingStats* RenderScene::GetGeometryStreamingStats() const
+{
+    return m_geometryStreaming ? &m_geometryStreaming->Stats() : nullptr;
+}
+
+bool RenderScene::PrepareViewResources(uint32_t width, uint32_t height)
+{
+    bool valid = true;
+    if ((m_worldStreaming || m_streaming || m_geometryStreaming) && width && height
+        && m_lastDemandFrame != m_pRenderDevice->GetFrameNumber())
+    {
+        // Bounds, UVs and material IDs must describe the same committed scene.
+        // Publish before this view records any consumers of the slot snapshot.
+        m_lastDemandFrame = m_pRenderDevice->GetFrameNumber();
+        const sg::CameraUniformData& frame = *reinterpret_cast<const sg::CameraUniformData*>(GetCameraUniformData());
+        const Vec3          eye = m_worldStreaming ? m_worldStreaming->ViewEye(m_pCamera->GetPos()) : m_pCamera->GetPos();
+        const StreamingView view(frame.view, frame.proj, width, height);
+        if (m_worldStreaming)
+        {
+            valid = m_worldStreaming->Tick(*this, view, eye);
+        }
+        if (valid && m_geometryStreaming)
+        {
+            m_geometryStreaming->Tick(*this, view, eye);
+        }
+        if (valid && m_streaming && !m_pRenderDevice->AreSubmissionsBlocked())
+        {
+            m_streaming->Tick(m_textureDemand->Evaluate(frame.view, frame.proj, eye, width, height));
+        }
+        valid = valid && !m_pRenderDevice->AreSubmissionsBlocked();
+    }
+    return valid;
 }
 
 bool RenderScene::Update()
 {
-    const bool ready = CommitGeometryUpdates();
+    const bool         ready    = (!m_worldStreaming || m_worldStreaming->BeginView(*this)) && CommitGeometryUpdates();
+    const SceneLights& lighting = m_frameLights ? *m_frameLights : m_lights;
+    lighting.WriteUniforms(m_sceneUniformData);
 
-    m_lights.WriteUniforms(m_sceneUniformData);
-
-    const sg::CameraUniformData& camera = *reinterpret_cast<const sg::CameraUniformData*>(m_pCamera->GetUniformData());
-
+    const sg::CameraUniformData& camera = *reinterpret_cast<const sg::CameraUniformData*>(GetCameraUniformData());
+    const Vec3                   eye = m_worldStreaming ? m_worldStreaming->ViewEye(m_pCamera->GetPos()) : m_pCamera->GetPos();
     const bool orthographic             = camera.proj[3][3] > 0.5f;
 
-    m_sceneUniformData.viewPos          = Vec4(m_pCamera->GetPos(), orthographic ? 0.0f : 1.0f);
+    m_sceneUniformData.viewPos                            = Vec4(eye, orthographic ? 0.0f : 1.0f);
 
     const Vec3 backward(camera.view[0][2], camera.view[1][2], camera.view[2][2]);
 
     GPULight ball;
 
-    ball.positionRange       = Vec4(CameraLightPosition(m_cameraLight, m_pCamera->GetPos(), -backward), m_cameraLight.range);
+    Vec3 position = CameraLightPosition(m_cameraLight, eye, -backward);
+    if (m_worldStreaming && !m_cameraLight.followCamera)
+    {
+        position = m_worldStreaming->FromReference(position);
+    }
+    ball.positionRange       = Vec4(position, m_cameraLight.range);
 
     ball.directionType       = Vec4(0, -1, 0, static_cast<float>(SceneLightType::ePoint));
 
@@ -757,7 +1021,7 @@ bool RenderScene::Update()
     // Environment setters write only the direct copy, and the frame graph is built right after this update.
     m_indirectSceneUniformData = m_sceneUniformData;
 
-    m_lights.WriteIndirectUniforms(m_indirectSceneUniformData);
+    lighting.WriteIndirectUniforms(m_indirectSceneUniformData);
 
     return ready;
 }
@@ -1006,7 +1270,8 @@ const sg::Camera* RenderScene::GetCamera() const
 
 const uint8_t* RenderScene::GetCameraUniformData() const
 {
-    return m_pCamera->GetUniformData();
+    const uint8_t* data = m_pCamera->GetUniformData();
+    return m_worldStreaming ? m_worldStreaming->ViewCamera(data) : data;
 }
 
 const uint8_t* RenderScene::GetSceneUniformData() const

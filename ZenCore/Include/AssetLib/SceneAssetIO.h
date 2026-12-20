@@ -33,6 +33,7 @@ struct SceneAssetReadLimits
     uint64_t maxStringBytes{2ull * 1024 * 1024 * 1024};
     uint64_t maxRuntimeGeometryBytes{16ull * 1024 * 1024 * 1024};
     uint32_t readWorkers{4};
+    bool     deferIndexedPayloads{false};
 };
 
 struct SceneAssetFileResult : SceneImportResult

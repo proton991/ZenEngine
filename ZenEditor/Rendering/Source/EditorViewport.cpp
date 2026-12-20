@@ -173,13 +173,17 @@ bool EditorViewport::SetEnvironmentLighting(float intensity, float rotationDegre
     return m_sceneRendering.SetEnvironmentLighting(intensity, rotationDegrees, lighting, skybox);
 }
 
-bool EditorViewport::PrepareScene(LoadedScene& candidate, std::string& error)
+bool EditorViewport::PrepareScene(LoadedScene&               candidate,
+                                  std::string&               error,
+                                  bool                       streamIndexed,
+                                  const rc::SceneAppearance* appearance)
 {
     m_pendingPreviews.clear();
     const rc::SceneTextureVisitor preparePreview = [this](const sg::Texture& source, const sg::Texture& resident) {
         MakeTexturePreview(resident, 128, m_pendingPreviews[&source]);
     };
-    const bool valid = m_sceneRendering.PrepareScene(candidate, m_camera.GetCamera(), error, preparePreview);
+    const bool valid =
+        m_sceneRendering.PrepareScene(candidate, m_camera.GetCamera(), error, preparePreview, 0u, streamIndexed, 0, appearance);
     if (!valid)
     {
         m_pendingPreviews.clear();
@@ -187,11 +191,21 @@ bool EditorViewport::PrepareScene(LoadedScene& candidate, std::string& error)
     return valid;
 }
 
+void EditorViewport::SetTexturePoolMiB(int value)
+{
+    m_texturePoolMiB = std::clamp(value, 0, 1024 * 1024);
+    if (rc::RenderScene* scene = m_sceneRendering.GetScene())
+    {
+        scene->SetTexturePoolBytes(static_cast<uint64_t>(m_texturePoolMiB) << 20);
+    }
+}
+
 bool EditorViewport::CommitScene(std::string& error)
 {
     const bool valid = m_sceneRendering.CommitScene(error);
     if (valid)
     {
+        SetTexturePoolMiB(m_texturePoolMiB);
         m_pickRequested = false;
     }
     return valid;
@@ -346,17 +360,10 @@ EditorRenderSnapshot EditorViewport::GetSnapshot() const
                                   server.RequestVoxelGI() != nullptr && server.RequestVoxelGI()->UsesHardwareQueries(),
                                   server.RequestVoxelGI() != nullptr ? server.RequestVoxelGI()->GetProviderReason()
                                                                      : "GI inactive"};
-    if (server.GetGITierFallbackReason() != nullptr)
-    {
-        snapshot.giTierFallbackReason = server.GetGITierFallbackReason();
-    }
-    snapshot.effectiveSettings = server.GetEffectiveVoxelGISettings();
-    snapshot.rayQueriesSupported =
-        rc::GetGITracingUnavailableReason(rc::GITracing::RayQueries, m_device.GetGPUInfo()) == nullptr;
+    snapshot.effectiveSettings   = server.GetEffectiveVoxelGISettings();
+    snapshot.rayQueriesSupported = m_device.GetGPUInfo().rayQuery.IsUsable();
     snapshot.rayTracingPipelineSupported =
         rc::GetGITracingUnavailableReason(rc::GITracing::RayTracingPipeline, m_device.GetGPUInfo()) == nullptr;
-    snapshot.preparingGI       = server.IsPreparingGI();
-    snapshot.refiningGI        = server.IsRefiningGI();
     snapshot.temporalAA         = lighting.IsTemporalAAEnabled();
     snapshot.temporalAAResolved = lighting.WasTemporalAAResolved();
     snapshot.gpuTimingsEnabled = m_gpuTimingsEnabled;
@@ -377,10 +384,9 @@ void EditorViewport::UpdateGPUTimings(const rc::RDGMetricsSnapshot& timings)
         for (const rc::RDGNodeMetrics& node : timings.nodes)
         {
             const std::string_view name(node.name.CStr());
-            if (name.starts_with("Hybrid") || name.starts_with("Voxel") || name.starts_with("WorldCache")
-                || name.starts_with("ScreenProbe") || name.starts_with("Glossy") || name.starts_with("ReSTIR")
-                || name.starts_with("GIDenoise") || name.starts_with("ReceiverVisibility") || name == "BuildSceneBLAS"
-                || name == "UpdateSceneBLAS" || name == "BuildSceneTLAS")
+            if (name.starts_with("PerPixel") || name.starts_with("REBLUR") || name.starts_with("EnvironmentSource")
+                || name.starts_with("ReceiverVisibility") || name == "BuildSceneBLAS" || name == "UpdateSceneBLAS"
+                || name == "BuildSceneTLAS")
             {
                 m_giPassTimings.push_back(node);
             }
@@ -509,8 +515,7 @@ void EditorViewport::BuildPick(rc::RenderGraph& graph)
 
         pass.BindStorageBuffer("UVBuffer", m_sceneRendering.GetScene()->GetUVBuffer());
 
-        rc::BindSceneTextureArray(pass, m_materialSampler, m_sceneRendering.GetScene()->GetSceneTextureViews(),
-                                  m_sceneRendering.GetScene()->GetSceneSamplers());
+        rc::BindRasterMaterialTextures(pass, m_materialSampler, *m_sceneRendering.GetScene());
 
         pass.BindValue("uCameraData", m_sceneRendering.GetScene()->GetCameraUniformData(), sizeof(sg::CameraUniformData));
 

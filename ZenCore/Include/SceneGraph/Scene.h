@@ -164,7 +164,10 @@ public:
 
     void LoadDefaultTextures(uint32_t startIndex);
 
-    DefaultTextures GetDefaultTextures() const;
+    DefaultTextures GetDefaultTextures() const
+    {
+        return m_defaultTextures;
+    }
 
     void SetName(std::string name)
     {

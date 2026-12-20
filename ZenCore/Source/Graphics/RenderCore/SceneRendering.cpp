@@ -3,6 +3,7 @@
 #include "ZenRender/Renderer/RendererServer.h"
 #include "ZenRender/Features/DeferredLightingRenderer.h"
 #include "AssetLib/SceneRuntimeBuilder.h"
+#include "Systems/SceneEditor.h"
 
 namespace zen::rc
 {
@@ -12,7 +13,7 @@ void SceneRendering::InitializeEnvironment(std::string defaultTexture, const Env
 {
     VERIFY_EXPR_MSG(!m_scene && !m_pendingScene, "Set initial environment before preparing a scene");
     m_defaultEnvironment = std::move(defaultTexture);
-    m_environment        = environment;
+    m_appearance.environment = environment;
 }
 
 void SceneRendering::Destroy()
@@ -30,7 +31,7 @@ void SceneRendering::Destroy()
 
 const EnvironmentSettings& SceneRendering::GetEnvironment() const
 {
-    return m_environment;
+    return m_appearance.environment;
 }
 
 const std::string& SceneRendering::GetDefaultEnvironment() const
@@ -58,7 +59,7 @@ bool SceneRendering::SetEnvironmentTexture(const std::string& path, std::string&
 
     if (valid)
     {
-        m_environment.texturePath = path;
+        m_appearance.environment.texturePath = path;
     }
     else if (!m_scene)
     {
@@ -74,13 +75,11 @@ bool SceneRendering::SetEnvironmentLighting(float intensity, float rotationDegre
 
     if (valid)
     {
-        m_environment.intensity       = intensity;
-
-        m_environment.rotationDegrees = rotationDegrees;
-
-        m_environment.lighting        = lighting;
-
-        m_environment.skybox          = skybox;
+        EnvironmentSettings& environment = m_appearance.environment;
+        environment.intensity            = intensity;
+        environment.rotationDegrees      = rotationDegrees;
+        environment.lighting             = lighting;
+        environment.skybox               = skybox;
     }
 
     return valid;
@@ -89,9 +88,16 @@ bool SceneRendering::SetEnvironmentLighting(float intensity, float rotationDegre
 bool SceneRendering::PrepareScene(asset::LoadedScene&        candidate,
                                   sg::Camera&                camera,
                                   std::string&               error,
-                                  const SceneTextureVisitor& visitTexture)
+                                  const SceneTextureVisitor& visitTexture,
+                                  uint32_t                   materialMipSkip,
+                                  bool                       streamIndexed,
+                                  uint64_t                   geometryPoolBytes,
+                                  const SceneAppearance*     appearance)
 {
     DiscardScene();
+    // The previous scene can still be rendered while the candidate uploads its own environment.
+    m_pendingAppearance                    = appearance ? *appearance : m_appearance;
+    const EnvironmentSettings& environment = m_pendingAppearance.environment;
 
     error      = rc::RenderScene::GetResourceError(m_device.GetGPUInfo(), *candidate.scene, candidate.vertices.size(),
                                                    candidate.indices.size());
@@ -100,7 +106,15 @@ bool SceneRendering::PrepareScene(asset::LoadedScene&        candidate,
 
     if (valid && candidate.scene->GetRenderableCount() > 0)
     {
-        asset::PrepareScenePlacement(*candidate.scene, asset::ScenePlacement::CenterAndNormalize);
+        if (candidate.world)
+        {
+            sys::SceneEditor::ApplySceneFrame(candidate.scene.Get(), candidate.normalizationCenter,
+                                              candidate.normalizationScale);
+        }
+        else
+        {
+            asset::PrepareScenePlacement(*candidate.scene, asset::ScenePlacement::CenterAndNormalize);
+        }
 
         rc::SceneData data{};
 
@@ -118,15 +132,19 @@ bool SceneRendering::PrepareScene(asset::LoadedScene&        candidate,
 
         data.envTextureName      = m_defaultEnvironment;
 
-        data.environmentOverride = m_environment.texturePath;
+        data.environmentOverride = environment.texturePath;
         data.ownedVertices       = &candidate.vertices;
         data.ownedIndices        = &candidate.indices;
+        data.geometryPages       = candidate.geometryPages;
+        data.geometryPoolBytes   = geometryPoolBytes;
+        data.deferVoxelTriangles = true;
+        data.worldSource         = candidate.world ? &candidate : nullptr;
 
         m_pendingScene           = MakeUnique<rc::RenderScene>(&m_device, data);
 
-        valid                    = m_pendingScene->Init(visitTexture)
-                                && m_pendingScene->SetEnvironmentLighting(m_environment.intensity, m_environment.rotationDegrees,
-                                                                          m_environment.lighting, m_environment.skybox);
+        valid                    = m_pendingScene->Init(visitTexture, materialMipSkip, streamIndexed)
+                                && m_pendingScene->SetEnvironmentLighting(environment.intensity, environment.rotationDegrees, environment.lighting,
+                                                                          environment.skybox);
     }
 
     // Finish candidate uploads without resetting the active scene's bindings. The
@@ -151,7 +169,8 @@ bool SceneRendering::CommitScene(std::string& error)
 
     // Drain the last old-scene frame and reset its bindings at the actual switch.
     // No rendering may occur between this boundary and publishing the new scene.
-    const bool valid = m_device.PrepareForSceneReplacement();
+    const bool reset = m_device.PrepareForSceneReplacement();
+    const bool valid = reset && (!m_pendingScene || m_pendingScene->StartTextureStreaming());
 
     if (valid)
     {
@@ -163,6 +182,7 @@ bool SceneRendering::CommitScene(std::string& error)
         }
 
         m_scene = std::move(m_pendingScene);
+        m_appearance = std::move(m_pendingAppearance);
 
         m_appliedLights.clear();
 
@@ -171,6 +191,8 @@ bool SceneRendering::CommitScene(std::string& error)
         if (m_scene)
         {
             m_scene->SetCameraLight(m_cameraLight);
+            m_scene->SetToneMapping(m_appearance.toneMapping);
+            m_scene->SetAnisotropicFiltering(m_appearance.anisotropicFiltering);
 
             for (const rc::LightEntry& entry : m_scene->GetLights().GetEntries())
             {
@@ -201,7 +223,8 @@ bool SceneRendering::CommitScene(std::string& error)
     }
     else
     {
-        error = "Could not prepare the renderer for the scene switch. The previous scene remains active.";
+        error = reset ? "Failed to activate streamed texture bindings."
+                      : "Could not prepare the renderer for the scene switch. The previous scene remains active.";
     }
 
     return valid;
@@ -225,12 +248,11 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
 {
     rc::RendererServer& server = *m_device.GetRendererServer();
 
-    uint64_t reflectanceBytes  = 0;
 
     bool valid                 = rc::ValidateRenderingSettings(settings, error);
 
     if (valid
-        && (settings.environment.texturePath != m_environment.texturePath
+        && (settings.environment.texturePath != m_appearance.environment.texturePath
             || (m_scene
                 && !m_scene->ValidateEnvironmentLighting(settings.environment.intensity,
                                                          settings.environment.rotationDegrees))))
@@ -285,7 +307,7 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
         valid = false;
     }
 
-    if (valid && server.ValidateVoxelGIResources(settings.gi, reflectanceBytes) != rc::GIResourceStatus::eSuccess)
+    if (valid && server.ValidateVoxelGIResources(settings.gi) != rc::GIResourceStatus::eSuccess)
     {
         error = "GI resource preflight rejected the settings. Check the reflectance budget and device limits.";
 
@@ -345,6 +367,8 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
             if (valid)
             {
                 m_scene->SetNormalMapsEnabled(settings.normalMaps);
+                m_scene->SetToneMapping(settings.toneMapping);
+                m_scene->SetAnisotropicFiltering(settings.anisotropicFiltering);
             }
 
             if (valid && rc::CameraLightShadowFaces(settings.cameraLight) != rc::CameraLightShadowFaces(m_cameraLight))
@@ -359,8 +383,7 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
 
         if (valid)
         {
-            m_environment            = settings.environment;
-
+            m_appearance             = {settings.environment, settings.toneMapping, settings.anisotropicFiltering};
             m_cameraLight            = settings.cameraLight;
 
             rc::DebugSelection debug = settings.debug;

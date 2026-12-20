@@ -1,9 +1,11 @@
 #include "ZenRender/Scene/Math.h"
 #include "AssetLib/SceneAssembly.h"
+#include "AssetLib/WorldStream.h"
+#include "AssetLib/SceneGeometryPages.h"
 #include "AssetLib/ProcessedSceneAdapter.h"
 #include "AssetLib/ProcessedSceneIO.h"
-#include "AssetLib/AssetPaths.h"
 #include "ZenAsset/Reader/Assembly.h"
+#include "ZenFoundation/Templates/HashMap.h"
 #include <algorithm>
 
 namespace zen::asset
@@ -19,11 +21,13 @@ struct ModelOffsets
 struct AssemblyModelResources
 {
     SharedPtr<const SceneAsset, MultiThreadCounter> asset;
+    std::shared_ptr<const zenasset::Package>        package;
     HeapVector<SceneImportDiagnostic>               diagnostics;
     HeapVector<uint32_t>                            slots;
     uint32_t                                        vertex{0};
-    uint32_t                                        index{0};
-    bool                                            ready{false};
+
+    uint32_t index{0};
+    bool     ready{false};
 };
 
 struct LargerModelGeometry
@@ -527,18 +531,113 @@ void ComposeModel(SceneAsset&                        target,
     staged = AssemblyModelResources{};
 }
 
-zenasset::Status ReadModel(const std::string&               path,
-                           const zenasset::AssemblyModel&   model,
-                           const zenasset::SceneReadLimits& limits,
-                           const zenasset::Cancellation&    cancellation,
-                           zenasset::SceneReadResult&       result)
+bool CompatibleCookedImage(const zenasset::ResourceRecord& leftRecord,
+                           const ImagePixels&              leftPixels,
+                           const zenasset::ResourceRecord& rightRecord,
+                           const ImagePixels&              rightPixels)
 {
-    const zenasset::PackageResult package = zenasset::OpenPackage(path, limits.package, &cancellation);
-    zenasset::Status              status  = package.status;
-    if (status.Succeeded() && package.package->Identity() != model.identity)
+    return leftRecord.version == rightRecord.version && leftRecord.encoding == rightRecord.encoding
+        && leftRecord.codec == rightRecord.codec && leftRecord.storedBytes == rightRecord.storedBytes
+        && leftRecord.decodedBytes == rightRecord.decodedBytes && leftPixels.format == rightPixels.format
+        && leftPixels.width == rightPixels.width && leftPixels.height == rightPixels.height
+        && leftPixels.arrayLayers == rightPixels.arrayLayers && leftPixels.mips.size() == rightPixels.mips.size();
+}
+
+zenasset::Status MatchCookedImage(CookedImageCache&                               cache,
+                                  const std::shared_ptr<const zenasset::Package>& package,
+                                  const zenasset::ResourceRecord&                 record,
+                                  SceneAsset&                                     target,
+                                  size_t                                          index,
+                                  const zenasset::Cancellation&                   cancellation)
+{
+    zenasset::Status   status;
+    ImageAsset&        image = target.images[index];
+    CachedCookedImage& entry = cache.images[record.checksum];
+    if (!entry.record)
     {
-        status = {zenasset::StatusCode::InvalidData, "Assembly model identity changed before reading"};
+        entry = {package, &record, image.pixels};
     }
+    else
+    {
+        if (CompatibleCookedImage(*entry.record, *entry.pixels, record, *image.pixels))
+        {
+            if (entry.package->SharesImagePart(entry.record->id, *package, record.id))
+            {
+                image.pixels = entry.pixels;
+            }
+            else if (record.codec != zenasset::TransportCodec::MipRanges && record.storedBytes <= cache.maxCompareBytes)
+            {
+                // A checksum collision merely misses sharing. Propagate any actual I/O failure.
+                const zenasset::ResourceData incoming = package->ReadStored(record.id, cache.maxCompareBytes, &cancellation);
+                status                                = incoming.status;
+                if (status.Succeeded())
+                {
+                    const zenasset::ResourceData original =
+                        entry.package->ReadStored(entry.record->id, cache.maxCompareBytes, &cancellation);
+                    status = original.status;
+                    if (status.Succeeded() && incoming.bytes == original.bytes)
+                    {
+                        image.pixels = entry.pixels;
+                    }
+                }
+            }
+        }
+    }
+    return status;
+}
+
+} // namespace
+
+// Only replace the immutable pixel owner. Material IDs, labels, sampler state and
+// color interpretations stay on their original views. TextureManager separates
+// generated chains by format and can share compatible authored view formats.
+zenasset::Status ShareCookedImages(CookedImageCache&                               cache,
+                                   const std::shared_ptr<const zenasset::Package>& package,
+                                   SceneAsset&                                     target,
+                                   size_t                                          firstImage,
+                                   const zenasset::Cancellation&                   cancellation)
+{
+    zenasset::Status status;
+    size_t           index = firstImage;
+    // The scene reader validated dense, ordered IDs. Optional entries do not own slots.
+    for (const zenasset::ResourceRecord& record : package->Resources())
+    {
+        if (cancellation.IsCancelled())
+        {
+            status = {zenasset::StatusCode::Cancelled, "Assembly image matching cancelled"};
+        }
+        if (!status.Succeeded() || index == target.images.size())
+        {
+            break;
+        }
+        if (record.type == zenasset::ResourceType::Image && record.flags == zenasset::RequiredResource)
+        {
+            ImageAsset& image = target.images[index];
+            if (image.pixels && image.pixels->payloadSource && record.storedBytes > 0)
+            {
+                status = MatchCookedImage(cache, package, record, target, index, cancellation);
+            }
+            ++index;
+        }
+    }
+    return status;
+}
+
+bool SameModelSummary(const zenasset::AssemblyModel& a, const zenasset::AssemblyModel& b)
+{
+    return a.counts == b.counts && a.texCoordSets == b.texCoordSets && a.hasBounds == b.hasBounds && a.bounds == b.bounds;
+}
+
+zenasset::Status ReadAssemblyModel(const std::string&                        path,
+                                   const zenasset::AssemblyModel&            model,
+                                   const zenasset::SceneReadLimits&          limits,
+                                   const zenasset::Cancellation&             cancellation,
+                                   zenasset::SceneReadResult&                result,
+                                   std::shared_ptr<const zenasset::Package>& packageOut)
+{
+    packageOut.reset();
+    const zenasset::PackageResult package = zenasset::OpenAssemblyModel(path, model, limits.package, &cancellation);
+    zenasset::Status              status  = package.status;
     if (status.Succeeded())
     {
         result = zenasset::ReadSceneDeferredImages(package.package, limits, &cancellation);
@@ -547,22 +646,98 @@ zenasset::Status ReadModel(const std::string&               path,
     if (status.Succeeded())
     {
         zenasset::AssemblyModel summary;
-        status = zenasset::SummarizeAssemblyModel(*result.scene, summary, limits.maxAllocationBytes, &cancellation);
-        if (status.Succeeded()
-            && (summary.counts != model.counts || summary.texCoordSets != model.texCoordSets
-                || summary.hasBounds != model.hasBounds || summary.bounds != model.bounds))
+        status = zenasset::SummarizeAssemblyModel(*result.scene, summary, limits.maxAllocationBytes - result.retainedBytes,
+                                                  &cancellation);
+        if (status.Succeeded() && !SameModelSummary(summary, model))
         {
             status = {zenasset::StatusCode::InvalidData, "Decoded model disagrees with assembly metadata"};
         }
     }
+    if (status.Succeeded())
+    {
+        packageOut = package.package;
+    }
     return status;
+}
+
+namespace
+{
+// Translate just the selected manifests. Payloads have already been checked
+// and pinned by the worker. Model keys keep resource order deterministic.
+zenasset::AssemblyReadResult WorldManifest(const WorldStream& world, HeapVector<const ResidentModel*>& resources)
+{
+    zenasset::AssemblyReadResult             result;
+    const WorldSnapshot&                     snapshot = world.Active();
+    const zenasset::WorldIndex&              index    = *world.Directory();
+    const glm::dvec3                         origin   = WorldOrigin(index);
+    std::shared_ptr<zenasset::SceneAssembly> merged   = std::make_shared<zenasset::SceneAssembly>();
+    merged->name                                      = index.name;
+    HeapVector<uint32_t> models;
+    for (const WorldActivation& selected : snapshot.selection)
+    {
+        if ((selected.uses & WorldRender) == 0)
+        {
+            continue;
+        }
+        const zenasset::WorldCell&     cell     = index.cells[selected.cell];
+        const zenasset::SceneAssembly& local    = *snapshot.cells.find(selected.cell)->second.assembly;
+        const glm::dvec3               relative = RelativeCellOrigin(index, cell, origin);
+        for (const zenasset::AssemblyInstance& instance : local.instances)
+        {
+            zenasset::AssemblyInstance& placement = merged->instances.emplace_back(instance);
+            if (!RelativePlacement(instance.transform, relative, placement.transform))
+            {
+                result.status = {zenasset::StatusCode::InvalidData, "World placement exceeds the render frame"};
+                break;
+            }
+        }
+        if (!result.status.Succeeded())
+        {
+            break;
+        }
+        if (!local.camera.instance.empty())
+        {
+            merged->camera = local.camera;
+        }
+        if (!local.environment.instance.empty())
+        {
+            merged->environment = local.environment;
+        }
+        for (uint32_t ordinal : cell.models)
+        {
+            models.push_back(ordinal);
+        }
+    }
+    if (result.status.Succeeded() && !models.empty())
+    {
+        std::sort(models.begin(), models.end());
+        const auto end = std::unique(models.begin(), models.end());
+        for (auto it = models.begin(); it != end; ++it)
+        {
+            const ResidentModel& model = snapshot.models.find(*it)->second;
+            resources.push_back(&model);
+            merged->models.push_back(*model.definition);
+        }
+        result.status = zenasset::FinalizeAssembly(*merged);
+        if (result.status.Succeeded())
+        {
+            result.assembly = std::move(merged);
+        }
+    }
+    else if (result.status.Succeeded())
+    {
+        result.status = {zenasset::StatusCode::SourceUnavailable, "No world geometry within the initial view radius"};
+    }
+    return result;
 }
 } // namespace
 
 SceneImportResult ReadSceneAssemblyAsset(const std::string&                         path,
                                          const SceneAssetReadLimits&                limits,
                                          SceneImportControl*                        control,
-                                         SharedPtr<SceneAsset, MultiThreadCounter>* runtimeOwner)
+                                         SharedPtr<SceneAsset, MultiThreadCounter>* runtimeOwner,
+                                         SceneGeometryPages*                        geometryPages,
+                                         WorldStream*                               world)
 {
     SceneImportResult result;
     if (runtimeOwner != nullptr)
@@ -576,10 +751,13 @@ SceneImportResult ReadSceneAssemblyAsset(const std::string&                     
     {
         control->SetStage(SceneImportStage::Reading);
     }
-    const zenasset::AssemblyReadResult        loaded = zenasset::ReadAssembly(path, readLimits, &cancellation);
+    CookedImageCache                   imageCache;
+    HeapVector<const ResidentModel*>   worldModels;
+    const zenasset::AssemblyReadResult loaded =
+        world ? WorldManifest(*world, worldModels) : zenasset::ReadAssembly(path, readLimits, &cancellation);
     zenasset::Status                          status = loaded.status;
     SharedPtr<SceneAsset, MultiThreadCounter> combined;
-    if (status.Succeeded())
+    if (status.Succeeded() && !world)
     {
         status = zenasset::VerifyAssemblyDependencies(path, *loaded.assembly, readLimits.package, &cancellation);
     }
@@ -599,7 +777,6 @@ SceneImportResult ReadSceneAssemblyAsset(const std::string&                     
     {
         const zenasset::SceneAssembly& assembly = *loaded.assembly;
         combined->roots.resize(assembly.instances.size());
-        const std::filesystem::path        directory = std::filesystem::u8path(path).parent_path();
         HeapVector<AssemblyModelResources> resources(assembly.models.size());
         HeapVector<uint32_t>               readOrder;
         for (uint32_t index = 0; index < assembly.models.size(); ++index)
@@ -619,7 +796,8 @@ SceneImportResult ReadSceneAssemblyAsset(const std::string&                     
         {
             std::stable_sort(readOrder.begin(), readOrder.end(), LargerModelGeometry{assembly});
         }
-        uint32_t composed = 0;
+        imageCache.maxCompareBytes = std::min<uint64_t>(32ull << 20, readLimits.maxAllocationBytes / 16);
+        uint32_t composed          = 0;
         for (uint32_t modelIndex : readOrder)
         {
             const zenasset::AssemblyModel& model  = assembly.models[modelIndex];
@@ -627,8 +805,15 @@ SceneImportResult ReadSceneAssemblyAsset(const std::string&                     
             if (status.Succeeded())
             {
                 zenasset::SceneReadResult native;
-                status = ReadModel(PathToUtf8(directory / std::filesystem::u8path(model.path)), model, readLimits, cancellation,
-                                   native);
+                if (world)
+                {
+                    native.scene   = worldModels[modelIndex]->scene;
+                    staged.package = worldModels[modelIndex]->package;
+                }
+                else
+                {
+                    status = ReadAssemblyModel(path, model, readLimits, cancellation, native, staged.package);
+                }
                 if (status.Succeeded())
                 {
                     AppendModelDiagnostics(staged.diagnostics, native.metadata, model.key);
@@ -661,7 +846,23 @@ SceneImportResult ReadSceneAssemblyAsset(const std::string&                     
             // ahead of their turn are retained only until then.
             while (status.Succeeded() && composed < resources.size() && resources[composed].ready)
             {
+                const size_t                                   firstImage = combined->images.size();
+                const std::shared_ptr<const zenasset::Package> package    = std::move(resources[composed].package);
+                if (geometryPages && package && resources[composed].asset)
+                {
+                    status = geometryPages->AddModel(
+                        assembly.models[composed].path, package->Identity(), *resources[composed].asset, readLimits,
+                        cancellation, static_cast<uint32_t>(combined->meshes.size()), &resources[composed].slots);
+                }
+                if (!status.Succeeded())
+                {
+                    break;
+                }
                 ComposeModel(*combined, resources[composed], assembly, composed, modelDiagnostics);
+                if (package && firstImage < combined->images.size())
+                {
+                    status = ShareCookedImages(imageCache, package, *combined, firstImage, cancellation);
+                }
                 ++composed;
                 if (Cancelled(control))
                 {
@@ -684,6 +885,10 @@ SceneImportResult ReadSceneAssemblyAsset(const std::string&                     
     {
         status = {zenasset::StatusCode::InvalidData, "Invalid composed scene: " + failure};
     }
+    if (status.Succeeded() && world && !world->StoreStartupImages(std::move(imageCache)))
+    {
+        status = {zenasset::StatusCode::InvalidArgument, "World startup images require a primed, idle directory"};
+    }
     if (status.Succeeded())
     {
         result.asset = combined;
@@ -698,7 +903,7 @@ SceneImportResult ReadSceneAssemblyAsset(const std::string&                     
     {
         SetSceneImportFailure(result, AdaptProcessedStatus(status.code), path, status.message);
     }
-    result.format          = "zenscene";
+    result.format          = world ? "zenworld" : "zenscene";
     result.importerVersion = zenasset::PackageSchemaVersion;
     return result;
 }

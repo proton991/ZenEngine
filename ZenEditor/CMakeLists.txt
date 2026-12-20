@@ -42,7 +42,7 @@ endif ()
 target_compile_definitions(ZenEditorServices PRIVATE ZEN_ASSET_COMPILER_PATH="$<TARGET_FILE:ZenAsset::Compiler>")
 add_dependencies(ZenEditorServices ZenAsset::Compiler)
 target_include_directories(ZenEditorServices PUBLIC Services/Include)
-target_link_libraries(ZenEditorServices PUBLIC ZenEditorRender ZenAppRuntime)
+target_link_libraries(ZenEditorServices PUBLIC ZenEditorRender ZenAppRuntime PRIVATE ZenAsset::Processor)
 
 # Native title-bar and system menu behavior; no UI toolkit types.
 add_library(ZenEditorPlatform STATIC Platform/Source/EditorWindowChrome.cpp)

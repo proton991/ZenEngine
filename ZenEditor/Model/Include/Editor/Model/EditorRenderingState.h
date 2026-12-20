@@ -36,12 +36,12 @@ public:
 
     void CommitEnvironmentTexture(const std::string& path);
 
-    // Replaces the scene's lights and its environment lighting state (off when imported lights replace it).
+    // Publishes the new scene's lights and appearance while retaining pending GI edits.
     void ChangeScene(const std::string&                    path,
                      Vec3                                  center,
                      float                                 scale,
                      const HeapVector<rc::RenderingLight>& lights,
-                     bool                                  environmentLighting);
+                     const rc::SceneAppearance&            appearance);
 
     const rc::RenderingSettings& GetDraft() const
     {

@@ -3,6 +3,7 @@
 #include "AssetLib/Types.h"
 #include "ZenFoundation/Templates/HeapVector.h"
 #include "ZenFoundation/Utils/SharedPtr.h"
+#include <atomic>
 #include <string>
 
 namespace zen::asset
@@ -59,11 +60,53 @@ struct ImagePixels
     SharedPtr<const ImagePayloadSource, MultiThreadCounter> payloadSource;
 };
 
+struct ImagePayloadCost
+{
+    uint64_t storedBytes{0};
+    uint64_t canonicalBytes{0};
+    bool     indexed{false};
+};
+
+// Whole-image reads use zero for both fields. A nonempty range is absolute,
+// includes every layer and requires indexed storage. maxBytes bounds the
+// decode workspace and simultaneous native/engine payloads during conversion.
+// The optional cancellation flag is borrowed for this synchronous call only.
+struct ImageReadRequest
+{
+    uint32_t                 firstLevel{0};
+    uint32_t                 levelCount{0};
+    uint64_t                 maxBytes{UINT64_MAX};
+    const std::atomic<bool>* cancelled{nullptr};
+};
+
+// Successful reads report transport bytes, including any shared tail, and
+// the exact bytes of pixel data returned to the caller.
+struct ImageReadResult
+{
+    SharedPtr<const ImagePixels, MultiThreadCounter> pixels;
+    uint64_t                                         storedBytesRead{0};
+    uint64_t                                         decodedBytes{0};
+    std::string                                      error;
+};
+
 class ImagePayloadSource
 {
 public:
     virtual ~ImagePayloadSource()                                                                         = default;
     virtual bool Read(SharedPtr<const ImagePixels, MultiThreadCounter>& pixels, std::string& error) const = 0;
+
+    virtual bool GetCost(ImagePayloadCost& cost) const
+    {
+        cost = {};
+        return false;
+    }
+
+    virtual ImageReadResult ReadLevels(const ImageReadRequest&) const
+    {
+        ImageReadResult result;
+        result.error = "Image source does not support ranged or bounded reads";
+        return result;
+    }
 };
 
 bool ResolveImagePixels(const SharedPtr<const ImagePixels, MultiThreadCounter>& pixels,

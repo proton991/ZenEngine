@@ -20,6 +20,7 @@ constexpr const char* kSignature       = "ZenEditorPreferences3";
 constexpr const char* kSceneControlsOption   = "scene.controls_hint";
 
 constexpr const char* kCameraMoveSpeedOption = "camera.move_speed";
+constexpr const char* kAutomaticSpeedOption  = "camera.automatic_speed";
 
 // Versions 1 and 2 stored visibility as a bitmask in this panel order.
 constexpr const char* kLegacyPanels[] = {"Hierarchy", "SceneViewport", "Inspector", "RenderSettings", "Assets", "Output"};
@@ -43,6 +44,7 @@ bool LoadCurrent(const std::filesystem::path& file, EditorPreferences& preferenc
     bool valid = std::getline(input, signature) && signature == kSignature;
 
     EditorPreferences loaded;
+    bool              hasSpeedMode = false;
 
     HeapVector<std::string> recent;
 
@@ -84,6 +86,11 @@ bool LoadCurrent(const std::filesystem::path& file, EditorPreferences& preferenc
             {
                 loaded.showSceneControls = enabled != 0;
             }
+            else if (value == kAutomaticSpeedOption)
+            {
+                hasSpeedMode                = true;
+                loaded.automaticCameraSpeed = enabled != 0;
+            }
         }
         else if (key == "number" && value == kCameraMoveSpeedOption)
         {
@@ -101,6 +108,11 @@ bool LoadCurrent(const std::filesystem::path& file, EditorPreferences& preferenc
 
     if (valid)
     {
+        // Older editors saved a speed even if the user never adjusted it.
+        if (!hasSpeedMode)
+        {
+            loaded.automaticCameraSpeed = loaded.cameraMoveSpeed == kDefaultEditorCameraMoveSpeed;
+        }
         loaded.recentFiles.Set(recent);
 
         preferences = std::move(loaded);
@@ -280,6 +292,7 @@ bool SaveEditorPreferences(const std::filesystem::path& directory, const EditorP
         output << "option " << std::quoted(std::string(kSceneControlsOption)) << ' ' << (preferences.showSceneControls ? 1 : 0)
                << '\n';
 
+        output << "option " << std::quoted(kAutomaticSpeedOption) << ' ' << preferences.automaticCameraSpeed << '\n';
         output << "number " << std::quoted(std::string(kCameraMoveSpeedOption)) << ' '
                << std::setprecision(std::numeric_limits<float>::max_digits10)
                << ClampEditorCameraMoveSpeed(preferences.cameraMoveSpeed) << '\n';

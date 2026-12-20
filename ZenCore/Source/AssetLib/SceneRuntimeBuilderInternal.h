@@ -3,6 +3,8 @@
 
 namespace zen::asset
 {
+void ResolveMaterialSamplers(sg::Material& material);
+
 // BuildSceneRuntime without re-validating: for assets that ImportScene or the
 // internal reader returned, which have already passed ValidateSceneAsset.
 SceneLoadResult BuildValidatedSceneRuntime(const SharedPtr<const SceneAsset, MultiThreadCounter>& asset,

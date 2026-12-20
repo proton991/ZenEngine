@@ -5,6 +5,8 @@ cbuffer Frame : register(b0)
     float4 viewDepth;
     float3 hitParams;
     float metersPerUnit;
+    float2 motionBias;
+    float2 padding;
 };
 Texture2D<float4> position : register(t1);
 Texture2D<float2> motion : register(t2);
@@ -15,6 +17,8 @@ Texture2D<float4> bounce : register(t6);
 #ifdef SPECULAR
 Texture2D<float4> specular : register(t7);
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> outSpecular : register(u8);
+[[vk::image_format("unknown")]] RWTexture2D<float> outSpecularConfidence : register(u15);
+[[vk::image_format("unknown")]] RWTexture2D<float> outDiffuseConfidence : register(u16);
 #endif
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> outDiffuse : register(u9);
 RWTexture2D<float> outDepth : register(u10);
@@ -67,7 +71,8 @@ void main(uint2 p : SV_DispatchThreadID)
     outNormal[p] = NRD_FrontEnd_PackNormalAndRoughness(n, roughness, float(s.a <= 0));
     outDepth[p] = z;
     // Do not expose the receiver's motion texture as NRD's read/write IN_MV.
-    outMotion[p] = float4(pos.w > 0 ? motion[p] * 0.5 : float2(2, 2), 0, 0);
+    float2 uvMotion = pos.w > 0 ? motion[p] * 0.5 : float2(2, 2);
+    outMotion[p] = float4(uvMotion, 0, 0);
     outDiffuse[p] = Pack(s.rgb + b.rgb, b.a, z, 1);
 #ifdef SPECULAR
 #ifdef SEPARATE_SPECULAR_GUIDE
@@ -80,5 +85,31 @@ void main(uint2 p : SV_DispatchThreadID)
     outSpecularNormal[p] = NRD_FrontEnd_PackNormalAndRoughness(n, roughness, float(coated));
 #endif
     outSpecular[p] = Pack(r.rgb, r.a, z, roughness);
+    if (all(p == 0))
+        outDiffuseConfidence[uint2(0, 0)] = 1;
+
+    // NRD samples confidence at previous-frame coordinates. Invert the
+    // de-jittered surface flow locally to estimate the swept normal there.
+    float confidence = 1;
+    int2 offset = int2(round((uvMotion + motionBias) * float2(width, height)));
+    int2 q = int2(p) - offset;
+    if (r.w > 0 && r.w < 65504 && pos.w > 0 && any(offset != 0) && all(q >= 0) && all(q < int2(width, height)))
+    {
+        float3 other = DecodeNormal(normal[q]);
+#ifdef SEPARATE_SPECULAR_GUIDE
+        float4 adjacent = material[q];
+        if (GBufferHasCoat(adjacent))
+            other = DecodeNormal(GBufferCoatOct(adjacent));
+#endif
+        // The GGX slope scale is roughness squared. A sweep across many
+        // lobe widths makes the previous reflected radiance unreliable.
+        // Scale the sweep by the receiver's fraction of the full path so
+        // distant reflections retain more of their history.
+        float3 delta = (n - other) * (z / (z + r.w * metersPerUnit));
+        float alpha = roughness * roughness;
+        float width2 = max(alpha * alpha, 1e-12);
+        confidence = width2 / (width2 + dot(delta, delta));
+    }
+    outSpecularConfidence[p] = confidence;
 #endif
 }

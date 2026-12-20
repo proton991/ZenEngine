@@ -2,6 +2,7 @@
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/RenderScene.h"
 #include "ZenRender/Features/Shared/MaterialSampling.h"
+#include "Graphics/RenderCore/WorldStreaming.h"
 #include "ZenRender/Features/GI/VoxelResourcePlanning.h"
 #include "ZenFoundation/Templates/FlatHashMap.h"
 #include <algorithm>
@@ -82,7 +83,7 @@ bool ValidateMaterialAtlasBinding(const sg::TextureTransformData& transform, int
 uint32_t RenderScene::GetInstanceMask(uint32_t instance) const
 {
     return instance < m_instanceClasses.size() && instance < m_authoredVisibility.size() && m_instanceEnabled[instance] != 0
-                && m_authoredVisibility[instance] != 0
+                && m_authoredVisibility[instance] != 0 && (m_worldVisibility.empty() || m_worldVisibility[instance] != 0)
              ? m_instanceClasses[instance]
              : 0;
 }
@@ -468,19 +469,21 @@ bool RenderScene::SetInstanceClass(uint32_t instance, uint32_t objectClass)
     return valid;
 }
 
+void RenderScene::MarkVisibilityDirty(uint32_t instance)
+{
+    m_dirtyClasses                   |= m_instanceClasses[instance];
+    m_dirtyShadowInstances[instance]  = ShadowVisibilityDirty;
+    m_triangleRecordsDirty            = true;
+}
+
 bool RenderScene::SetInstanceEnabled(uint32_t instance, bool enabled)
 {
     const bool valid = instance < m_instanceClasses.size();
 
     if (valid && (m_instanceEnabled[instance] != 0) != enabled)
     {
-        m_dirtyClasses                   |= m_instanceClasses[instance];
-
-        m_instanceEnabled[instance]       = enabled ? 1 : 0;
-
-        m_dirtyShadowInstances[instance]  = ShadowVisibilityDirty;
-
-        m_triangleRecordsDirty            = true;
+        m_instanceEnabled[instance] = enabled ? 1 : 0;
+        MarkVisibilityDirty(instance);
     }
 
     return valid;
@@ -491,13 +494,12 @@ float RenderScene::GetInstanceOrientation(uint32_t instance) const
     return m_nodesData[instance].surfaceScale.w;
 }
 
-bool RenderScene::SetInstanceTransform(uint32_t instance, const Mat4& worldTransform)
+bool RenderScene::ValidateInstanceTransform(const Mat4& worldTransform, Mat4& normalMatrix)
 {
     const float determinant = glm::determinant(worldTransform);
 
-    bool valid              = instance < m_nodesData.size() && instance < m_instanceClasses.size() && worldTransform[0][3] == 0
-                           && worldTransform[1][3] == 0 && worldTransform[2][3] == 0 && worldTransform[3][3] == 1
-                           && std::isfinite(determinant) && determinant != 0;
+    bool valid              = worldTransform[0][3] == 0 && worldTransform[1][3] == 0 && worldTransform[2][3] == 0
+                           && worldTransform[3][3] == 1 && std::isfinite(determinant) && determinant != 0;
 
     for (uint32_t column = 0; column < 4; ++column)
     {
@@ -506,8 +508,6 @@ bool RenderScene::SetInstanceTransform(uint32_t instance, const Mat4& worldTrans
             valid = valid && std::isfinite(worldTransform[column][row]);
         }
     }
-
-    Mat4 normalMatrix(1);
 
     if (valid)
     {
@@ -522,6 +522,24 @@ bool RenderScene::SetInstanceTransform(uint32_t instance, const Mat4& worldTrans
         }
     }
 
+    return valid;
+}
+
+bool RenderScene::SetInstanceTransform(uint32_t instance, const Mat4& worldTransform)
+{
+    const bool valid = SetRenderTransform(instance, worldTransform);
+    if (valid && m_worldStreaming)
+    {
+        m_worldStreaming->RecordPosition(instance, Vec3(worldTransform[3]));
+    }
+    return valid;
+}
+
+bool RenderScene::SetRenderTransform(uint32_t instance, const Mat4& worldTransform)
+{
+    Mat4       normalMatrix(1);
+    const bool valid = instance < m_nodesData.size() && instance < m_instanceClasses.size()
+                    && ValidateInstanceTransform(worldTransform, normalMatrix);
     if (valid && m_nodesData[instance].modelMatrix != worldTransform)
     {
         m_nodesData[instance]            = {worldTransform, normalMatrix};
@@ -548,7 +566,8 @@ bool RenderScene::SetInstanceTransform(uint32_t instance, const Mat4& worldTrans
 
 bool RenderScene::UpdateVertices(uint32_t first, VectorView<const asset::Vertex> vertices)
 {
-    bool valid = first <= m_vertices.size() && vertices.size() <= m_vertices.size() - first
+    // Immutable page ranges cannot be edited through the deformation ring.
+    bool valid = m_meshRevisions.empty() && first <= m_vertices.size() && vertices.size() <= m_vertices.size() - first
               && (vertices.empty() || vertices.data() != nullptr);
 
     for (size_t index = 0; valid && index < vertices.size(); ++index)
@@ -798,10 +817,10 @@ bool RenderScene::SetVoxelBounds(const sg::AABB& bounds)
     return valid;
 }
 
-void RenderScene::BuildMeshVertexIndices()
+void RenderScene::BuildMeshVertexIndices(const sg::Scene& source, uint32_t firstVertex)
 {
-    HeapVector<uint32_t> visited(m_vertices.size(), UINT32_MAX);
-    for (const sg::Node* node : m_pScene->GetRenderableNodes())
+    HeapVector<uint32_t> visited(m_vertices.size() - firstVertex, UINT32_MAX);
+    for (const sg::Node* node : source.GetRenderableNodes())
     {
         const sg::Mesh* mesh = node->GetComponent<sg::Mesh>();
         if (m_meshVertexIndices.find(mesh) == m_meshVertexIndices.end())
@@ -813,9 +832,9 @@ void RenderScene::BuildMeshVertexIndices()
                 for (uint32_t i = 0; i < primitive->GetIndexCount(); ++i)
                 {
                     const uint32_t vertex = m_indices[primitive->GetFirstIndex() + i];
-                    if (visited[vertex] != meshIndex)
+                    if (visited[vertex - firstVertex] != meshIndex)
                     {
-                        visited[vertex] = meshIndex;
+                        visited[vertex - firstVertex] = meshIndex;
                         vertices.push_back(vertex);
                     }
                 }
@@ -828,11 +847,11 @@ bool RenderScene::ComputeGeometryBounds(sg::AABB&                 bounds,
                                         HeapVector<ShadowCaster>& shadowCasters,
                                         SubMeshWorldBounds&       subMeshBounds)
 {
-    bool valid     = true;
+    bool valid    = true;
 
-    bounds                          = m_voxelBounds;
+    bounds        = m_voxelBounds;
 
-    shadowCasters                   = m_shadowCasters;
+    shadowCasters = m_shadowCasters;
     shadowCasters.resize(m_nodesData.size());
     subMeshBounds.ranges = HeapVector<glm::uvec2>(m_nodesData.size(), glm::uvec2(0));
     subMeshBounds.bounds.reserve(m_subMeshWorldBounds.bounds.size());
@@ -850,10 +869,21 @@ bool RenderScene::ComputeGeometryBounds(sg::AABB&                 bounds,
         const uint32_t mask     = GetInstanceMask(instance);
 
         ShadowCaster& caster    = shadowCasters[instance];
-        caster.bounds           = sg::AABB();
-        bool visibilityChanged  = (m_dirtyShadowInstances[instance] & ShadowVisibilityDirty) != 0;
+        const bool    unchanged = instance < m_shadowCasters.size() && !m_verticesDirty && !m_dirtyShadowInstances[instance]
+                               && IsFiniteBounds(caster.bounds)
+                               && glm::all(glm::lessThanEqual(caster.bounds.GetMin(), caster.bounds.GetMax()));
+        if (!unchanged)
+        {
+            caster.bounds = sg::AABB();
+        }
+        bool visibilityChanged = (m_dirtyShadowInstances[instance] & ShadowVisibilityDirty) != 0;
 
-        if (mask != 0)
+        if (mask && unchanged)
+        {
+            bounds.SetMin(caster.bounds.GetMin());
+            bounds.SetMax(caster.bounds.GetMax());
+        }
+        else if (mask != 0)
         {
             const HashMap<const sg::Mesh*, HeapVector<uint32_t>>::const_iterator vertices =
                 m_meshVertexIndices.find(node->GetComponent<sg::Mesh>());
@@ -881,19 +911,6 @@ bool RenderScene::ComputeGeometryBounds(sg::AABB&                 bounds,
             }
         }
 
-        if (instance < m_shadowCasters.size())
-        {
-            visibilityChanged |= caster.bounds != m_shadowCasters[instance].bounds;
-            if (visibilityChanged)
-            {
-                ++caster.rayVisibilityRevision;
-            }
-            if (visibilityChanged || m_dirtyShadowInstances[instance] != 0)
-            {
-                ++caster.revision;
-            }
-        }
-
         const HeapVector<sg::SubMesh*>& subMeshes = node->GetComponent<sg::Mesh>()->GetSubMeshes();
         subMeshBounds.ranges[instance] =
             glm::uvec2(static_cast<uint32_t>(subMeshBounds.bounds.size()), static_cast<uint32_t>(subMeshes.size()));
@@ -907,9 +924,28 @@ bool RenderScene::ComputeGeometryBounds(sg::AABB&                 bounds,
                 if (IsFiniteBounds(worldBounds))
                 {
                     primitiveBounds = worldBounds;
+                    if (!m_meshRevisions.empty())
+                    {
+                        caster.bounds.SetMin(worldBounds.GetMin());
+                        caster.bounds.SetMax(worldBounds.GetMax());
+                        bounds.SetMin(worldBounds.GetMin());
+                        bounds.SetMax(worldBounds.GetMax());
+                    }
                 }
             }
             subMeshBounds.bounds.push_back(primitiveBounds);
+        }
+        if (instance < m_shadowCasters.size())
+        {
+            visibilityChanged |= caster.bounds != m_shadowCasters[instance].bounds;
+            if (visibilityChanged)
+            {
+                ++caster.rayVisibilityRevision;
+            }
+            if (visibilityChanged || m_dirtyShadowInstances[instance] != 0)
+            {
+                ++caster.revision;
+            }
         }
     }
 
@@ -925,6 +961,11 @@ bool RenderScene::ComputeGeometryBounds(sg::AABB&                 bounds,
     }
 
     return valid;
+}
+
+RHIBuffer* RenderScene::GetIndexBuffer() const
+{
+    return m_indexBuffers.GetBuffer();
 }
 
 RHIBuffer* RenderScene::GetVertexBuffer() const
@@ -965,12 +1006,13 @@ RHIBuffer* RenderScene::GetMaterialsDataSSBO() const
 
 uint64_t RenderScene::GetVertexGeneration() const
 {
-    return m_vertexBuffers.GetGeneration();
+    return m_meshRevisions.empty() ? m_vertexBuffers.GetGeneration() : m_pageGeneration;
 }
 
 bool RenderScene::HasVertexGeneration(const RHIBuffer* buffer, uint64_t generation) const
 {
-    return m_vertexBuffers.ContainsGeneration(buffer, generation);
+    return m_meshRevisions.empty() ? m_vertexBuffers.ContainsGeneration(buffer, generation)
+                                   : buffer != nullptr && buffer == GetVertexBuffer() && generation == m_pageGeneration;
 }
 
 void RenderScene::MarkVertexChanges(VectorView<const asset::Vertex> vertices, uint32_t first)
@@ -1023,8 +1065,13 @@ bool RenderScene::RefreshUVCoordinates()
 
 bool RenderScene::CommitGeometryUpdates()
 {
+    return CommitGeometryUpdates(false);
+}
+
+bool RenderScene::CommitGeometryUpdates(bool pagesOnly)
+{
     bool valid = m_geometryReady && !m_pRenderDevice->AreSubmissionsBlocked();
-    if (valid && (m_transparencyDirty || m_materialsDirty || m_verticesDirty || m_triangleRecordsDirty))
+    if (valid && !pagesOnly && (m_transparencyDirty || m_materialsDirty || m_verticesDirty || m_triangleRecordsDirty))
     {
         RefreshTransparency();
     }
@@ -1037,51 +1084,54 @@ bool RenderScene::CommitGeometryUpdates()
         sg::AABB                          bounds;
         HeapVector<ShadowCaster>          shadowCasters;
         SubMeshWorldBounds                subMeshBounds;
-        valid = (!m_verticesDirty || RefreshUVCoordinates()) && ComputeGeometryBounds(bounds, shadowCasters, subMeshBounds);
+        // Streamed opaque detail changes neither transforms nor authored
+        // contact relationships. Keep the conservative bounds and decal
+        // classification established at the last actual scene edit.
+        valid = pagesOnly
+             || ((!m_verticesDirty || RefreshUVCoordinates()) && ComputeGeometryBounds(bounds, shadowCasters, subMeshBounds));
         HeapVector<glm::uvec2> decals;
         bool                   hasBlendCandidates = m_hasBlendCandidates;
         bool                   decalsChanged      = false;
-        if (valid && (m_restingDecalsDirty || (m_hasBlendCandidates && (m_dirtyClasses != 0 || m_verticesDirty))))
+        if (valid && !pagesOnly && (m_restingDecalsDirty || (m_hasBlendCandidates && (m_dirtyClasses != 0 || m_verticesDirty))))
         {
             hasBlendCandidates = FindRestingDecals(subMeshBounds, decals);
             decalsChanged      = !std::equal(decals.begin(), decals.end(), m_restingDecals.begin(), m_restingDecals.end());
         }
-        const bool                   rebuildRecords  = m_triangleRecordsDirty || decalsChanged;
-        const bool                   geometryChanged = m_dirtyClasses != 0 || m_verticesDirty || rebuildRecords;
-        const HeapVector<glm::uvec4> triangles =
-            valid && rebuildRecords ? BuildTriangleRecords(ranges, materialTriangles, decalsChanged ? decals : m_restingDecals)
-                                    : HeapVector<glm::uvec4>();
-        const uint32_t triangleCount = rebuildRecords ? static_cast<uint32_t>(triangles.size()) : m_voxelTriangleCount;
-        valid                        = valid
-                                    && ValidateGIStorageBuffer(std::max(m_nodesData.size(), size_t(1)), sizeof(sg::NodeData), gpu, nodeBytes)
-                                           == GIResourceStatus::eSuccess
-                                    && ValidateGIStorageBuffer(triangleCount, sizeof(glm::uvec4), gpu, triangleBytes) == GIResourceStatus::eSuccess
-                                    && ValidateGIStorageBuffer(std::max(m_vertices.size(), size_t(1)), sizeof(asset::Vertex), gpu, vertexBytes)
-                                           == GIResourceStatus::eSuccess
-                                    && ValidateGIStorageBuffer(std::max(m_materialsData.size(), size_t(1)), sizeof(sg::MaterialData), gpu,
-                                                               materialBytes)
-                                           == GIResourceStatus::eSuccess
-                                    && ValidateGIStorageBuffer(m_uvCoordinates.size(), sizeof(Vec2), gpu, uvBytes) == GIResourceStatus::eSuccess;
+        const bool rebuildRecords  = m_triangleRecordsDirty || decalsChanged;
+        const bool geometryChanged = m_dirtyClasses != 0 || m_verticesDirty || rebuildRecords;
+        uint32_t   triangleCount   = m_voxelTriangleCount;
+        if (valid && rebuildRecords)
+        {
+            valid = BuildTriangleLayout(ranges, materialTriangles, triangleCount, pagesOnly);
+        }
+        valid = valid
+             && ValidateGIStorageBuffer(std::max(m_nodesData.size(), size_t(1)), sizeof(sg::NodeData), gpu, nodeBytes)
+                    == GIResourceStatus::eSuccess
+             && ValidateGIStorageBuffer(triangleCount, sizeof(glm::uvec4), gpu, triangleBytes) == GIResourceStatus::eSuccess
+             && ValidateGIStorageBuffer(std::max(m_vertices.size(), size_t(1)), sizeof(asset::Vertex), gpu, vertexBytes)
+                    == GIResourceStatus::eSuccess
+             && ValidateGIStorageBuffer(std::max(m_materialsData.size(), size_t(1)), sizeof(sg::MaterialData), gpu,
+                                        materialBytes)
+                    == GIResourceStatus::eSuccess
+             && ValidateGIStorageBuffer(m_uvCoordinates.size(), sizeof(Vec2), gpu, uvBytes) == GIResourceStatus::eSuccess;
         if (valid)
         {
-            RHIBuffer* records = !rebuildRecords ? m_pVoxelTriangleBuffer
-                               : triangles.empty()
-                                   ? nullptr
-                                   : m_pRenderDevice->CreateStorageBuffer(static_cast<uint32_t>(triangleBytes),
-                                                                          reinterpret_cast<const uint8_t*>(triangles.data()),
-                                                                          "scene_triangles_generation");
-            const sg::NodeData     emptyNode{};
-            const sg::MaterialData emptyMaterial{};
-            const asset::Vertex    emptyVertex{};
-            valid =
-                (triangleCount == 0 || records != nullptr)
-                && m_nodeBuffers.Update(*m_pRenderDevice, m_nodesData.empty() ? &emptyNode : m_nodesData.data(),
-                                        static_cast<uint32_t>(nodeBytes), "scene_nodes")
-                && m_vertexBuffers.Update(*m_pRenderDevice, m_vertices.empty() ? &emptyVertex : m_vertices.data(),
-                                          static_cast<uint32_t>(vertexBytes), "scene_vertices", true)
-                && m_materialBuffers.Update(*m_pRenderDevice, m_materialsData.empty() ? &emptyMaterial : m_materialsData.data(),
-                                            static_cast<uint32_t>(materialBytes), "scene_materials")
-                && m_uvBuffers.Update(*m_pRenderDevice, m_uvCoordinates.data(), static_cast<uint32_t>(uvBytes), "scene_uv");
+            RHIBuffer* records = m_pVoxelTriangleBuffer;
+            if (rebuildRecords)
+            {
+                records = m_deferVoxelTriangles
+                            ? nullptr
+                            : UploadTriangleRecords(decalsChanged ? decals : m_restingDecals, triangleCount);
+            }
+            const sg::NodeData  emptyNode{};
+            const asset::Vertex emptyVertex{};
+            valid = (m_deferVoxelTriangles || triangleCount == 0 || records != nullptr)
+                 && m_nodeBuffers.Update(*m_pRenderDevice, m_nodesData.empty() ? &emptyNode : m_nodesData.data(),
+                                         static_cast<uint32_t>(nodeBytes), "scene_nodes")
+                 && m_vertexBuffers.Update(*m_pRenderDevice, m_vertices.empty() ? &emptyVertex : m_vertices.data(),
+                                           static_cast<uint32_t>(vertexBytes), "scene_vertices", true)
+                 && (!m_materialsDirty || UploadMaterialBuffer("scene_materials", m_sceneTextureSlots.Get()))
+                 && m_uvBuffers.Update(*m_pRenderDevice, m_uvCoordinates.data(), static_cast<uint32_t>(uvBytes), "scene_uv");
             if (valid)
             {
                 m_restingDecalsDirty = false;
@@ -1101,9 +1151,23 @@ bool RenderScene::CommitGeometryUpdates()
                 }
                 m_pVoxelTriangleBuffer = records;
                 m_voxelTriangleCount   = triangleCount;
-                m_pScene->GetAABB()    = bounds;
-                m_shadowCasters        = std::move(shadowCasters);
-                m_subMeshWorldBounds   = std::move(subMeshBounds);
+                if (pagesOnly)
+                {
+                    for (size_t i = 0; i < m_shadowCasters.size(); ++i)
+                    {
+                        if (m_dirtyShadowInstances[i])
+                        {
+                            ++m_shadowCasters[i].revision;
+                            ++m_shadowCasters[i].rayVisibilityRevision;
+                        }
+                    }
+                }
+                else
+                {
+                    m_pScene->GetAABB()  = bounds;
+                    m_shadowCasters      = std::move(shadowCasters);
+                    m_subMeshWorldBounds = std::move(subMeshBounds);
+                }
                 std::fill(m_dirtyShadowInstances.begin(), m_dirtyShadowInstances.end(), uint8_t(0));
                 if (m_verticesDirty)
                 {

@@ -32,6 +32,14 @@ struct EnvironmentSettings
     bool        skybox{true};
 };
 
+// The environment and display values installed with a new GPU scene.
+struct SceneAppearance
+{
+    EnvironmentSettings environment;
+    ToneMappingSettings toneMapping;
+    bool                anisotropicFiltering{false};
+};
+
 // Scene authoring values extend the settings shared with standalone renderers.
 struct RenderingSettings : RendererSettings
 {
@@ -42,7 +50,9 @@ struct RenderingSettings : RendererSettings
     CameraLightSettings        cameraLight;
     EnvironmentSettings        environment;
     TransparencySettings       transparency;
+    ToneMappingSettings        toneMapping;
     bool                       normalMaps{true};
+    bool                       anisotropicFiltering{false};
     bool                       includeLampShadesInGI{true};
 };
 

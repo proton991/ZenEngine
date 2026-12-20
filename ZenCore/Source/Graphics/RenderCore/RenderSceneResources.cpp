@@ -4,6 +4,8 @@
 #include "ZenRender/Scene/Math.h"
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/RenderScene.h"
+#include "Graphics/RenderCore/GeometryStreaming.h"
+#include "Graphics/RenderCore/WorldStreaming.h"
 #include "ZenRender/Features/RendererUtils.h"
 #include "ZenRender/Features/Shared/MaterialSampling.h"
 #include "ZenRender/Features/ForwardDrawCache.h"
@@ -16,6 +18,34 @@
 
 namespace zen::rc
 {
+namespace
+{
+bool RemapMaterialTextureIndex(int32_t& index, const HeapVector<uint32_t>& slots)
+{
+    bool valid = index == -1;
+    if (!valid && index >= 0 && static_cast<size_t>(index) < slots.size())
+    {
+        index = static_cast<int32_t>(slots[static_cast<size_t>(index)]);
+        valid = true;
+    }
+    return valid;
+}
+
+bool RemapMaterialFeatureTextureIndex(float& index, const HeapVector<uint32_t>& slots)
+{
+    bool valid = std::isfinite(index) && index == std::floor(index);
+    if (valid && index != -1.0f)
+    {
+        valid = index >= 0.0f && static_cast<double>(index) < static_cast<double>(slots.size());
+        if (valid)
+        {
+            index = static_cast<float>(slots[static_cast<size_t>(index)]);
+        }
+    }
+    return valid;
+}
+} // namespace
+
 bool RenderScene::SetTransparencySettings(const TransparencySettings& settings)
 {
     const bool valid = ValidateTransparencySettings(settings);
@@ -99,8 +129,8 @@ bool RenderScene::HasAreaMask(const sg::MaterialData& material, const HeapVector
 
 bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTransformData& transform)
 {
-    const HeapVector<sg::Texture*>& textures = m_pScene->GetComponents<sg::Texture>();
-    bool valid = texture < textures.size() && texture < m_sceneTextures.size() && m_sceneTextures[texture] != nullptr;
+    const sg::Texture*   sourceTexture = TextureSource(texture);
+    bool                 valid = sourceTexture && texture < m_sceneTextures.size() && m_sceneTextures[texture] != nullptr;
     RHISamplerCreateInfo sampler      = RHISamplerCreateInfo::CreateLinearRepeat();
     const uint32_t       samplerIndex = static_cast<uint32_t>(transform.row0.w);
     if (samplerIndex > 0 && samplerIndex <= m_sceneSamplers.size())
@@ -113,7 +143,7 @@ bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTrans
     if (valid)
     {
         sampledLevels             = sampler.maxLod == 0.0f ? 1u : m_sceneTextures[texture]->GetTexture()->GetNumMipmaps();
-        const sg::Texture& source = *textures[texture];
+        const sg::Texture& source = *sourceTexture;
         // Generated GPU levels have no CPU alpha statistics. Reject incomplete coverage before resolving pixels.
         const size_t availableLevels =
             source.alphaMips.empty() ? std::max(size_t(1), source.GetMipBytes().size()) : source.alphaMips.size();
@@ -121,7 +151,7 @@ bool RenderScene::IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTrans
     }
     if (valid)
     {
-        const HeapVector<asset::AlphaMipStatistics>& statistics = TextureAlphaStatistics(texture, *textures[texture]);
+        const HeapVector<asset::AlphaMipStatistics>& statistics = TextureAlphaStatistics(texture, *sourceTexture);
         valid                                                   = !statistics.empty() && statistics.size() >= sampledLevels;
         for (uint32_t level = 0; valid && level < sampledLevels; ++level)
         {
@@ -185,11 +215,13 @@ void RenderScene::RefreshTransparency()
             }
         }
     }
-    HeapVector<sg::Texture*> sources;
-    if (hasMasks && m_pScene)
+    // Snapshot logical texture indices once, before GPU descriptor remapping.
+    HeapVector<sg::Texture*> originals;
+    if (hasMasks && !m_textureVersionTable && m_pScene)
     {
-        sources = m_pScene->GetComponents<sg::Texture>();
+        originals = m_pScene->GetComponents<sg::Texture>();
     }
+    const HeapVector<sg::Texture*>& sources = m_textureVersionTable ? m_textureSources : originals;
     for (uint32_t index = 0; index < m_materialsData.size(); ++index)
     {
         const float       cutoff   = selected[index] != 0 ? m_transparency.coreCutoff : 0.0f;
@@ -221,11 +253,10 @@ bool RenderScene::GetTextureContentHash(uint32_t texture, uint64_t& hash)
     }
     else
     {
-        const HeapVector<sg::Texture*>& textures = m_pScene->GetComponents<sg::Texture>();
-        valid                                    = texture < textures.size() && texture < m_sceneTextures.size();
+        const sg::Texture* source = TextureSource(texture);
+        valid                     = source && texture < m_sceneTextures.size();
         if (valid)
         {
-            const sg::Texture*                                      source = textures[texture];
             SharedPtr<const asset::ImagePixels, MultiThreadCounter> pixels;
             const bool  deferred = source->UsesSharedPixels() && source->pixels->payloadSource;
             std::string error;
@@ -327,11 +358,13 @@ std::string RenderScene::GetResourceError(const RHIGPUInfo& gpu, const sg::Scene
 
 bool RenderScene::HasRequiredResources() const
 {
-    bool valid = GetVertexBuffer() != nullptr && m_pIndexBuffer != nullptr && GetUVBuffer() != nullptr
-              && GetNodesDataSSBO() != nullptr && GetMaterialsDataSSBO() != nullptr
-              && (m_voxelTriangleCount == 0 || m_pVoxelTriangleBuffer != nullptr)
-              && m_sceneTextures.size() == m_pScene->GetComponents<sg::Texture>().size()
-              && m_sceneSamplers.size() == m_pScene->GetComponents<sg::Sampler>().size();
+    bool valid = GetVertexBuffer() != nullptr && GetIndexBuffer() != nullptr && GetUVBuffer() != nullptr
+              && GetNodesDataSSBO() != nullptr && GetMaterialsDataSSBO() != nullptr && !m_triangleRecordsDirty
+              && (m_deferVoxelTriangles || m_voxelTriangleCount == 0 || m_pVoxelTriangleBuffer != nullptr)
+              && m_sceneTextures.size()
+                     == (m_textureVersionTable ? m_textureSources.size() : m_pScene->GetComponents<sg::Texture>().size())
+              && (m_worldStreaming ? m_sceneSamplers.size() >= m_pScene->GetComponents<sg::Sampler>().size()
+                                   : m_sceneSamplers.size() == m_pScene->GetComponents<sg::Sampler>().size());
 
     for (RHITextureView* view : m_sceneTextures)
     {
@@ -349,11 +382,67 @@ bool RenderScene::HasRequiredResources() const
     return valid;
 }
 
+bool RenderScene::UploadMaterialBuffer(NameID name, const HeapVector<uint32_t>* slots, bool fullUpload)
+{
+    uint64_t materialBytes = 0;
+    bool     valid         = m_pRenderDevice != nullptr
+                          && ValidateGIStorageBuffer(std::max(m_materialsData.size(), size_t(1)), sizeof(sg::MaterialData),
+                                                     m_pRenderDevice->GetGPUInfo(), materialBytes)
+                                 == GIResourceStatus::eSuccess;
+    const sg::MaterialData       emptyMaterial{};
+    HeapVector<sg::MaterialData> remappedMaterials;
+    const void*                  uploadData = m_materialsData.empty() ? &emptyMaterial : m_materialsData.data();
+
+    if (valid && slots != nullptr && !m_materialsData.empty())
+    {
+        remappedMaterials = m_materialsData;
+        for (sg::MaterialData& material : remappedMaterials)
+        {
+            valid = valid && RemapMaterialTextureIndex(material.bcTexIndex, *slots)
+                 && RemapMaterialTextureIndex(material.mrTexIndex, *slots)
+                 && RemapMaterialTextureIndex(material.normalTexIndex, *slots)
+                 && RemapMaterialTextureIndex(material.occlusionTexIndex, *slots)
+                 && RemapMaterialTextureIndex(material.emissiveTexIndex, *slots);
+            for (sg::MaterialTextureData& binding : material.featureTextures)
+            {
+                valid = valid && RemapMaterialFeatureTextureIndex(binding.properties.x, *slots);
+            }
+            if (!valid)
+            {
+                break;
+            }
+        }
+        uploadData = remappedMaterials.data();
+    }
+
+    if (valid)
+    {
+        const uint32_t size = static_cast<uint32_t>(materialBytes);
+        if (fullUpload)
+        {
+            m_materialBuffers.MarkDirty(0, size);
+        }
+        valid = m_materialBuffers.Update(*m_pRenderDevice, uploadData, size, name);
+    }
+
+    return valid;
+}
+
+RenderScene::~RenderScene() = default;
+
 void RenderScene::Destroy()
 {
+    m_frameLights = nullptr;
+    m_worldStreaming.Reset();
+    m_geometryStreaming.Reset();
+    // Cancel and join readers while source descriptors and all current and
+    // retiring image versions still belong to this scene.
+    m_streaming.Reset();
+    m_textureDemand.Reset();
+    m_lastDemandFrame = UINT64_MAX;
     if (m_pRenderDevice != nullptr)
     {
-        m_pRenderDevice->DestroyBuffer(m_pIndexBuffer);
+        m_indexBuffers.Destroy(*m_pRenderDevice);
 
         m_pRenderDevice->DestroyBuffer(m_pVoxelTriangleBuffer);
 
@@ -365,8 +454,6 @@ void RenderScene::Destroy()
 
         m_materialBuffers.Destroy(*m_pRenderDevice);
 
-        m_pIndexBuffer         = nullptr;
-
         m_pVoxelTriangleBuffer = nullptr;
 
         m_voxelTriangleCount   = 0;
@@ -375,12 +462,17 @@ void RenderScene::Destroy()
 
         m_materialTriangleCounts.clear();
 
+        ReleaseTextureVersions();
         m_sceneTextures.clear();
+        m_streamableTextureIndices.clear();
+        m_streamIndexedTextures = false;
+        m_sceneTextureSlots     = {};
         m_textures.ReleaseSceneEnvironment(m_envTexture.Get());
         m_textures.Destroy();
 
         // The device owns the cached samplers.
         m_sceneSamplers.clear();
+        m_rasterSamplers.clear();
     }
 }
 } // namespace zen::rc

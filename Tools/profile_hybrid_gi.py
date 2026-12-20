@@ -28,7 +28,7 @@ def rtss_running():
     return 'RTSS.exe' in tasks
 
 NSIGHT = Path('C:/Program Files/NVIDIA Corporation/Nsight Graphics 2026.3.1/host/windows-desktop-nomad-x64/ngfx.exe')
-QUERY_EXTENSIONS = ('VK_KHR_acceleration_structure', 'VK_KHR_ray_query')
+QUERY_EXTENSIONS = ('VK_KHR_acceleration_structure', 'VK_KHR_ray_query', 'VK_KHR_ray_tracing_pipeline')
 RENDER_STATE = re.compile(r'ZenApp render: (\d+)x(\d+), async-compute=(.+?), RHI=(\w+), ray-provider=(\w+), '
                           r'ray-query=(\w+), diagnostics=(\w+)')
 PRESENTATION_STATE = re.compile(r'ZenApp presentation: fullscreen=(\w+), framebuffer=(\d+)x(\d+)')
@@ -66,7 +66,7 @@ def environment_input(log, package):
 
 
 def actual_state(log):
-    """Latest reported state, including GI activation after the cold PBR fallback."""
+    """Latest reported state including GI activation."""
     renders = list(RENDER_STATE.finditer(log))
     presentations = list(PRESENTATION_STATE.finditer(log))
     culling = list(CULLING_STATE.finditer(log))
@@ -75,14 +75,10 @@ def actual_state(log):
     assert culling, 'ZenApp did not report its requested and actual GPU culling path'
     gi_extents = list(re.finditer(r"ZenApp GI extent: (\d+)x(\d+), output=(\d+)x(\d+)", log))
     gathers = re.findall(r"ZenApp GI: gather=(\w+)", log)
-    cache_allocations = [dict(time=time, cells=int(cells), bytes=int(size))
-                         for time, cells, size in re.findall(
-                             r'^\[([^\]]+)\].*?World radiance cache: (\d+) cells, (\d+) bytes', log, re.M)]
     gi_extent = gi_extents[-1] if gi_extents else None
     return dict(gather=gathers[-1] if gathers else None, gi_width=int(gi_extent[1]) if gi_extent else None, gi_height=int(gi_extent[2]) if gi_extent else None,
                 render_width=int(render[1]), render_height=int(render[2]), async_compute=render[3], rhi=render[4],
                 ray_provider=render[5], ray_query=render[6], diagnostics=render[7] == 'true',
-                world_cache_allocations=cache_allocations,
                 fullscreen=presentation[1] == 'true', framebuffer_width=int(presentation[2]),
                 framebuffer_height=int(presentation[3]), gpu_culling_requested=culling[0][1] == 'true',
                 gpu_culling_paths=[dict(path=entry[2], reason=entry[3]) for entry in culling])
@@ -130,7 +126,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, default=ROOT / 'build/x64-windows-msvc-release/bin/ZenApp.exe')
     parser.add_argument('--setup', type=Path, required=True, help='Prepared ZenApp .zenrender launch setup')
-    parser.add_argument('--backend', choices=('compute', 'hardware'), required=True)
+    parser.add_argument('--backend', choices=('hardware',), default='hardware')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--nsight', type=Path, default=NSIGHT)
     trigger = parser.add_mutually_exclusive_group()
@@ -197,8 +193,6 @@ def main():
         application.append(f"--gi-entry-frame={args.gi_entry_frame}")
     if args.worker_timing:
         application.append(f'--profile={out / "worker"}')
-    if args.backend == 'compute':
-        application.append('--disable-rt')
     if args.hybrid_hit_stream:
         application.append('--hybrid-hit-stream')
     if args.camera_path:
@@ -258,12 +252,8 @@ def main():
     inputs['environment'] = environment_input(log, inputs['package'])
     (out / 'inputs.json').write_text(json.dumps(inputs, indent=2) + '\n')
     actual = actual_state(log)
-    gi_settings = setup['rendering']['gi']['cone']
-    divisor = (1 if gi_settings.get('referenceSamples', 0) or actual['gather'] in ('screen_probes', 'per_pixel_diffuse')
-               else gi_settings.get('pixelResolutionDivisor', 2))
-    assert (actual['gi_width'], actual['gi_height']) == ((args.width + divisor - 1) // divisor,
-                                                       (args.height + divisor - 1) // divisor), \
-        'Active GI extent differs from the requested resolution; inspect field preparation and fallback logs'
+    assert actual['gather'] == 'per_pixel_diffuse', ('Per-pixel GI did not activate', actual)
+    assert (actual['gi_width'], actual['gi_height']) == (args.width, args.height), 'Active GI extent differs from the requested resolution'
     assert (actual['render_width'], actual['render_height']) == (args.width, args.height), 'Requested render extent was not confirmed'
     assert actual['ray_provider'] == args.backend, ('Backend differs from the request', actual)
     assert actual['gpu_culling_requested'] == bool(args.gpu_culling), ('Culling request differs from the command', actual)
@@ -271,7 +261,7 @@ def main():
         assert actual['fullscreen'] and (actual['framebuffer_width'], actual['framebuffer_height']) == (args.width, args.height), \
             'Fullscreen framebuffer differs from requested resolution; select the correct native display mode'
     queries = [extension for extension in QUERY_EXTENSIONS if f'Enabled Device Extension: {extension}' in log]
-    assert queries == (list(QUERY_EXTENSIONS) if args.backend == 'hardware' else []), queries
+    assert queries == list(QUERY_EXTENSIONS), queries
     report = summarize(out, args.frames)
     if args.taa is not None:
         resolved = any('TemporalAA' in name and entry['median_ms'] > 0 for name, entry in report['passes'].items())

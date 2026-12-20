@@ -12,12 +12,10 @@ namespace zen::rc
 {
 namespace
 {
-// The cold editor trace is dominated by the two glossy query programs,
-// then world cache shading. Keep original admission order available for A/B.
+// Start the active per-pixel shaders before the optional forward variants.
 uint32_t CompileRank(std::string_view name)
 {
-    const bool glossy = name.starts_with("GlossyBounceQuery") || name.starts_with("GlossyUncoveredQuery");
-    return glossy ? 0 : name.starts_with("WorldCacheShade") ? 1 : name.starts_with("ForwardHardwareShadows") ? 2 : 3;
+    return name.starts_with("PerPixel") ? 0 : name.starts_with("ForwardHardwareShadows") ? 1 : 2;
 }
 
 void Timeline(const char* event)
@@ -49,9 +47,9 @@ void ViewPipelines::ResolveRecords(RenderDevice& device, RendererServer& server)
     util::HashCombine(configuration, gpu.deviceID);
     util::HashCombine(configuration, uint32_t(server.GetRequestedRenderOption()));
     util::HashCombine(configuration, settings.GetHardwareFeatureMask());
-    util::HashCombine(configuration, settings.screenProbeGI);
-    util::HashCombine(configuration, settings.perPixelDiffuse);
-    util::HashCombine(configuration, settings.worldRadianceCache);
+    util::HashCombine(configuration, settings.UsesReceiverReuse());
+    util::HashCombine(configuration, settings.restirSpatial);
+    util::HashCombine(configuration, settings.reblur);
     util::HashCombine(configuration, settings.rtShadows);
     RDGContext& context = device.GetRDGContext();
     if (m_configuration != configuration)

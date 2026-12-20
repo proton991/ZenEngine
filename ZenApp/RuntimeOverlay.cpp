@@ -57,7 +57,6 @@ bool RuntimeOverlay::Draw(RuntimeWindow&                    session,
     const rc::RenderView&         view    = session.GetRenderView();
     ui::SessionDebugSnapshot      snapshot;
     snapshot.paused                             = session.GetState() == RuntimeState::Paused;
-    snapshot.preparingGI                        = server.IsPreparingGI();
     snapshot.frame                              = session.GetSceneFrame();
     snapshot.seconds                            = session.GetSceneSeconds();
     snapshot.frameMilliseconds                  = seconds * 1000;

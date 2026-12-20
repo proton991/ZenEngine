@@ -25,12 +25,14 @@ struct DenoiserFrame
     bool                       separateSpecularGuide;
     ReblurSettings             settings;
     bool                       reset;
+    // Projection offset in raster pixels. Positive X/Y move geometry right/down.
+    float rasterJitter[2]{};
 };
 
 struct DenoiserInputs
 {
     rc::RDGTexture position; // World XYZ, previous clip W
-    rc::RDGTexture motion;   // Previous minus current NDC
+    rc::RDGTexture motion;   // Previous minus current raster NDC, including jitter
     rc::RDGTexture normal;   // Octahedral UNORM
     rc::RDGTexture material; // Metallic and linear roughness
     rc::RDGTexture albedo;   // Coat roughness in alpha when a separate guide is needed

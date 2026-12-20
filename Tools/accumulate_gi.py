@@ -10,12 +10,17 @@ import numpy as np
 def capture_layout(meta, components):
     if meta.get("perPixelSamples", 1) != 1:
         raise ValueError("Static convergence requires one sample per frame (--gi-per-pixel-samples=1)")
-    if meta["giMethod"] != "per-pixel-diffuse" or meta["giHigherBounces"] != "off" or any(
-        meta[key] for key in (
-            "freezeDiffuseSampling", "temporalAAResolved", "giTemporalFilter", "giSpatialFilter",
-            "giDenoiser", "glossyDenoiser", "diffuseProbeHistory", "specularProbeHistory",
+    if meta.get("perPixelReSTIR", False):
+        raise ValueError("Static convergence requires independent rays (--gi-restir=false)")
+    if meta["giMethod"] != "per-pixel-diffuse" or meta.get("giHigherBounces", "off") != "off" or any(
+        meta[key] for key in ("freezeDiffuseSampling", "temporalAAResolved", "giDenoiser", "restirHistory")
+    ) or any(
+        # Old captures expose additional stages. Reject any that modified the observation.
+        meta.get(key, False) for key in (
+            "reblur", "giTemporalFilter", "giSpatialFilter",
+            "glossyDenoiser", "diffuseProbeHistory", "specularProbeHistory",
             "roughReflectionHistory", "glossyReflectionHistory", "roughReflectionSpatial",
-            "outputHistory", "worldCacheReuse", "restirHistory", "skyGuideHistory", "screenProbeCount",
+            "outputHistory", "worldCacheReuse", "skyGuideHistory", "screenProbeCount",
         )
     ):
         raise ValueError("Expected fresh per-pixel samples with filters, histories and higher bounces off")

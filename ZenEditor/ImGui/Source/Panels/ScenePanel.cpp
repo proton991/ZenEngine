@@ -13,6 +13,26 @@ namespace
 constexpr uint32_t SceneRenderWidth  = 1920;
 constexpr uint32_t SceneRenderHeight = 1080;
 
+void DrawTextureOverlay(const rc::TextureStreaming& streaming, ImVec2 origin, ImVec2 end)
+{
+    const rc::TextureStreamingStats& s    = streaming.GetStats();
+    constexpr double                 mib  = 1024.0 * 1024.0;
+    const std::string                text = fmt::format(
+        "Textures  {:.1f} / {:.0f} MiB\nDetail  {} requested  {} resident  {} missing\nQueued  {:.1f} MiB  |  {} evictions  |  {} frames waiting",
+        s.physicalBytes / mib, s.poolLimitBytes / mib, s.requestedDetailImages, s.residentDetailImages, s.missingDetailImages,
+        s.pendingUploadBytes / mib, s.pressureEvictions, s.timeToDetailFrames);
+    const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+    const float  gap  = ImGui::GetTextLineHeight() * 0.6f;
+    const ImVec2 first(origin.x + gap, origin.y + gap);
+    const ImVec2 last(first.x + size.x + 2 * gap, first.y + size.y + 2 * gap);
+    if (last.x + gap * 10 < end.x && last.y + gap < origin.y + (end.y - origin.y) * 0.25f)
+    {
+        ImDrawList& draw = *ImGui::GetWindowDrawList();
+        draw.AddRectFilled(first, last, ImGui::GetColorU32(ImGuiCol_WindowBg, 0.9f), gap * 0.5f);
+        draw.AddText(ImVec2(first.x + gap, first.y + gap), ImGui::GetColorU32(ImGuiCol_Text), text.c_str());
+    }
+}
+
 class ScenePanel final : public EditorPanel
 {
 public:
@@ -98,7 +118,7 @@ private:
 
             input.seconds   = context.seconds;
 
-            input.moveSpeed = context.editor.GetPreferences().cameraMoveSpeed;
+            input.moveSpeed = context.editor.GetCameraMoveSpeed();
 
             input.fast      = io.KeyShift;
 
@@ -175,9 +195,7 @@ private:
         {
             const ui::GILightingState lighting = snapshot.renderedMode != rc::RenderOption::eVoxelGI
                                                    ? ui::GILightingState::Unavailable
-                                               : snapshot.preparingGI ? ui::GILightingState::Preparing
-                                               : snapshot.refiningGI  ? ui::GILightingState::Refining
-                                                                      : ui::GILightingState::Ready;
+                                                   : ui::GILightingState::Ready;
             giStatus                           = ui::GetGILightingStatus(lighting);
         }
         const std::string lighting = giStatus != nullptr ? fmt::format("  |  {}", giStatus) : "";
@@ -202,9 +220,9 @@ private:
         }
         if (giStatus != nullptr)
         {
-            // Reserve the longest status so preparation/readiness cannot reflow the toolbar.
+            // Reserve the longest status so GI availability cannot reflow the toolbar.
             profileWidth += ImGui::CalcTextSize("  |  ").x
-                          + std::max(ImGui::CalcTextSize(ui::GetGILightingStatus(ui::GILightingState::Preparing)).x,
+                          + std::max(ImGui::CalcTextSize(ui::GetGILightingStatus(ui::GILightingState::Ready)).x,
                                      ImGui::CalcTextSize(ui::GetGILightingStatus(ui::GILightingState::Unavailable)).x);
         }
 
@@ -314,6 +332,15 @@ private:
                                               && !m_lightMove.IsActive(),
                                           m_sphere.IsActive());
 
+                if (!frozen && context.editor.GetViewport().showTextureResidency)
+                {
+                    const rc::TextureStreaming* streaming =
+                        context.editor.GetViewport().GetRenderScene()->GetTextureStreaming();
+                    if (streaming)
+                    {
+                        DrawTextureOverlay(*streaming, origin, end);
+                    }
+                }
                 if (!frozen && context.editor.GetPreferences().showSceneControls)
                 {
                     DrawSceneControlsHint(context.editor.GetActions(), origin, end);

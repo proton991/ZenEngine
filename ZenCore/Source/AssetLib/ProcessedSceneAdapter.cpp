@@ -3,6 +3,7 @@
 #include "ProcessedAnimationAdapter.h"
 #include "ProcessedSceneIO.h"
 #include "ZenAsset/Format/Scene.h"
+#include "ZenAsset/Reader/Scene.h"
 #include <algorithm>
 #include <type_traits>
 
@@ -19,33 +20,167 @@ public:
 
     bool Read(SharedPtr<const ImagePixels, MultiThreadCounter>& pixels, std::string& error) const override
     {
-        std::shared_ptr<const zenasset::ImagePixels> native;
-        const zenasset::Status                       status = zenasset::ResolveImagePixels(m_pixels, native);
-        pixels.Reset();
-        error = status.message;
-        if (status.Succeeded())
+        const ImageReadResult result = ReadLevels(ImageReadRequest{});
+        pixels                       = result.pixels;
+        error                        = result.error;
+        return static_cast<bool>(pixels);
+    }
+
+    bool GetCost(ImagePayloadCost& cost) const override
+    {
+        cost = {};
+        zenasset::DeferredImageCost nativeCost;
+        const bool                  supported = m_pixels != nullptr && zenasset::GetDeferredImageCost(*m_pixels, nativeCost);
+        if (supported)
         {
+            cost.storedBytes    = nativeCost.storedBytes;
+            cost.canonicalBytes = nativeCost.canonicalBytes;
+            cost.indexed        = zenasset::HasIndexedImageMips(*m_pixels);
+        }
+        return supported;
+    }
+
+    ImageReadResult ReadLevels(const ImageReadRequest& request) const override
+    {
+        ImageReadResult                              result;
+        const bool                                   wholeImage = request.firstLevel == 0 && request.levelCount == 0;
+        const std::atomic<bool>*                     cancelFlag = request.cancelled;
+        const zenasset::Cancellation                 cancellation(cancelFlag ? &IsReadCancelled : nullptr, &cancelFlag);
+        std::shared_ptr<const zenasset::ImagePixels> native;
+        uint64_t                                     storedBytesRead = 0;
+
+        if (!m_pixels)
+        {
+            result.error = "Image source has no native descriptor";
+        }
+        else if (!wholeImage && request.levelCount == 0)
+        {
+            result.error = "Image range read requires a positive level count";
+        }
+        else if (cancellation.IsCancelled())
+        {
+            result.error = "Image read cancelled";
+        }
+        else if (wholeImage)
+        {
+            const zenasset::Status status = zenasset::ResolveImagePixels(m_pixels, native, &cancellation, request.maxBytes);
+            if (!status.Succeeded())
+            {
+                result.error = status.message.empty() ? "Image resolve failed" : status.message;
+            }
+            else
+            {
+                zenasset::DeferredImageCost cost;
+                if (zenasset::GetDeferredImageCost(*m_pixels, cost))
+                {
+                    storedBytesRead = cost.storedBytes;
+                }
+            }
+        }
+        else
+        {
+            zenasset::IndexedImageResult ranged =
+                zenasset::ReadImageMipRange(*m_pixels, request.firstLevel, request.levelCount, request.maxBytes, &cancellation);
+            if (!ranged.status.Succeeded())
+            {
+                result.error = ranged.status.message.empty() ? "Indexed image read failed" : ranged.status.message;
+            }
+            else
+            {
+                native          = std::move(ranged.image.pixels);
+                storedBytesRead = ranged.storedBytesRead;
+            }
+        }
+        if (result.error.empty() && !native)
+        {
+            result.error = "Image read returned no pixels";
+        }
+        if (result.error.empty() && cancellation.IsCancelled())
+        {
+            result.error = "Image read cancelled";
+        }
+
+        if (result.error.empty())
+        {
+            uint64_t totalDecodedBytes = 0;
+            uint64_t largestLevelBytes = 0;
+            bool     overflow          = false;
+            AccumulateLevelBytes(native->bytes.size(), totalDecodedBytes, largestLevelBytes, overflow);
+            for (const std::vector<uint8_t>& mip : native->mips)
+            {
+                AccumulateLevelBytes(mip.size(), totalDecodedBytes, largestLevelBytes, overflow);
+            }
             // A lease nobody else holds is released level by level as it is copied, so CPU memory
             // peaks near one image plus its largest level instead of two whole images.
             const std::shared_ptr<zenasset::ImagePixels> exclusive =
                 native.use_count() == 1 ? std::const_pointer_cast<zenasset::ImagePixels>(native) : nullptr;
-            SharedPtr<ImagePixels, MultiThreadCounter> resident = MakeShared<ImagePixels, MultiThreadCounter>();
-            resident->width                                     = native->width;
-            resident->height                                    = native->height;
-            resident->format                                    = m_format;
-            resident->arrayLayers                               = native->arrayLayers;
-            CopyLevel(resident->bytes, exclusive ? &exclusive->bytes : nullptr, native->bytes);
-            resident->mips.resize(native->mips.size());
-            for (size_t level = 0; level < native->mips.size(); ++level)
+            const uint64_t overlapBytes = exclusive ? largestLevelBytes : totalDecodedBytes;
+            const uint64_t metadata     = sizeof(ImagePixels) + sizeof(zenasset::ImagePixels)
+                                        + native->mips.size() * (sizeof(HeapVector<uint8_t>) + sizeof(std::vector<uint8_t>));
+            if (overflow || metadata > request.maxBytes || totalDecodedBytes > request.maxBytes - metadata
+                || overlapBytes > request.maxBytes - metadata - totalDecodedBytes)
             {
-                CopyLevel(resident->mips[level], exclusive ? &exclusive->mips[level] : nullptr, native->mips[level]);
+                result.error = "Image read exceeds memory budget";
             }
-            pixels = std::move(resident);
+            else
+            {
+                SharedPtr<ImagePixels, MultiThreadCounter> resident = MakeShared<ImagePixels, MultiThreadCounter>();
+                resident->width                                     = native->width;
+                resident->height                                    = native->height;
+                resident->format                                    = m_format;
+                resident->arrayLayers                               = native->arrayLayers;
+                CopyLevel(resident->bytes, exclusive ? &exclusive->bytes : nullptr, native->bytes);
+                resident->mips.resize(native->mips.size());
+                for (size_t level = 0; level < native->mips.size() && result.error.empty(); ++level)
+                {
+                    if (cancellation.IsCancelled())
+                    {
+                        result.error = "Image read cancelled";
+                    }
+                    else
+                    {
+                        CopyLevel(resident->mips[level], exclusive ? &exclusive->mips[level] : nullptr, native->mips[level]);
+                    }
+                }
+                if (result.error.empty() && cancellation.IsCancelled())
+                {
+                    result.error = "Image read cancelled";
+                }
+                if (result.error.empty())
+                {
+                    result.pixels          = std::move(resident);
+                    result.storedBytesRead = storedBytesRead;
+                    result.decodedBytes    = totalDecodedBytes;
+                }
+            }
         }
-        return status.Succeeded();
+        return result;
     }
 
 private:
+    static bool IsReadCancelled(void* user)
+    {
+        const std::atomic<bool>* cancelled = *static_cast<const std::atomic<bool>* const*>(user);
+        return cancelled->load(std::memory_order_acquire);
+    }
+
+    static void AccumulateLevelBytes(size_t levelBytes, uint64_t& totalBytes, uint64_t& largestLevelBytes, bool& overflow)
+    {
+        const uint64_t bytes = static_cast<uint64_t>(levelBytes);
+        if (bytes > UINT64_MAX - totalBytes)
+        {
+            overflow = true;
+        }
+        else
+        {
+            totalBytes += bytes;
+        }
+        if (bytes > largestLevelBytes)
+        {
+            largestLevelBytes = bytes;
+        }
+    }
+
     static void CopyLevel(HeapVector<uint8_t>& target, std::vector<uint8_t>* release, const std::vector<uint8_t>& source)
     {
         target.resize_for_overwrite(source.size());

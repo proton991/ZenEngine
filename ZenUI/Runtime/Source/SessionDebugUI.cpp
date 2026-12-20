@@ -98,10 +98,6 @@ SessionDebugCommand DrawSessionDebugUI(const SessionDebugSnapshot&              
                     ImGui::TextUnformatted("Scene resources are shared with the editor.");
                 }
             }
-            if (snapshot.preparingGI)
-            {
-                ImGui::TextWrapped(snapshot.paused ? "GI preparation is paused." : "Preparing GI; the scene is running.");
-            }
             if (!snapshot.status.empty())
             {
                 ImGui::TextWrapped("%s", snapshot.status.c_str());

@@ -3,6 +3,7 @@
 #include "AssetLib/Types.h"
 #include "AssetLib/SceneImporter.h"
 #include "SceneGraph/Scene.h"
+#include "Systems/WorldActors.h"
 #include "ZenFoundation/Utils/ThreadPool.h"
 #include <future>
 #include <string>
@@ -10,16 +11,22 @@
 namespace zen::asset
 {
 struct SceneAsset;
+struct SceneGeometryPages;
+class WorldStream;
 // An unpublished CPU scene and all geometry it owns. No window or GPU resources.
 // It shares decoded image storage with the canonical asset but not its geometry.
 struct LoadedScene
 {
+    sys::WorldActors*                                       Actors();
     UniquePtr<sg::Scene> scene;
     HeapVector<Vertex>   vertices;
     HeapVector<uint32_t> indices;
     std::string          path;
     Vec3                 normalizationCenter{0.0f};
     float                normalizationScale{1.0f};
+    SharedPtr<const SceneGeometryPages, MultiThreadCounter> geometryPages;
+    SharedPtr<WorldStream, MultiThreadCounter>              world;
+    WorldLoadSettings                                       worldSettings;
 };
 
 struct SceneLoadResult : SceneImportReport

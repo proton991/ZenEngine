@@ -101,26 +101,30 @@ private:
         }
     }
 
-    void DrawSpeed(EditorPreferences& preferences)
+    void DrawSpeed(EditorController& editor)
     {
+        EditorPreferences& preferences = editor.GetPreferences();
         ImGui::TextUnformatted("Move speed");
 
+        ImGui::Checkbox("Automatic speed", &preferences.automaticCameraSpeed);
+        ImGui::SetItemTooltip("Follow the opening view or framed bounds. Frame a selection to slow down for detail work.");
         ImGui::TextDisabled("Scene units per second");
 
         ImGui::Spacing();
 
-        float speed = preferences.cameraMoveSpeed;
+        float speed = editor.GetCameraMoveSpeed();
+        ImGui::BeginDisabled(preferences.automaticCameraSpeed);
 
         ImGui::SetNextItemWidth(EditorControlWidth(196));
 
-        if (ImGui::InputFloat("##MoveSpeed", &speed, 0.1f, 1.0f, "%.3f"))
+        if (ImGui::InputFloat("##MoveSpeed", &speed, 0.01f, 0.1f, "%.5f"))
         {
             preferences.cameraMoveSpeed = ClampEditorCameraMoveSpeed(speed);
         }
 
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip("Type a speed (0.001 to 100), or use -/+ to change it by 0.1 (Ctrl: 1.0).\n"
+            ImGui::SetTooltip("Type a speed (0.001 to 100), or use -/+ to change it by 0.01 (Ctrl: 0.1).\n"
                               "Applies immediately to RMB + WASD/QE.");
         }
 
@@ -134,10 +138,11 @@ private:
         }
 
         ImGui::EndDisabled();
+        ImGui::EndDisabled();
 
         ImGui::Spacing();
 
-        ImGui::TextDisabled("Shift boost: %.3f units/s", preferences.cameraMoveSpeed * 3.0f);
+        ImGui::TextDisabled("Shift boost: %.5f units/s", editor.GetCameraMoveSpeed() * 3.0f);
     }
 
     void DrawShortcuts()
@@ -189,13 +194,13 @@ private:
 
         ImGui::TextColored(GetEditorPalette().brand, "CAMERA NAVIGATION");
 
-        ImGui::TextDisabled("Shared across all scenes");
+        ImGui::TextDisabled("Fly speed and controls");
 
         ImGui::Spacing();
 
         if (ImGui::BeginChild("Movement", ImVec2(width, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY))
         {
-            DrawSpeed(context.editor.GetPreferences());
+            DrawSpeed(context.editor);
         }
 
         ImGui::EndChild();

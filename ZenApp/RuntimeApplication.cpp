@@ -15,8 +15,11 @@
 #include "RuntimeApplication.h"
 #include "Runtime/PipelineCacheFile.h"
 #include "RuntimeLog.h"
+#include "RuntimeMemoryProfile.h"
+#include "RuntimeResidencyTrace.h"
 #include "AssetLib/SceneLoader.h"
 #include "SceneGraph/Material.h"
+#include "SceneGraph/Texture.h"
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "ZenRender/Renderer/RendererServer.h"
 #include "ZenRender/Features/DeferredLightingRenderer.h"
@@ -48,28 +51,15 @@ const char* GatherName(const rc::HybridGIRenderer* hybrid)
     const char* name = "inactive";
     if (hybrid && hybrid->IsHistoryValid())
     {
-        name = hybrid->GetRecordedSettings().perPixelDiffuse ? "per_pixel_diffuse"
-             : hybrid->GetScreenProbeCount() != 0u           ? "screen_probes"
-                                                             : "pixel";
+        name = "per_pixel_diffuse";
     }
     return name;
 }
 
 const char* GetRayProviderName(const rc::VoxelGIRenderer* gi, rc::VoxelGISettings::RayProvider requested)
 {
-    const rc::VoxelGISettings::RayProvider provider = gi == nullptr            ? requested
-                                                    : gi->UsesFieldTraversal() ? rc::VoxelGISettings::RayProvider::Voxel
-                                                                               : gi->GetSettings().rayProvider;
-    const char*                            name     = "auto";
-    if (provider == rc::VoxelGISettings::RayProvider::Voxel)
-    {
-        name = "compute";
-    }
-    else if (provider == rc::VoxelGISettings::RayProvider::Hardware)
-    {
-        name = "hardware";
-    }
-    return name;
+    const rc::VoxelGISettings::RayProvider provider = gi ? gi->GetSettings().rayProvider : requested;
+    return provider == rc::VoxelGISettings::RayProvider::Hardware ? "hardware" : "auto";
 }
 
 class RuntimeApplication final
@@ -91,12 +81,9 @@ public:
         if (m_device)
         {
             m_device->WaitForPreviousFrames();
+            m_device->DestroyBuffer(m_drawReadback);
             m_device->DestroyBuffer(m_luminanceReadback);
             for (RHIBuffer* buffer : m_captureBuffers)
-            {
-                m_device->DestroyBuffer(buffer);
-            }
-            for (RHIBuffer* buffer : m_rayCountBuffers)
             {
                 m_device->DestroyBuffer(buffer);
             }
@@ -118,6 +105,12 @@ public:
 
             m_device->Destroy();
             m_device.Reset();
+        }
+        if (m_profile.is_open() && m_shutdownStart != std::chrono::steady_clock::time_point{})
+        {
+            m_profile << "rhi_shutdown=1 wall_ms="
+                      << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_shutdownStart).count()
+                      << '\n';
         }
         std::vector<spdlog::sink_ptr>& sinks = spdlog::default_logger()->sinks();
         sinks.erase(std::remove(sinks.begin(), sinks.end(), m_log), sinks.end());
@@ -148,6 +141,10 @@ public:
                 platform::NativeWindow::WaitEvents(1.0 / 15.0, redraw);
             }
         }
+        if (m_profile.is_open())
+        {
+            m_shutdownStart = std::chrono::steady_clock::now();
+        }
         if (result == RuntimeExit::Success && (!valid || (!m_options.batch.empty() && !m_batchDone)))
         {
             result = RuntimeExit::Renderer;
@@ -156,6 +153,11 @@ public:
         {
             m_device->WaitForPreviousFrames();
             m_device->GetRDGMetrics().CollectGPUResults();
+        }
+        if (result == RuntimeExit::Success && m_options.traceDraws && !WriteDrawTrace())
+        {
+            m_error = "Could not verify the captured G-buffer indirect commands";
+            result  = RuntimeExit::Renderer;
         }
         if (result == RuntimeExit::Success && !m_options.profile.empty())
         {
@@ -186,6 +188,16 @@ private:
         if (!valid)
         {
             m_error = "Camera path pose at frame " + std::to_string(frame) + " is not a valid camera";
+        }
+        else if (m_options.worldPrefetchFrames && frame <= UINT64_MAX - m_options.worldPrefetchFrames && m_rendering->GetScene()
+                 && m_rendering->GetScene()->GetWorldStreamingStats())
+        {
+            NavigationCamera preview;
+            const uint64_t   next = frame + m_options.worldPrefetchFrames;
+            if (preview.SetState(CameraPathState(m_options.cameraKeys, next, m_camera.GetState())))
+            {
+                m_rendering->GetScene()->PrefetchWorldView(preview.GetCamera());
+            }
         }
         return valid;
     }
@@ -432,7 +444,7 @@ private:
         bool       valid  = m_server->RequestDeferredLightingRenderer()->WasGICaptureRecorded();
         if (!valid)
         {
-            m_error = "GI crop requires screen probes or per-pixel-diffuse and four-sample receiver coverage on " + path;
+            m_error = "GI crop requires per-pixel-diffuse and four-sample receiver coverage on " + path;
         }
         else
         {
@@ -605,103 +617,6 @@ private:
         return valid;
     }
 
-    // The diagnostic replaces the last two frames' traces with the 16x16 counting variant. Counting
-    // keeps the pixel estimator without ReSTIR at full GI resolution (HybridGIRenderer), so its first
-    // frame is a resize reset; the last frame is logged after a regular one.
-    bool BeginRayCountCapture()
-    {
-        const rc::RenderView view = m_target->GetView();
-        RHIBufferCreateInfo  info;
-        info.size         = rc::HybridGIRenderer::GetRayCountCaptureBytes(view.width, view.height);
-        info.allocateType = RHIBufferAllocateType::eGPU;
-        info.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eTransferSrcBuffer);
-        m_rayCountBuffers[0] = m_device->CreateBuffer(info);
-        info.allocateType    = RHIBufferAllocateType::eCPURead;
-        info.usageFlags      = 0;
-        info.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
-        m_rayCountBuffers[1]         = m_device->CreateBuffer(info);
-        rc::HybridGIRenderer* hybrid = m_server->RequestDeferredLightingRenderer()->GetHybridGI();
-        const bool            valid  = m_rayCountBuffers[0] != nullptr && m_rayCountBuffers[1] != nullptr && hybrid != nullptr;
-        if (valid)
-        {
-            hybrid->SetRayCountCapture(m_rayCountBuffers[0], m_rayCountBuffers[1]);
-        }
-        else
-        {
-            m_error = "Cannot create the HybridTrace ray-count buffers";
-        }
-        return valid;
-    }
-
-    // Logs the frame's trace totals: compute rays, HW rays, field work and HW candidate-loop
-    // iterations, each per feature slot (sky, specular, bounce, reflection; hybrid_ray_counts.glsl).
-    bool FinishRayCountCapture()
-    {
-        m_device->WaitForPreviousFrames();
-        rc::HybridGIRenderer* hybrid = m_server->RequestDeferredLightingRenderer()->GetHybridGI();
-        const uint8_t* data  = hybrid != nullptr && hybrid->WereRayCountsRecorded() ? m_rayCountBuffers[1]->Map() : nullptr;
-        bool           valid = data != nullptr;
-        if (valid)
-        {
-            const glm::uvec2 extent = hybrid->GetGIExtent();
-            const uint64_t   tiles  = uint64_t((extent.x + 15u) / 16u) * ((extent.y + 15u) / 16u);
-            const uint32_t*  words  = reinterpret_cast<const uint32_t*>(data);
-            uint64_t         totals[ZEN_GI_TRACE_COUNT_WORDS]{};
-            for (uint64_t tile = 0; tile < tiles; ++tile)
-            {
-                for (uint32_t word = 0; word < ZEN_GI_TRACE_COUNT_WORDS; ++word)
-                {
-                    totals[word] += words[tile * ZEN_GI_TRACE_COUNT_WORDS + word];
-                }
-            }
-            uint64_t        breakdown[8]{};
-            const uint32_t* pixels = words + tiles * ZEN_GI_TRACE_COUNT_WORDS;
-            for (uint64_t pixel = 0; pixel < uint64_t(extent.x) * extent.y; ++pixel)
-            {
-                for (uint32_t counter = 0; counter < 8; ++counter)
-                {
-                    breakdown[counter] += pixels[pixel * 8u + counter];
-                }
-            }
-            LOGI("ZenApp trace breakdown: GI={}, hit_light={}, hit_sky={}, reflection={}", breakdown[0], breakdown[1],
-                 breakdown[2], breakdown[3]);
-            const std::string prefix = !m_options.profile.empty() ? m_options.profile : m_options.logPath;
-            if (!prefix.empty())
-            {
-                const std::string path = fmt::format("{}.trace-{}.bin", prefix, GetSceneFrame());
-                std::ofstream     dump(std::filesystem::u8path(path), std::ios::binary);
-                // Header: magic GITR, version, GI extent, words per texel, reserved.
-                const uint32_t header[] = {0x52544947u, 1u, extent.x, extent.y, 8u, 0u};
-                dump.write(reinterpret_cast<const char*>(header), sizeof(header));
-                dump.write(reinterpret_cast<const char*>(pixels),
-                           static_cast<std::streamsize>(uint64_t(extent.x) * extent.y * 8u * sizeof(uint32_t)));
-                dump.close();
-                valid = dump.good();
-                if (!valid)
-                {
-                    m_error = "Cannot write the per-texel trace breakdown";
-                }
-            }
-            m_rayCountBuffers[1]->Unmap();
-            const char* const groups[] = {"compute", "hardware", "field", "candidates"};
-            for (uint32_t group = 0; group < 4; ++group)
-            {
-                const uint64_t* value = totals + group * 4u;
-                LOGI("ZenApp hybrid ray counts: frame={}, gi={}x{}, tiles={}, {}=[{}, {}, {}, {}]", GetSceneFrame(), extent.x,
-                     extent.y, tiles, groups[group], value[0], value[1], value[2], value[3]);
-            }
-        }
-        else
-        {
-            m_error = "The HybridTrace ray counts were not recorded";
-        }
-        if (hybrid != nullptr && GetSceneFrame() >= m_options.frames)
-        {
-            hybrid->SetRayCountCapture(nullptr, nullptr);
-        }
-        return valid;
-    }
-
     bool RenderIteration()
     {
         platform::NativeWindow& window = *m_session->GetWindow();
@@ -781,6 +696,14 @@ private:
             LOGI("Command-line override: RHI mode {}",
                  m_setup.run.rhiMode == RHIExecutionMode::eThreaded ? "threaded" : "inline");
         }
+        if (m_options.materialMipSkip > 0)
+        {
+            LOGI("Command-line diagnostic: material mip skip {}", m_options.materialMipSkip);
+        }
+        if (m_options.traceResidency)
+        {
+            LOGI("Command-line diagnostic: residency trace enabled");
+        }
         RuntimeExit result = m_logReady ? RuntimeExit::Package : RuntimeExit::Setup;
         bool        valid  = m_logReady && (m_options.batch.empty() || !IsRTSSLoaded());
         if (m_logReady && !valid)
@@ -792,6 +715,17 @@ private:
             asset::SceneImportRequest request{m_setup.packagePath};
             request.readWorkers               = static_cast<uint32_t>(m_options.readWorkers);
             request.retainCanonicalAsset      = false;
+            request.geometryPageDirectory     = m_options.geometryPageDirectory;
+            request.world.radiusMeters        = double(m_options.worldRadiusMeters);
+            request.world.preloadMeters       = double(m_options.worldPreloadMeters);
+            request.world.hysteresisMeters    = double(m_options.worldHysteresisMeters);
+            request.world.rebaseMeters        = double(m_options.worldRebaseMeters);
+            request.world.center              = m_setup.rendering.normalizationCenter;
+            request.world.scale               = m_setup.rendering.normalizationScale;
+            request.world.eye = m_options.cameraKeys.empty() ? m_setup.camera.eye
+                                                             : CameraPathState(m_options.cameraKeys, 1, m_setup.camera).eye;
+            request.deferIndexedPayloads =
+                (m_options.materialMipSkip != 0 || m_options.textureStreaming) && !m_options.traceResidency;
             const Clock::time_point readStart = profiling ? Clock::now() : Clock::time_point{};
             asset::SceneLoadResult  loaded    = asset::LoadScene(request);
             if (profiling)
@@ -877,9 +811,47 @@ private:
             {
                 m_rendering = MakeUnique<rc::SceneRendering>(*m_device);
                 m_rendering->InitializeEnvironment(m_setup.defaultEnvironment, m_setup.rendering.environment);
-                valid = m_camera.SetState(m_setup.camera) && m_rendering->PrepareScene(*m_loaded, m_camera.GetCamera(), m_error)
-                     && m_rendering->CommitScene(m_error)
+                UniquePtr<ResidencyTraceCollector> residencyTrace;
+                rc::SceneTextureVisitor            visitTexture;
+                if (m_options.traceResidency)
+                {
+                    residencyTrace = MakeUnique<ResidencyTraceCollector>(m_loaded->scene->GetComponents<sg::Texture>().size());
+                    ResidencyTraceCollector* collector = residencyTrace.Get();
+                    visitTexture                       = [collector](const sg::Texture& source, const sg::Texture& resident) {
+                        collector->Visit(source, resident);
+                    };
+                }
+                valid = m_camera.SetState(m_setup.camera)
+                     && m_rendering->PrepareScene(*m_loaded, m_camera.GetCamera(), m_error, visitTexture,
+                                                  m_options.materialMipSkip, m_options.textureStreaming,
+                                                  m_options.geometryPoolMiB << 20);
+                if (residencyTrace)
+                {
+                    residencyTrace->ClearTransientReferences();
+                }
+                valid = valid && m_rendering->CommitScene(m_error)
                      && m_rendering->ApplyRenderingSettings(startupSettings, true, m_error);
+                if (valid && m_options.geometryError && m_rendering->GetScene())
+                {
+                    valid = m_rendering->GetScene()->SetGeometryErrorPixels(*m_options.geometryError);
+                }
+                if (valid && m_options.textureStreaming && m_rendering->GetScene())
+                {
+                    m_rendering->GetScene()->SetTexturePoolBytes(m_options.texturePoolMiB << 20);
+                    LOGI("Texture streaming enabled with {} eligible images and {} MiB pool",
+                         m_rendering->GetScene()->GetStreamableTextureIndices().size(), m_options.texturePoolMiB);
+                }
+                if (valid && residencyTrace)
+                {
+                    valid = m_rendering->GetScene() != nullptr;
+                    if (!valid)
+                    {
+                        m_error = "Residency trace requires a renderable scene";
+                    }
+                    valid = valid
+                         && residencyTrace->WriteJsonl(m_options.profile + ".residency.jsonl", *m_rendering->GetScene(),
+                                                       m_error);
+                }
             }
             if (valid)
             {
@@ -958,6 +930,84 @@ private:
         m_profile << '\n';
     }
 
+    bool PrepareDrawTrace(uint64_t previousFrame)
+    {
+        if (!m_drawReadback)
+        {
+            const rc::RenderScene* scene      = m_rendering->GetScene();
+            uint64_t               candidates = 0;
+            for (uint32_t slot = 0; scene && slot < scene->GetInstanceCount(); ++slot)
+            {
+                candidates += scene->GetPrimitiveCount(slot);
+            }
+            // Cell admission can change the draw count after capture setup.
+            // Append the actual commands so in-flight frames never alias.
+            constexpr uint64_t limit = 256ull << 20;
+            const bool         world = scene && scene->GetWorldStreamingStats();
+            if (candidates && m_options.frames
+                && (world || candidates <= limit / sizeof(rc::DrawIndexedIndirectCommand) / m_options.frames))
+            {
+                m_drawCapacity = world ? limit : candidates * sizeof(rc::DrawIndexedIndirectCommand) * m_options.frames;
+                RHIBufferCreateInfo info{};
+                info.size         = m_drawCapacity;
+                info.allocateType = RHIBufferAllocateType::eCPURead;
+                info.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
+                m_drawReadback = m_device->CreateBuffer(info);
+                m_drawCounts.reserve(static_cast<size_t>(m_options.frames));
+            }
+        }
+        const bool valid = m_drawReadback && m_drawOffset < m_drawCapacity && previousFrame < m_options.frames
+                        && previousFrame == m_drawCounts.size();
+        if (valid)
+        {
+            m_server->RequestDeferredLightingRenderer()->SetCullingCapture(
+                {m_drawReadback, m_drawOffset, m_drawCapacity - m_drawOffset});
+        }
+        else
+        {
+            m_error = "Cannot reserve a contiguous G-buffer command trace within 256 MiB";
+        }
+        return valid;
+    }
+
+    bool WriteDrawTrace()
+    {
+        // Run() already waited for the last submitted frames before mapping.
+        bool           valid  = m_drawReadback && !m_drawCounts.empty() && !m_device->AreSubmissionsBlocked()
+                             && m_device->PollFrameSubmissions(true);
+        const uint8_t* mapped = valid ? m_drawReadback->Map() : nullptr;
+        valid                 = mapped != nullptr;
+        uint64_t offset       = 0;
+        for (size_t frame = 0; valid && frame < m_drawCounts.size(); ++frame)
+        {
+            const rc::DrawIndexedIndirectCommand* draws =
+                reinterpret_cast<const rc::DrawIndexedIndirectCommand*>(mapped + offset);
+            offset              += m_drawCounts[frame] * sizeof(rc::DrawIndexedIndirectCommand);
+            uint64_t candidates = 0;
+            uint64_t submitted  = 0;
+            uint32_t visible    = 0;
+            for (uint32_t i = 0; valid && i < m_drawCounts[frame]; ++i)
+            {
+                const rc::DrawIndexedIndirectCommand& draw = draws[i];
+                valid =
+                    draw.instanceCount <= 1 && draw.indexCount % 3 == 0 && draw.firstInstance == i && draw.vertexOffset == 0;
+                candidates += draw.indexCount / 3;
+                visible    += draw.instanceCount;
+                submitted  += uint64_t(draw.instanceCount) * (draw.indexCount / 3);
+            }
+            if (valid)
+            {
+                m_profile << "gbuffer_frame=" << frame + 1 << " candidates=" << m_drawCounts[frame] << " visible=" << visible
+                          << " candidate_triangles=" << candidates << " submitted_triangles=" << submitted << '\n';
+            }
+        }
+        if (mapped)
+        {
+            m_drawReadback->Unmap();
+        }
+        return valid;
+    }
+
     bool Frame()
     {
         const std::chrono::steady_clock::time_point frameStart    = std::chrono::steady_clock::now();
@@ -967,12 +1017,6 @@ private:
         if (!m_options.batch.empty())
         {
             m_session->SetInputCapture(true, true);
-            const rc::RendererServer& server = *m_server;
-            if (server.IsPreparingGI() || server.IsRefiningGI())
-            {
-                m_batchStart = previousFrame;
-                m_previousLighting.clear();
-            }
             const uint64_t frame = previousFrame + 1 - m_batchStart;
             captureTerms         = frame >= m_options.frames - 16 && (frame - (m_options.frames - 16)) % 16 == 0;
             if (captureTerms)
@@ -991,13 +1035,30 @@ private:
 #if defined(ZEN_RUNTIME_DIAGNOSTICS_UI)
         overlay = m_options.noUI ? nullptr : &m_overlay;
 #endif
-        const bool countRays = m_options.hybridRayCounts && previousFrame + 2 >= m_options.frames;
-        const bool giReady   = m_options.giEntryFrame != previousFrame + 1
-                            || m_rendering->ApplyRenderingSettings(m_setup.rendering, false, m_error);
-        bool valid           = giReady && PrepareLuminanceCapture(previousFrame + 1)
-                            && (!countRays || m_rayCountBuffers[0] != nullptr || BeginRayCountCapture())
-                            && (m_options.cameraKeys.empty() || ApplyCameraPath(previousFrame + 1))
-                            && (m_options.lightKeys.keys.empty() || ApplyLightPath(previousFrame + 1)) && m_session->Render(overlay);
+        const bool giReady = m_options.giEntryFrame != previousFrame + 1
+                          || m_rendering->ApplyRenderingSettings(m_setup.rendering, false, m_error);
+        bool valid         = giReady && (!m_options.traceDraws || PrepareDrawTrace(previousFrame))
+                          && PrepareLuminanceCapture(previousFrame + 1)
+                          && (m_options.cameraKeys.empty() || ApplyCameraPath(previousFrame + 1))
+                          && (m_options.lightKeys.keys.empty() || ApplyLightPath(previousFrame + 1)) && m_session->Render(overlay);
+        if (m_options.traceDraws)
+        {
+            m_server->RequestDeferredLightingRenderer()->SetCullingCapture({});
+            if (valid && GetSceneFrame() > previousFrame)
+            {
+                const rc::SceneCullingResult& draws = m_server->GetRenderingStatus().gpuCulling;
+                valid = draws.captured && draws.status == rc::SceneCullingStatus::eCulled && draws.candidateCount;
+                if (valid)
+                {
+                    m_drawCounts.push_back(draws.candidateCount);
+                    m_drawOffset += draws.candidateCount * sizeof(rc::DrawIndexedIndirectCommand);
+                }
+                else
+                {
+                    m_error = "G-buffer indirect commands unavailable on the requested frame";
+                }
+            }
+        }
         if (!m_options.batch.empty() && GetSceneFrame() - m_batchBegin > 4096)
         {
             // Preparation, refinement and convergence share this budget.
@@ -1006,7 +1067,6 @@ private:
         }
         if (valid && GetSceneFrame() > previousFrame)
         {
-            valid = !countRays || FinishRayCountCapture();
             if (valid && captureTerms)
             {
                 valid = !IsRTSSLoaded();
@@ -1034,18 +1094,52 @@ private:
                 const RHIGPUMemoryStats memory = m_device->GetGPUMemoryStats();
                 const double            frameMilliseconds =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameStart).count();
-                const RHIWorkerTimes times = m_device->GetRHIThreadMetrics().workerTimeNS;
-                m_profile << "rhi_frame=" << GetSceneFrame();
+                const RHIThreadMetrics threadMetrics = m_device->GetRHIThreadMetrics();
+                const RHIWorkerTimes&  times         = threadMetrics.workerTimeNS;
+                const uint64_t         frame         = GetSceneFrame();
+                m_profile << "rhi_frame=" << frame;
                 WriteWorkerTimes(m_previousWorkerTimes, times);
                 m_previousWorkerTimes = times;
-                m_profile << "scene_frame=" << GetSceneFrame() << " gpu_culling_requested=" << m_options.gpuCulling
+                m_profile << "scene_frame=" << frame << " gpu_culling_requested=" << m_options.gpuCulling
                           << " gpu_culling_path=" << rc::SceneCullingStatusName(culling.status)
                           << " candidates=" << culling.candidateCount << " uploaded_bytes=" << culling.uploadedBytes
                           << " fallback=" << std::quoted(rc::SceneCullingFallbackReason(culling.status))
-                          << " frame_cpu_ms=" << frameMilliseconds << " gi_preparing=" << server.IsPreparingGI()
-                          << " gi_active=" << (giExtent.x > 0 && giExtent.y > 0) << " gi_refining=" << server.IsRefiningGI()
+                          << " frame_cpu_ms=" << frameMilliseconds << " gi_preparing=0"
+                          << " gi_active=" << (giExtent.x > 0 && giExtent.y > 0) << " gi_refining=0"
                           << " gpu_allocated_bytes=" << memory.deviceLocalBytes
                           << " gpu_peak_allocated_bytes=" << memory.peakDeviceLocalBytes << '\n';
+                if (const rc::WorldStreamingStats* world = m_rendering->GetScene()->GetWorldStreamingStats())
+                {
+                    const std::streamsize precision = m_profile.precision();
+                    m_profile << "world_frame=" << frame << " generation=" << world->generation
+                              << " origin_revision=" << world->originRevision << std::setprecision(17)
+                              << " origin_x_m=" << world->renderOriginMeters.x << " origin_y_m=" << world->renderOriginMeters.y
+                              << " origin_z_m=" << world->renderOriginMeters.z << std::setprecision(static_cast<int>(precision))
+                              << " cells=" << world->activeCells << " models=" << world->activeModels
+                              << " directory_bytes=" << world->directoryBytes << " reader_bytes=" << world->activeBytes
+                              << " peak_overlap_bytes=" << world->peakOverlapBytes
+                              << " cell_read_bytes=" << world->manifestReadBytes << " opened_cells=" << world->openedCells
+                              << " opened_models=" << world->openedModels << " accepted=" << world->accepted
+                              << " rejected=" << world->rejected << " queued=" << world->queued << " failed=" << world->failed
+                              << " added_slots=" << world->addedSlots << " reused_slots=" << world->reusedSlots
+                              << " uploaded_models=" << world->uploadedModels << " released_models=" << world->releasedModels
+                              << " model_pool_bytes=" << world->modelPoolBytes << " model_used_bytes=" << world->modelUsedBytes
+                              << " model_retiring_bytes=" << world->modelRetiringBytes
+                              << " protected_frames=" << world->protectedFrames << " ready_ms=" << world->readyMS << '\n';
+                }
+                if (m_options.geometryPoolMiB)
+                {
+                    m_profile << "geometry_frame=" << frame << " state=";
+                    WriteGeometryStreamingJson(m_profile, m_rendering->GetScene());
+                    m_profile << '\n';
+                }
+                if (m_options.textureStreaming)
+                {
+                    m_profile << "texture_frame=" << frame << " state=";
+                    WriteTextureStreamingJson(m_profile, *m_device, m_rendering->GetScene());
+                    m_profile << '\n';
+                }
+                WriteMemoryFrame(m_profile, frame, m_session->GetSceneMetrics().execution, *m_device, memory, threadMetrics);
             }
             const glm::uvec4 extents(giExtent, view.width, view.height);
             if (GetSceneFrame() == 1 || extents != m_reportedExtents)
@@ -1057,9 +1151,8 @@ private:
                      m_setup.run.rhiMode == RHIExecutionMode::eThreaded ? "threaded" : "inline",
                      GetRayProviderName(gi, m_setup.rendering.gi.cone.rayProvider),
                      m_device->GetGPUInfo().rayQuery.IsUsable() ? "available" : "unavailable", overlay != nullptr);
-                LOGI("ZenApp GI: gather={}, hardware-mask={}, field-traversal={}, voxel-lighting={}",
-                     GatherName(activeGI ? hybrid : nullptr), gi != nullptr ? gi->GetHardwareFeatureMask() : 0u,
-                     gi != nullptr && gi->UsesFieldTraversal(), gi != nullptr && gi->UsesVoxelLighting());
+                LOGI("ZenApp GI: gather={}, hardware-mask={}", GatherName(activeGI ? hybrid : nullptr),
+                     gi != nullptr ? gi->GetHardwareFeatureMask() : 0u);
                 LOGI("ZenApp GI extent: {}x{}, output={}x{}", giExtent.x, giExtent.y, view.width, view.height);
             }
             if (GetSceneFrame() == 1)
@@ -1110,7 +1203,7 @@ private:
         m_profile << rc::RDGMetrics::Format(sample) << '\n';
     }
 
-    bool WriteFrameSummary(const std::string& path)
+    bool WriteFrameSummary(const std::string& path, bool includeMemoryBreakdown = false)
     {
         const rc::RenderView          view   = m_target ? m_target->GetView() : rc::RenderView{};
         const platform::NativeWindow* window = m_session ? m_session->GetWindow() : nullptr;
@@ -1123,10 +1216,10 @@ private:
         const rc::VoxelGIRenderer*    gi       = server.RequestVoxelGI();
         const glm::uvec2              giExtent = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
         const bool                    activeGI         = hybrid != nullptr && hybrid->IsHistoryValid();
-        const bool probes = activeGI && (hybrid->GetScreenProbeCount() != 0u || hybrid->GetRecordedSettings().perPixelDiffuse);
-        const rc::VoxelGISettings&    recordedSettings = activeGI ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.cone;
-        const bool    seed = hybrid != nullptr && hybrid->GetWorldCacheCapacity() != 0 && gi != nullptr
-                          && recordedSettings.worldCacheSeed && !probes;
+        const rc::VoxelGISettings&     recordedSettings = activeGI ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.cone;
+        const rc::MaterialMipSkipStats mipSkip          = m_rendering && m_rendering->GetScene()
+                                                            ? m_rendering->GetScene()->GetMaterialMipSkipStats()
+                                                            : rc::MaterialMipSkipStats{};
         std::ofstream summary(std::filesystem::u8path(path));
         const Mat4    projectionView = m_camera.GetCamera().GetProjectionMatrix() * m_camera.GetCamera().GetViewMatrix();
         summary << "{\"projectionViewBits\":[";
@@ -1137,7 +1230,6 @@ private:
                 summary << (column == 0 && row == 0 ? "" : ",") << glm::floatBitsToUint(projectionView[column][row]);
             }
         }
-        const bool receiverHistory = recordedSettings.temporal || recordedSettings.reblur;
         summary << "],\"scenePathKeyFrame\":" << (m_appliedPose ? m_appliedPose->frame : 0u)
                 << ",\"sceneFrames\":" << GetSceneFrame() << ",\"sceneSeconds\":" << GetSceneSeconds()
                 << ",\"width\":" << view.width << ",\"height\":" << view.height << ",\"framebufferWidth\":" << framebuffer.width
@@ -1146,101 +1238,104 @@ private:
                 << ",\"backend\":" << std::quoted(GetRayProviderName(gi, m_setup.rendering.gi.cone.rayProvider))
                 << ",\"giMethod\":"
                 << std::quoted(gi != nullptr ? rc::GetGIMethodName(rc::GetGIMethod(recordedSettings)) : "inactive")
-                << ",\"gather\":" << std::quoted(GatherName(hybrid)) << ",\"freezeDiffuseSampling\":"
-                << (activeGI && recordedSettings.perPixelDiffuse && recordedSettings.freezeDiffuseSampling ? "true" : "false")
+                << ",\"gather\":" << std::quoted(GatherName(hybrid))
+                << ",\"freezeDiffuseSampling\":" << (activeGI && recordedSettings.freezeDiffuseSampling ? "true" : "false")
                 << ",\"specularGI\":" << (activeGI && recordedSettings.specularOcclusion ? "true" : "false")
-                << ",\"giHigherBounces\":"
-                << std::quoted(activeGI && recordedSettings.UsesHigherBounces()
-                                   ? rc::GetGIHigherBouncesName(recordedSettings.higherBounces)
-                                   : "off")
                 << ",\"giWidth\":" << giExtent.x << ",\"giHeight\":" << giExtent.y
-                << ",\"referenceSamples\":" << (gi != nullptr ? recordedSettings.referenceSamples : 0u)
-                << ",\"referenceTileStride\":" << (gi != nullptr ? recordedSettings.referenceTileStride : 1u)
                 << ",\"samplingPhase\":" << (gi != nullptr ? recordedSettings.samplingPhase : 0u)
-                << ",\"historyFrames\":" << (activeGI && recordedSettings.temporal ? recordedSettings.historyFrames : 0u)
-                << ",\"atrousPasses\":" << (activeGI && recordedSettings.filter ? recordedSettings.atrousPasses : 0u)
-                << ",\"reblur\":" << (activeGI && recordedSettings.reblur ? "true" : "false") << ",\"giDenoiser\":"
-                << (activeGI && (!probes || (recordedSettings.perPixelDiffuse && (receiverHistory || recordedSettings.filter)))
-                            && recordedSettings.referenceSamples == 0
-                        ? "true"
-                        : "false")
-                << ",\"perPixelSpecularHistory\":"
-                << (activeGI && recordedSettings.perPixelDiffuse && recordedSettings.temporal && recordedSettings.specularOcclusion
-                        ? "true"
-                        : "false")
-                << ",\"glossyDenoiser\":"
-                << (probes && gi != nullptr && recordedSettings.specularOcclusion
-                            && (recordedSettings.glossyReflectionHistory || recordedSettings.FiltersProbes())
-                        ? "true"
-                        : "false")
-                << ",\"nativeShadowReuse\":"
-                << (probes && gi != nullptr && recordedSettings.nativeShadowReuse && gi->UsesRayTracingPipeline() ? "true"
-                                                                                                                  : "false")
-                << ",\"giTemporalFilter\":"
-                << (activeGI && recordedSettings.temporal && recordedSettings.referenceSamples == 0 ? "true" : "false")
-                << ",\"giSpatialFilter\":"
-                << (activeGI && recordedSettings.referenceSamples == 0 && recordedSettings.filter ? "true" : "false")
-                << ",\"diffuseProbeHistory\":" << (probes && recordedSettings.diffuseProbeHistory ? "true" : "false")
-                << ",\"specularProbeHistory\":"
-                << (probes && recordedSettings.specularOcclusion && recordedSettings.specularProbeHistory ? "true" : "false")
-                << ",\"roughReflectionHistory\":"
-                << (probes && recordedSettings.specularOcclusion && recordedSettings.roughReflectionHistory ? "true" : "false")
-                << ",\"roughReflectionSpatial\":"
-                << (probes && recordedSettings.UsesRoughReflectionSpatial() ? "true" : "false")
-                << ",\"glossyReflectionHistory\":"
-                << (probes && recordedSettings.specularOcclusion && recordedSettings.glossyReflectionHistory ? "true" : "false")
-                << ",\"worldCacheReuse\":"
-                << (hybrid && hybrid->GetWorldCacheCapacity() != 0 && recordedSettings.worldCacheReuse ? "true" : "false")
-                << ",\"skyGuideHistory\":" << (activeGI && recordedSettings.skyGuideHistory ? "true" : "false")
+                << ",\"perPixelReSTIR\":" << (activeGI && recordedSettings.UsesReceiverReuse() ? "true" : "false")
+                << ",\"reblur\":" << (activeGI && recordedSettings.reblur ? "true" : "false")
+                << ",\"giDenoiser\":" << (activeGI && recordedSettings.reblur ? "true" : "false") << ",\"nativeShadowReuse\":"
+                << (activeGI && gi != nullptr && recordedSettings.nativeShadowReuse && gi->UsesRayTracingPipeline() ? "true"
+                                                                                                                    : "false")
                 << ",\"restirHistory\":" << (activeGI && recordedSettings.restirHistory ? "true" : "false")
-                << ",\"outputHistory\":" << (activeGI && recordedSettings.outputHistory ? "true" : "false")
                 << ",\"rayTracingPipeline\":" << (gi != nullptr && gi->UsesRayTracingPipeline() ? "true" : "false")
-                << ",\"anchoredProbeHistoryFrames\":" << recordedSettings.anchoredProbeHistoryFrames
                 << ",\"sampleLocalLightsRequested\":" << (recordedSettings.sampleLocalLights ? "true" : "false")
-                << ",\"fastProbeGather\":" << (probes && recordedSettings.fastProbeGather ? "true" : "false")
-                << ",\"worldCacheSeed\":" << (seed ? "true" : "false")
                 << ",\"giSamplingFrame\":" << (hybrid != nullptr ? hybrid->GetSamplingFrame() : 0u)
                 << ",\"historyResetReason\":" << std::quoted(hybrid != nullptr ? hybrid->GetResetReason() : "inactive")
-                << ",\"radianceGeneration\":" << (gi != nullptr ? gi->GetRadianceGeneration() : 0u)
-                << ",\"worldCacheCapacity\":" << (hybrid != nullptr ? hybrid->GetWorldCacheCapacity() : 0u)
-                << ",\"stationaryReceiverFrames\":" << (probes ? hybrid->GetStationaryReceiverFrames() : 0u)
-                << ",\"screenProbeCount\":" << (hybrid != nullptr ? hybrid->GetScreenProbeCount() : 0u)
-                << ",\"radianceCacheKeyBits\":" << (m_device->GetGPUInfo().supportBufferInt64Atomics ? 64 : 32)
-                << ",\"bicubicHistory\":" << (!probes && gi != nullptr && recordedSettings.bicubicHistory ? "true" : "false")
-                << ",\"dataDrivenAntiLag\":"
-                << (!probes && gi != nullptr && recordedSettings.dataDrivenAntiLag ? "true" : "false")
-                << ",\"youngReceiverSamples\":"
-                << (!probes && gi != nullptr && recordedSettings.youngReceiverSamples ? "true" : "false")
-                << ",\"antiFirefly\":" << (!probes && gi != nullptr && recordedSettings.antiFirefly ? "true" : "false")
-                << ",\"footprintReceivers\":"
-                << (!probes && gi != nullptr && recordedSettings.footprintReceivers ? "true" : "false")
-                << ",\"restirSpatialSamples\":" << (!probes && gi != nullptr ? recordedSettings.restirSpatialSamples : 0u)
+                << ",\"restirSpatialSamples\":"
+                << (activeGI && recordedSettings.UsesReceiverReuse() && recordedSettings.restirSpatial
+                        ? recordedSettings.restirSpatialSamples
+                        : 0u)
                 << ",\"restirSpatialVisibility\":"
-                << (!probes && gi != nullptr && recordedSettings.restirSpatialVisibility ? "true" : "false")
+                << (activeGI && recordedSettings.UsesReceiverReuse() && recordedSettings.restirSpatialVisibility ? "true"
+                                                                                                                 : "false")
                 << ",\"hardwareFeatureMask\":" << (gi != nullptr ? gi->GetHardwareFeatureMask() : 0u)
-                << ",\"deviceMemoryLimitMB\":" << m_options.deviceMemoryLimitMB << ",\"tierFallback\":"
-                << std::quoted(gi != nullptr && gi->GetTierFallbackReason() != nullptr ? gi->GetTierFallbackReason() : "")
-                << ",\"fieldTraversal\":" << (gi != nullptr && gi->UsesFieldTraversal() ? "true" : "false")
-                << ",\"voxelLighting\":" << (gi != nullptr && gi->UsesVoxelLighting() ? "true" : "false")
+                << ",\"deviceMemoryLimitMB\":" << m_options.deviceMemoryLimitMB
+                << ",\"materialMipSkip\":" << m_options.materialMipSkip
+                << ",\"materialMipSkipUniqueImages\":" << mipSkip.uniqueImages
+                << ",\"materialMipSkipReducedImages\":" << mipSkip.reducedImages
+                << ",\"materialMipSkipReducedAuthoredImages\":" << mipSkip.reducedAuthoredImages
+                << ",\"materialMipSkipReducedGeneratedImages\":" << mipSkip.reducedGeneratedImages
+                << ",\"materialMipSkipExcludedSpatialAtlasImages\":" << mipSkip.excludedSpatialAtlasImages
+                << ",\"materialMipSkipExcludedOpacityImages\":" << mipSkip.excludedOpacityImages
+                << ",\"materialMipSkipExcludedSingleLevelBCImages\":" << mipSkip.excludedSingleLevelBCImages
+                << ",\"materialMipSkipExcludedSingleLevelImages\":" << mipSkip.excludedSingleLevelImages
+                << ",\"materialMipSkipExcludedInvalidImages\":" << mipSkip.excludedInvalidImages
+                << ",\"materialMipSkipAllocationBytes\":" << mipSkip.allocationBytes
+                << ",\"materialMipSkipOriginalLogicalBytes\":" << mipSkip.originalImageBytes
+                << ",\"materialMipSkipActualLogicalBytes\":" << mipSkip.actualImageBytes
+                << ",\"materialMipSkipOriginalUploadBytes\":" << mipSkip.originalUploadBytes
+                << ",\"materialMipSkipActualUploadBytes\":" << mipSkip.actualUploadBytes
+                << ",\"materialMipSkipIndexedReads\":" << mipSkip.indexedReads
+                << ",\"materialMipSkipIndexedStoredBytes\":" << mipSkip.indexedStoredBytes
+                << ",\"materialMipSkipIndexedDecodedBytes\":" << mipSkip.indexedDecodedBytes
+                << ",\"materialMipSkipWholeReads\":" << mipSkip.wholeReads
+                << ",\"materialMipSkipWholeStoredBytes\":" << mipSkip.wholeStoredBytes
+                << ",\"materialMipSkipWholeDecodedBytes\":" << mipSkip.wholeDecodedBytes
+                << ",\"materialMipSkipMaxReadBytes\":" << mipSkip.maxReadBytes
+                << ",\"tierFallback\":" << std::quoted(server.GetRenderingStatus().fallbackReason)
                 << ",\"asyncCompute\":" << std::quoted(rc::GetAsyncComputeStatusReason(m_device->GetAsyncComputeStatus()))
                 << ",\"lightingComponents\":" << ZEN_LIGHTING_CAPTURE_COMPONENTS
                 << ",\"hybridComponents\":" << ZEN_HYBRID_CAPTURE_COMPONENTS
                 << ",\"environmentCubeSize\":" << m_rendering->GetScene()->GetEnvTexture().pPrefiltered->GetWidth()
                 << ",\"temporalAARequested\":" << (m_options.temporalAA ? "true" : "false") << ",\"temporalAAResolved\":"
                 << (server.RequestDeferredLightingRenderer()->WasTemporalAAResolved() ? "true" : "false")
-                << ",\"receiverGIFilter\":" << (probes && receiverHistory ? "true" : "false")
+                << ",\"receiverGIFilter\":" << (activeGI && recordedSettings.reblur ? "true" : "false")
                 << ",\"gpuCullingRequested\":" << (m_options.gpuCulling ? "true" : "false")
                 << ",\"gpuCullingPath\":" << std::quoted(rc::SceneCullingStatusName(culling.status))
                 << ",\"gpuCullingFallbackReason\":" << std::quoted(rc::SceneCullingFallbackReason(culling.status))
                 << ",\"gpuCullingCandidates\":" << culling.candidateCount
-                << ",\"gpuCullingUploadedBytes\":" << culling.uploadedBytes << "}\n";
+                << ",\"gpuCullingUploadedBytes\":" << culling.uploadedBytes;
+        summary << ",\"perPixelSamples\":" << (activeGI ? recordedSettings.perPixelSamples : 0.0f);
+        if (activeGI && recordedSettings.reblur)
+        {
+            const ReblurSettings& reblur = recordedSettings.reblurSettings;
+            summary << ",\"reblurHistoryFrames\":" << reblur.historyFrames
+                    << ",\"reblurStabilizationFrames\":" << reblur.stabilizationFrames
+                    << ",\"reblurBlurRadius\":" << reblur.blurRadius
+                    << ",\"reblurDiffusePrepassRadius\":" << reblur.diffusePrepassRadius
+                    << ",\"reblurSpecularPrepassRadius\":" << reblur.specularPrepassRadius
+                    << ",\"reblurAntiFirefly\":" << (reblur.antiFirefly ? "true" : "false");
+        }
+        if (m_options.captureGI.z)
+        {
+            const glm::uvec4& region = m_options.captureGI;
+            summary << ",\"giCaptureRegion\":[" << region.x << ',' << region.y << ',' << region.z << ',' << region.w
+                    << "],\"giCaptureComponents\":" << ZEN_GI_CAPTURE_COMPONENTS;
+        }
+        if (includeMemoryBreakdown)
+        {
+            if (m_options.geometryPoolMiB)
+            {
+                summary << ",\"geometryStreaming\":";
+                WriteGeometryStreamingJson(summary, m_rendering ? m_rendering->GetScene() : nullptr);
+            }
+            if (m_options.textureStreaming)
+            {
+                summary << ",\"textureStreaming\":";
+                WriteTextureStreamingJson(summary, *m_device, m_rendering ? m_rendering->GetScene() : nullptr);
+            }
+            WriteProfileMemorySummaryJson(summary, m_rendering ? m_rendering->GetScene() : nullptr, gi);
+        }
+        summary << "}\n";
         summary.close();
         return summary.good();
     }
 
     bool WriteProfileSummary()
     {
-        return WriteFrameSummary(m_options.profile + ".summary.json")
+        return WriteFrameSummary(m_options.profile + ".summary.json", true)
             && WriteRuntimeLaunchSettings(std::filesystem::u8path(m_options.profile + ".setup.zenrender"), m_setup, m_error);
     }
 
@@ -1259,14 +1354,17 @@ private:
     std::string                      m_error;
     RHIWorkerTimes                   m_previousWorkerTimes{};
     std::ofstream                    m_profile;
+    std::chrono::steady_clock::time_point m_shutdownStart{};
     std::shared_ptr<RuntimeLog>      m_log;
     bool                             m_logReady{false};
     bool                             m_cullingReported{false};
     glm::uvec4                       m_reportedExtents{0};
     rc::SceneCullingResult           m_lastSceneCulling;
     RHIBuffer*                       m_captureBuffers[4]{};
-    RHIBuffer*                       m_rayCountBuffers[2]{};
-    HeapVector<Vec4>                 m_previousLighting;
+    RHIBuffer*                            m_drawReadback{nullptr};
+    uint64_t                              m_drawCapacity{0}, m_drawOffset{0};
+    HeapVector<uint32_t>                  m_drawCounts;
+    HeapVector<Vec4>                      m_previousLighting;
     size_t                           m_batchIndex{0};
     uint64_t                         m_batchStart{0};
     uint64_t                         m_batchBegin{0};

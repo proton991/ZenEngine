@@ -11,6 +11,82 @@ namespace zen::editor
 {
 namespace
 {
+void DrawTextureResidency(EditorController& editor)
+{
+    if (ImGui::CollapsingHeader("Texture streaming"))
+    {
+        EditorViewport& viewport = editor.GetViewport();
+        ImGui::BeginDisabled(editor.GetLoadState().IsActive());
+        ImGui::Checkbox("Stream indexed textures on open", &viewport.streamTexturesOnOpen);
+        ImGui::EndDisabled();
+        DrawHint("Reopen the scene to switch modes. Leave streaming off to load full detail.");
+        int pool = viewport.GetTexturePoolMiB();
+        if (ImGui::InputInt(PropertyLabel("Pool (MiB)").c_str(), &pool, 64, 512))
+        {
+            viewport.SetTexturePoolMiB(pool);
+        }
+        ImGui::Checkbox("Show residency over scene", &viewport.showTextureResidency);
+        const rc::RenderScene*      scene     = viewport.GetRenderScene();
+        const rc::TextureStreaming* streaming = scene ? scene->GetTextureStreaming() : nullptr;
+        if (streaming)
+        {
+            const rc::TextureStreamingStats& stats = streaming->GetStats();
+            constexpr double                 mib   = 1024.0 * 1024.0;
+            ImGui::Text("Material images  %.1f / %.0f MiB", stats.physicalBytes / mib, stats.poolLimitBytes / mib);
+            ImGui::Text("Reserved  %.1f MiB   Retiring  %.1f MiB", stats.reservedBytes / mib, stats.retiringBytes / mib);
+            ImGui::Text("Missing  %u of %u   Visible  %u", stats.missingDetailImages, stats.trackedImages,
+                        stats.missingVisibleImages);
+            ImGui::Text("Reads  %u   Stored limit  %.1f MiB", stats.pendingReadJobs, stats.pendingStoredBytes / mib);
+            ImGui::Text("Ready to upload  %.1f MiB", stats.pendingUploadBytes / mib);
+            ImGui::Text("Promotions  %llu   Demotions  %llu", stats.promotions, stats.demotions);
+            ImGui::Text("Pressure evictions  %llu   Failures  %llu", stats.pressureEvictions, stats.failures);
+            ImGui::Text("Waiting for detail  %llu frames", stats.timeToDetailFrames);
+            ImGui::Text("Longest wait  %llu frames", stats.longestDetailWaitFrames);
+            if (stats.pressureCause)
+            {
+                DrawStatusText(GetEditorPalette().warning, "Over budget. Pinned textures remain available.");
+            }
+            DrawHint("Level 0 is full resolution. Shared images appear once.");
+            if (ImGui::BeginTable("TextureLevels", 4,
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                                  ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 9)))
+            {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                for (const char* title : {"Image", "Wanted", "Resident", "Fallback"})
+                {
+                    ImGui::TableSetupColumn(title);
+                }
+                ImGui::TableHeadersRow();
+                const HeapVector<rc::TextureStreamingImageStatus>& images = streaming->GetImageStatuses();
+                ImGuiListClipper                                   clip;
+                clip.Begin(static_cast<int>(images.size()));
+                while (clip.Step())
+                {
+                    for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i)
+                    {
+                        const rc::TextureStreamingImageStatus& image = images[i];
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%u", image.logicalIndex);
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%u", image.requestedFirstLevel);
+                        ImGui::TableNextColumn();
+                        const bool missing = image.residentFirstLevel > image.requestedFirstLevel;
+                        ImGui::TextColored(missing ? GetEditorPalette().warning : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%u",
+                                           image.residentFirstLevel);
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%u", image.fallbackFirstLevel);
+                    }
+                }
+                ImGui::EndTable();
+            }
+        }
+        else
+        {
+            ImGui::TextDisabled("%s", scene ? "Full residency or no eligible images" : "No active scene");
+        }
+    }
+}
+
 const char* GetLightTypeName(rc::SceneLightType type)
 {
     return type == rc::SceneLightType::ePoint ? "Point" : type == rc::SceneLightType::eSpot ? "Spot" : "Directional";
@@ -174,6 +250,14 @@ private:
             }
 
             changed |= ImGui::Checkbox("Show skybox", &settings.skybox);
+
+            changed                |= ImGui::Checkbox("Filmic tone mapping", &draft.toneMapping.filmic);
+            constexpr float limit  = rc::ToneMappingSettings::MaxExposureEV;
+            changed |= ImGui::SliderFloat(PropertyLabel("Display exposure").c_str(), &draft.toneMapping.exposureEV, -limit,
+                                          limit, "%+.2f EV", ImGuiSliderFlags_AlwaysClamp);
+            changed |= ImGui::SliderFloat(PropertyLabel("Display contrast").c_str(), &draft.toneMapping.contrast, 1.0f,
+                                          rc::ToneMappingSettings::MaxContrast, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            DrawHint("+1 EV doubles the light entering the tone curve. Contrast increases separation around middle gray.");
 
             if (changed)
             {
@@ -457,9 +541,11 @@ private:
         {
             ImGui::BeginDisabled(!editor.GetViewport().HasScene() || editor.GetLoadState().IsActive());
             rc::RenderingSettings draft   = editor.GetRenderingState().GetDraft();
-            const bool            changed = ImGui::Checkbox("Normal maps", &draft.normalMaps);
+            bool                  changed = ImGui::Checkbox("Normal maps", &draft.normalMaps);
             DrawHint(
                 "Applies live and restarts GI history. Per-pixel ReSTIR GI always shades its diffuse-ray hits without normal maps.");
+            changed |= ImGui::Checkbox("Anisotropic filtering", &draft.anisotropicFiltering);
+            DrawHint("Uses up to 16x filtering for mipmapped materials at oblique angles where supported.");
             if (changed)
             {
                 editor.StageRenderingSettings(draft);
@@ -523,31 +609,25 @@ private:
                 draft.debug.output = rc::DebugOutput::eFinal;
             }
 
-            ui::GIControlsContext context;
-            context.showLegacyDenoisers = false;
-            const bool perPixel = rc::IsOptimalVoxelGIConfiguration(settings) ? snapshot.effectiveSettings.cone.perPixelDiffuse
-                                                                              : settings.cone.perPixelDiffuse;
-            if (!enabled || !perPixel)
+            bool temporalAA = snapshot.temporalAA;
+            if (ImGui::Checkbox("Temporal anti-aliasing (TAA)", &temporalAA))
             {
-                bool temporalAA = snapshot.temporalAA;
-                if (ImGui::Checkbox("Temporal anti-aliasing (TAA)", &temporalAA))
-                {
-                    editor.GetViewport().SetTemporalAAEnabled(temporalAA);
-                }
-                ImGui::SetItemTooltip("Accumulate final scene color independently of GI history.");
-                if (temporalAA && snapshot.temporalAA && !snapshot.temporalAAResolved)
-                {
-                    DrawHint("TAA is paused for this view.");
-                }
+                editor.GetViewport().SetTemporalAAEnabled(temporalAA);
+            }
+            ImGui::SetItemTooltip("Accumulate final scene color independently of GI and denoising.");
+            if (temporalAA && snapshot.temporalAA && !snapshot.temporalAAResolved)
+            {
+                DrawHint("TAA is paused for this view.");
             }
 
             ImGui::BeginDisabled(!enabled);
-            context.effective           = &snapshot.effectiveSettings;
-            context.hardwareReady       = snapshot.hardwareQueries;
-            context.reason              = snapshot.rayQueryReason.c_str();
-            context.rayQueries          = snapshot.rayQueriesSupported;
-            context.rayTracingPipeline  = snapshot.rayTracingPipelineSupported;
-            changed                    |= ui::DrawGIControls(settings, context);
+            ui::GIControlsContext context;
+            context.effective             = &snapshot.effectiveSettings;
+            context.hardwareReady        = snapshot.hardwareQueries;
+            context.reason               = snapshot.rayQueryReason.c_str();
+            context.rayQueries           = snapshot.rayQueriesSupported;
+            context.rayTracingPipeline   = snapshot.rayTracingPipelineSupported;
+            changed                     |= ui::DrawGIControls(settings, context);
             const rc::VoxelGIRuntimeSettings& shown =
                 rc::IsOptimalVoxelGIConfiguration(settings) ? snapshot.effectiveSettings : settings;
             if (settings.cone.shadows && !shown.cone.UsesRayShadows(snapshot.hardwareQueries))
@@ -614,23 +694,9 @@ private:
 
             int output                  = static_cast<int>(debug.output);
 
-            const char* outputs[]       = {"Final",
-                                           "Depth",
-                                           "Albedo",
-                                           "Normal (world)",
-                                           "Shadow",
-                                           "Voxels (3D)",
-                                           "Voxel slice",
-                                           "GI raw signal",
-                                           "GI output signal",
-                                           "GI history length",
-                                           "GI specular hit / miss",
-                                           "GI history rejection",
-                                           "GI reconstruction fallback",
-                                           "GI denoiser validation",
-                                           "GI radiance cache"};
-
-            bool changed                = ImGui::Combo(PropertyLabel("Output").c_str(), &output, outputs, 15);
+            const char* outputs[]       = {"Final",  "Depth",         "Albedo",          "Normal (world)",
+                                           "Shadow", "GI raw signal", "GI output signal"};
+            bool        changed = ImGui::Combo(PropertyLabel("Output").c_str(), &output, outputs, IM_ARRAYSIZE(outputs));
 
             if (changed)
             {
@@ -640,7 +706,6 @@ private:
 
                 debug.maximum = debug.output == rc::DebugOutput::eDepth && debug.linearDepth ? 10.0f : 1.0f;
 
-                debug.slice   = std::min(debug.slice, draft.gi.resolution - 1);
 
                 if (debug.lightId == 0 && !draft.lights.empty())
                 {
@@ -721,26 +786,6 @@ private:
                 changed |= ImGui::DragFloat(PropertyLabel("Range minimum").c_str(), &debug.minimum, 0.001f);
 
                 changed |= ImGui::DragFloat(PropertyLabel("Range maximum").c_str(), &debug.maximum, 0.001f);
-            }
-
-            if (debug.output == rc::DebugOutput::eVoxelSlice)
-            {
-                int axis            = static_cast<int>(debug.axis);
-
-                const char* axes[]  = {"X", "Y", "Z"};
-
-                changed            |= ImGui::Combo(PropertyLabel("Slice axis").c_str(), &axis, axes, 3);
-
-                debug.axis          = static_cast<uint32_t>(axis);
-
-                int slice           = static_cast<int>(debug.slice);
-
-                changed |=
-                    ImGui::SliderInt(PropertyLabel("Slice").c_str(), &slice, 0, static_cast<int>(draft.gi.resolution) - 1);
-
-                debug.slice = static_cast<uint32_t>(slice);
-
-                DrawHint("Surface albedo: mip 0 (only available mip)");
             }
 
             if (changed)
@@ -870,6 +915,8 @@ private:
         DrawTransparency(editor);
 
         DrawMaterials(editor);
+
+        DrawTextureResidency(editor);
 
         DrawDebug(editor, snapshot);
 

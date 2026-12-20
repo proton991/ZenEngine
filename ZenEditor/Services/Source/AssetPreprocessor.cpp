@@ -1,6 +1,7 @@
 #include "Editor/Services/AssetPreprocessor.h"
 #include "AssetLib/SceneImporter.h"
 #include "ZenAsset/Format/Utf8.h"
+#include "ZenAsset/Processor/Build.h"
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -35,6 +36,68 @@ std::string PathText(const std::filesystem::path& path)
 bool ValidText(const std::string& text)
 {
     return !text.empty() && text.find('\0') == std::string::npos && zenasset::IsValidUtf8(text);
+}
+
+bool ValidCommandLinePath(const std::filesystem::path& path)
+{
+    bool valid = !path.empty() && ValidText(PathText(path));
+#ifdef _WIN32
+    if (valid)
+    {
+        const std::wstring wide = path.wstring();
+        valid                   = !wide.empty() && wide.back() != L'\\' && wide.find(L'"') == std::wstring::npos
+                               && wide.find(L'\0') == std::wstring::npos && wide.find(L'\r') == std::wstring::npos
+                               && wide.find(L'\n') == std::wstring::npos;
+    }
+#endif
+    return valid;
+}
+
+// Inspect only the bounded manifest here. Import and cooking stay in the compiler process.
+std::string ReadPlacementManifest(const std::string&     path,
+                                  uint64_t               planningBytes,
+                                  std::filesystem::path& manifest,
+                                  std::string&           output,
+                                  size_t&                jobCount)
+{
+    std::error_code error;
+    std::string     failure;
+    if (ValidText(path))
+    {
+        manifest = std::filesystem::absolute(std::filesystem::u8path(path), error).lexically_normal();
+    }
+    if (error || !ValidCommandLinePath(manifest) || !std::filesystem::is_regular_file(manifest, error))
+    {
+        failure = "Choose an existing version 2 JSON placement manifest.";
+    }
+    else
+    {
+        zenasset::SceneBuildOptions limits;
+        limits.maxPlanningBytes                   = planningBytes;
+        const zenasset::SceneBuildManifest parsed = zenasset::ReadSceneBuildManifest(PathText(manifest), limits);
+        if (!parsed.status.Succeeded())
+        {
+            failure = parsed.status.message;
+        }
+        else if (parsed.version != 2)
+        {
+            failure = "Only version 2 placement manifests are supported.";
+        }
+        else
+        {
+            const std::filesystem::path assemblyFile = std::filesystem::u8path(parsed.assemblyOutput);
+            if (assemblyFile.has_parent_path() || assemblyFile.extension() != ".zenscene")
+            {
+                failure = "The manifest must specify a .zenscene file name.";
+            }
+            else
+            {
+                output   = PathText(std::filesystem::u8path(parsed.outputDirectory) / assemblyFile);
+                jobCount = parsed.jobs.size();
+            }
+        }
+    }
+    return failure;
 }
 
 void JsonString(std::ostream& stream, const std::string& text)
@@ -320,56 +383,86 @@ bool AssetPreprocessor::Start()
     {
         m_state->steps.clear();
         m_state->progressText.clear();
+        m_state->log = {};
+        m_state->output.clear();
     }
-    bool valid = idle && !sources.empty() && SimpleName(name) && ValidText(outputDirectory) && workers > 0 && workers <= 64;
+    bool        valid = idle && workers > 0 && workers <= 64 && planningBudgetMiB > 0;
+    std::string failureMessage;
+    if (idle && planningBudgetMiB == 0)
+    {
+        failureMessage = "Planning budget must be a positive MiB value.";
+    }
+    else if (idle && !valid)
+    {
+        failureMessage = "Choose between 1 and 64 import workers.";
+    }
+    const uint64_t        planningBudgetBytes = static_cast<uint64_t>(planningBudgetMiB) << 20;
     std::error_code       error;
     std::filesystem::path output, job, manifest;
-    if (valid)
+    std::string           expectedOutput;
+    size_t                jobCount = 0;
+    if (valid && inputMode == InputMode::Models)
     {
-        output = std::filesystem::absolute(std::filesystem::u8path(outputDirectory), error).lexically_normal();
-        valid  = !error;
+        valid = !sources.empty() && SimpleName(name) && ValidText(outputDirectory);
+        if (valid)
+        {
+            output = std::filesystem::absolute(std::filesystem::u8path(outputDirectory), error).lexically_normal();
+            valid  = !error;
+        }
+        if (valid)
+        {
+            expectedOutput = PathText(output / (name + ".zenscene"));
+            jobCount       = sources.size();
+        }
+    }
+    else if (valid)
+    {
+        failureMessage = ReadPlacementManifest(manifestPath, planningBudgetBytes, manifest, expectedOutput, jobCount);
+        valid          = failureMessage.empty();
     }
     if (valid)
     {
-        // A unique control directory keeps manifests/logs separate from published assets.
+        // A unique control directory keeps temporary manifests/logs separate from published assets.
         const int64_t               stamp     = std::chrono::steady_clock::now().time_since_epoch().count();
         const std::filesystem::path temporary = std::filesystem::temp_directory_path(error);
         job                                   = temporary / ("zenasset-job-" + std::to_string(stamp));
         valid                                 = !error && std::filesystem::create_directory(job, error) && !error;
-        manifest                              = job / "build.json";
         if (valid)
         {
             RemoveJob(m_state->job);
             m_state->job = job;
             m_state->log = CompilerLog{job / "compiler.log"};
+            if (inputMode == InputMode::Models)
+            {
+                manifest = job / "build.json";
+                std::ofstream file(manifest, std::ios::binary);
+                WriteManifest(file, *this, PathText(output));
+                file.close();
+                valid = bool(file);
+            }
         }
-    }
-    if (valid)
-    {
-        std::ofstream file(manifest, std::ios::binary);
-        WriteManifest(file, *this, PathText(output));
-        file.close();
-        valid = bool(file);
     }
     const std::filesystem::path compiler = FindCompiler();
     if (valid)
     {
-        valid = std::filesystem::is_regular_file(compiler, error) && !error;
+        valid = std::filesystem::is_regular_file(compiler, error) && !error && ValidCommandLinePath(compiler)
+             && ValidCommandLinePath(manifest);
+        if (!valid)
+        {
+            failureMessage = "Could not start. Check the compiler installation and manifest path.";
+        }
     }
     if (valid)
     {
-        m_state->succeeded       = false;
-        m_state->output          = PathText(output / (name + ".zenscene"));
-        m_state->steps           = HeapVector<uint32_t>(sources.size(), 0);
-        m_state->progressText    = "Starting model processing...";
-        m_state->nextLogRead     = {};
-        const std::string budget = std::to_string(CompilerMemoryBudget());
+        const std::string budget         = std::to_string(CompilerMemoryBudget());
+        const std::string planningBudget = std::to_string(planningBudgetBytes);
 #ifdef _WIN32
-        // Paths are generated/validated; neither may contain a quote on Windows.
+        // Paths are validated against quotes, newlines and trailing backslashes before command construction.
         const std::wstring  wideBudget(budget.begin(), budget.end());
+        const std::wstring  widePlanningBudget(planningBudget.begin(), planningBudget.end());
         const std::wstring  command = L"\"" + compiler.wstring() + L"\" build \"" + manifest.wstring() + L"\" --import-workers "
                                     + std::to_wstring(workers) + L" --job-memory " + wideBudget + L" --memory-budget "
-                                    + wideBudget + L" --progress on";
+                                    + wideBudget + L" --planning-budget " + widePlanningBudget + L" --progress on";
         HeapVector<wchar_t> arguments(command.data(), command.size());
         arguments.push_back(L'\0');
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -395,7 +488,7 @@ bool AssetPreprocessor::Start()
         }
 #else
         std::string                executable = compiler.string(), input = manifest.string(), count = std::to_string(workers);
-        std::string                jobBudget = budget, reservationBudget = budget;
+        std::string                jobBudget = budget, reservationBudget = budget, planning = planningBudget;
         char*                      arguments[] = {executable.data(),
                                                   const_cast<char*>("build"),
                                                   input.data(),
@@ -405,6 +498,8 @@ bool AssetPreprocessor::Start()
                                                   jobBudget.data(),
                                                   const_cast<char*>("--memory-budget"),
                                                   reservationBudget.data(),
+                                                  const_cast<char*>("--planning-budget"),
+                                                  planning.data(),
                                                   const_cast<char*>("--progress"),
                                                   const_cast<char*>("on"),
                                                   nullptr};
@@ -426,14 +521,23 @@ bool AssetPreprocessor::Start()
     {
         m_state->running   = valid;
         m_state->succeeded = false;
-        if (!valid)
+        if (valid)
+        {
+            m_state->output       = expectedOutput;
+            m_state->steps        = HeapVector<uint32_t>(jobCount, 0);
+            m_state->progressText = "Starting model processing...";
+            m_state->nextLogRead  = {};
+            m_state->message      = "Processing models. You can keep working in the editor.";
+        }
+        else
         {
             m_state->progressText = "Could not start processing";
             RemoveJob(m_state->job);
+            m_state->message =
+                !failureMessage.empty()
+                    ? failureMessage
+                    : "Could not start. Check the source list, output directory, simple scene name and compiler installation.";
         }
-        m_state->message =
-            valid ? "Processing models. You can keep working in the editor."
-                  : "Could not start. Check the source list, output directory, simple scene name and compiler installation.";
     }
     return valid;
 }

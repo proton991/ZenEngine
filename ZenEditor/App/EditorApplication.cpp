@@ -31,6 +31,7 @@
 #include <spdlog/sinks/base_sink.h>
 #include <chrono>
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 
 namespace zen::editor
@@ -231,7 +232,7 @@ public:
         if (valid)
         {
             m_controller = MakeUnique<EditorController>(*m_device);
-            valid        = m_controller->Init();
+            valid        = m_controller->Init(m_settings);
         }
 
         if (valid)
@@ -482,6 +483,16 @@ public:
                     m_fileDialog = FileDialogTarget::Preprocess;
                 }
             }
+            else if (m_controller->GetPreprocessor().browseManifestRequested)
+            {
+                AssetPreprocessor& build      = m_controller->GetPreprocessor();
+                build.browseManifestRequested = false;
+                if (m_window->ShowOpenFileDialog({"Placement manifests", "json"},
+                                                 GetDialogFolder(m_controller->GetPreferences().recentFiles)))
+                {
+                    m_fileDialog = FileDialogTarget::PreprocessManifest;
+                }
+            }
             else if (m_controller->GetPreprocessor().browseOutputRequested)
             {
                 AssetPreprocessor& build    = m_controller->GetPreprocessor();
@@ -510,6 +521,10 @@ public:
                 else if (m_fileDialog == FileDialogTarget::Preprocess)
                 {
                     m_controller->GetPreprocessor().AddSource(path);
+                }
+                else if (m_fileDialog == FileDialogTarget::PreprocessManifest)
+                {
+                    m_controller->GetPreprocessor().manifestPath = path;
                 }
                 else if (m_fileDialog == FileDialogTarget::PreprocessOutput)
                 {
@@ -901,7 +916,6 @@ public:
 
                     settings.debug.maximum         = m_options.debugOutput == rc::DebugOutput::eDepth ? 10.0f : 1.0f;
 
-                    settings.debug.slice           = settings.gi.resolution / 2;
 
                     m_controller->StageRenderingSettings(settings);
 
@@ -1177,6 +1191,7 @@ private:
         None,
         Scene,
         Preprocess,
+        PreprocessManifest,
         PreprocessOutput,
         Environment
     };

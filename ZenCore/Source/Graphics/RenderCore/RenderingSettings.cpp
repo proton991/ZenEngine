@@ -44,6 +44,16 @@ bool ValidateRenderingSettings(const RenderingSettings& settings, std::string& e
         {
             error = "Environment intensity must be finite and non-negative. Rotation must be finite.";
         }
+        else if (!std::isfinite(settings.toneMapping.exposureEV)
+                 || std::abs(settings.toneMapping.exposureEV) > ToneMappingSettings::MaxExposureEV)
+        {
+            error = "Display exposure must be finite and between -8 and +8 EV.";
+        }
+        else if (!std::isfinite(settings.toneMapping.contrast) || settings.toneMapping.contrast < 1.0f
+                 || settings.toneMapping.contrast > ToneMappingSettings::MaxContrast)
+        {
+            error = "Display contrast must be finite and between 1 and 2.";
+        }
         else if (!ValidateCameraLight(settings.cameraLight))
         {
             error = "Camera light color, intensity and range must be finite and non-negative.";
@@ -79,24 +89,11 @@ bool ValidateRenderingSettings(const RenderingSettings& settings, std::string& e
 
 bool RequiresRenderingResourceApply(const RenderingSettings& previous, const RenderingSettings& next)
 {
-    return RequiresVoxelGIRebuild(previous.gi, next.gi) || previous.gi.shadowMapResolution != next.gi.shadowMapResolution;
+    return previous.gi.shadowMapResolution != next.gi.shadowMapResolution;
 }
 
 void HoldRenderingResources(const RenderingSettings& applied, RenderingSettings& settings)
 {
-    // Matches RequiresVoxelGIRebuild: the budget is a resource only with averaged reflectance.
-    if (applied.gi.averagedReflectance || settings.gi.averagedReflectance)
-    {
-        settings.gi.reflectanceBudgetBytes = applied.gi.reflectanceBudgetBytes;
-    }
-
-    settings.gi.averagedReflectance = applied.gi.averagedReflectance;
-
-    settings.gi.resolution          = applied.gi.resolution;
-
-
     settings.gi.shadowMapResolution = applied.gi.shadowMapResolution;
-
-    settings.debug.slice            = std::min(settings.debug.slice, settings.gi.resolution - 1);
 }
 } // namespace zen::rc

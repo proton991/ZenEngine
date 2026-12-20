@@ -9,6 +9,12 @@ namespace zen::editor
 class AssetPreprocessor
 {
 public:
+    enum class InputMode : uint32_t
+    {
+        Models,
+        Manifest
+    };
+
     AssetPreprocessor();
     ~AssetPreprocessor();
     AssetPreprocessor(const AssetPreprocessor&)            = delete;
@@ -27,12 +33,16 @@ public:
     float              GetProgress() const;
     const std::string& GetProgressText() const;
 
+    InputMode               inputMode{InputMode::Models};
     HeapVector<std::string> sources;
+    std::string             manifestPath;
     std::string             outputDirectory;
     std::string             name{"scene"};
     bool                    compressTextures{true};
     uint32_t                workers{2};
+    uint32_t                planningBudgetMiB{64};
     bool                    browseRequested{false};
+    bool                    browseManifestRequested{false};
     bool                    browseOutputRequested{false};
 
 private:

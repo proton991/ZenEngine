@@ -18,7 +18,6 @@ struct SessionDebugSnapshot
 {
     bool              paused{false};
     bool              sharedScene{false};
-    bool              preparingGI{false};
     uint64_t          frame{0};
     double            seconds{0};
     float             frameMilliseconds{0};

@@ -246,6 +246,10 @@ private:
             {
                 ImGui::TextWrapped("Applied: %s%s", processing.applied.desktop ? "Desktop" : "Reference",
                                    processing.cacheHit ? " (cache hit)" : "");
+                if (processing.applied.desktop && processing.applied.settings.textures != processing.draft.settings.textures)
+                {
+                    ImGui::TextWrapped("Active texture settings differ from the draft. Recook to use the settings above.");
+                }
             }
             else if (scene != nullptr)
             {

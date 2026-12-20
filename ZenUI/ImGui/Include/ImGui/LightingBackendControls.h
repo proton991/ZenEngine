@@ -14,14 +14,12 @@ struct GIControlsContext
     bool                              rayQueries{false};         // The device supports ray queries.
     bool                              rayTracingPipeline{false}; // The device supports the RT pipeline.
     bool                              temporalAA{false};         // The final view also resolves display history.
-    bool                              showLegacyDenoisers{true}; // The runtime overlay also supports the older methods.
 };
 
 // Resolve the Optimal display from the last renderer frame while retaining the latest editable settings.
 rc::VoxelGIRuntimeSettings GetEditableGISettings(const rc::VoxelGIRuntimeSettings& settings,
                                                  const rc::VoxelGIRuntimeSettings& effective);
-// Shared editor and runtime GI controls. Returns true on a settings edit. Choices specific to Anchored
-// probes remain editable under Optimal; method and tracing changes select Custom.
+// Shared editor and runtime GI controls. Returns true on a settings edit.
 bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContext& context);
 
 const char* GetGIMethodLabel(rc::GIMethod method);
@@ -32,8 +30,6 @@ const char* GetGIShadowsLabel(rc::GIShadows shadows);
 enum class GILightingState
 {
     Inactive,
-    Preparing,
-    Refining,
     Ready,
     Unavailable
 };

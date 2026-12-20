@@ -17,7 +17,11 @@ public:
     bool PrepareScene(asset::LoadedScene&        candidate,
                       sg::Camera&                camera,
                       std::string&               error,
-                      const SceneTextureVisitor& visitTexture = {});
+                      const SceneTextureVisitor& visitTexture      = {},
+                      uint32_t                   materialMipSkip   = 0,
+                      bool                       streamIndexed     = false,
+                      uint64_t                   geometryPoolBytes = 0,
+                      const SceneAppearance*     appearance        = nullptr);
     bool CommitScene(std::string& error);
     void DiscardScene();
     bool SetEnvironmentTexture(const std::string& path, std::string& error);
@@ -25,6 +29,10 @@ public:
     bool ApplyRenderingSettings(const RenderingSettings& settings, bool retryResources, std::string& error);
 
     const EnvironmentSettings& GetEnvironment() const;
+    const SceneAppearance&     GetAppearance() const
+    {
+        return m_appearance;
+    }
     const std::string&         GetDefaultEnvironment() const;
     RenderScene*               GetScene();
     const RenderScene*         GetScene() const;
@@ -34,7 +42,8 @@ private:
     UniquePtr<RenderScene>     m_scene;
     UniquePtr<RenderScene>     m_pendingScene;
     bool                       m_pendingPrepared{false};
-    EnvironmentSettings        m_environment;
+    SceneAppearance            m_appearance;
+    SceneAppearance            m_pendingAppearance;
     HeapVector<RenderingLight> m_appliedLights;
     HeapVector<LightId>        m_runtimeLightIds;
     CameraLightSettings        m_cameraLight;

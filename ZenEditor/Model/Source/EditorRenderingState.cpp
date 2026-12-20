@@ -14,16 +14,7 @@ void EditorRenderingState::Initialize(const rc::RenderingSettings& settings)
 
 bool EditorRenderingState::Stage(const rc::RenderingSettings& settings)
 {
-    const bool resized = settings.gi.resolution != m_draft.gi.resolution;
-
-    m_draft            = settings;
-
-    if (resized && m_draft.gi.resolution > 0)
-    {
-        // Keep the selected slice inside the replacement grid before validating the draft.
-        m_draft.debug.slice = std::min(m_draft.debug.slice, m_draft.gi.resolution - 1);
-    }
-
+    m_draft = settings;
     ++m_revision;
 
     return rc::ValidateRenderingSettings(m_draft, m_error);
@@ -93,7 +84,7 @@ void EditorRenderingState::ChangeScene(const std::string&                    pat
                                        Vec3                                  center,
                                        float                                 scale,
                                        const HeapVector<rc::RenderingLight>& lights,
-                                       bool                                  environmentLighting)
+                                       const rc::SceneAppearance&            appearance)
 {
     const bool pending  = IsPending();
 
@@ -105,7 +96,9 @@ void EditorRenderingState::ChangeScene(const std::string&                    pat
 
     m_applied.lights = m_draft.lights = lights;
 
-    m_applied.environment.lighting = m_draft.environment.lighting = environmentLighting;
+    m_applied.environment = m_draft.environment = appearance.environment;
+    m_applied.toneMapping = m_draft.toneMapping = appearance.toneMapping;
+    m_applied.anisotropicFiltering = m_draft.anisotropicFiltering = appearance.anisotropicFiltering;
 
     m_applied.debug.lightId = m_draft.debug.lightId = lights.empty() ? 0 : lights.front().id;
 

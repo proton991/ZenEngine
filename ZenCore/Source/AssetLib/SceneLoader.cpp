@@ -4,6 +4,9 @@
 #include "AssetLib/SceneLoadCompletion.h"
 #include "AssetLib/SceneRuntimeBuilderInternal.h"
 #include "AssetLib/SceneAssembly.h"
+#include "AssetLib/WorldStream.h"
+#include "AssetLib/SceneGeometryPages.h"
+#include "AssetLib/ProcessedSceneIO.h"
 #include "ZenAsset/Format/Version.h"
 #include <algorithm>
 #include <cmath>
@@ -11,6 +14,11 @@
 
 namespace zen::asset
 {
+sys::WorldActors* LoadedScene::Actors()
+{
+    return world ? &world->Actors() : nullptr;
+}
+
 static HeapVector<SceneFormatDescriptor> LoadFormats()
 {
     HeapVector<SceneFormatDescriptor> formats;
@@ -20,6 +28,9 @@ static HeapVector<SceneFormatDescriptor> LoadFormats()
     static constexpr std::string_view assemblyExtensions[]{".zenscene"};
     formats.push_back({"zenscene", "ZenEngine assemblies", VectorView<const std::string_view>(assemblyExtensions),
                        zenasset::PackageSchemaVersion});
+    static constexpr std::string_view worldExtensions[]{".zenworld"};
+    formats.push_back(
+        {"zenworld", "ZenEngine worlds", VectorView<const std::string_view>(worldExtensions), zenasset::PackageSchemaVersion});
     return formats;
 }
 
@@ -63,6 +74,8 @@ SceneLoadResult LoadScene(const std::string& path, ThreadPool<void, uint32_t>* p
 
 SceneLoadResult LoadScene(const SceneImportRequest& request, ThreadPool<void, uint32_t>*)
 {
+    SharedPtr<SceneGeometryPages, MultiThreadCounter> pages;
+    SharedPtr<WorldStream, MultiThreadCounter>        world;
     const SceneFormatDescriptor*               format = FindSceneLoadFormat(request.path);
     SceneImportResult                          imported;
     SharedPtr<SceneAsset, MultiThreadCounter>  runtimeOwner;
@@ -78,17 +91,105 @@ SceneLoadResult LoadScene(const SceneImportRequest& request, ThreadPool<void, ui
     else if (format != nullptr)
     {
         SceneAssetReadLimits limits;
-        limits.readWorkers = request.readWorkers;
-        imported = format->id == "zenscene" ? ReadSceneAssemblyAsset(request.path, limits, request.control.Get(), handoff)
-                                            : ReadSceneAssetFile(request.path, limits, request.control.Get(), handoff);
+        limits.readWorkers          = request.readWorkers;
+        limits.deferIndexedPayloads = !request.retainCanonicalAsset && request.deferIndexedPayloads;
+        if (!request.geometryPageDirectory.empty())
+        {
+            pages            = MakeShared<SceneGeometryPages, MultiThreadCounter>();
+            pages->directory = request.geometryPageDirectory;
+        }
+        if (format->id == "zenworld")
+        {
+            const WorldLoadSettings&     frame = request.world;
+            const zenasset::Cancellation cancellation(&ProcessedOperationCancelled, request.control.Get());
+            world                   = MakeShared<WorldStream, MultiThreadCounter>();
+            zenasset::Status status = world->Open(request.path, frame.readerBudgetBytes, limits.deferIndexedPayloads);
+            if (status.Succeeded()
+                && (!std::isfinite(frame.scale) || frame.scale <= 0 || !std::isfinite(frame.rebaseMeters)
+                    || frame.rebaseMeters < 0 || !std::isfinite(frame.radiusMeters) || frame.radiusMeters < 0
+                    || !std::isfinite(frame.preloadMeters) || frame.preloadMeters < 0 || !std::isfinite(frame.hysteresisMeters)
+                    || frame.hysteresisMeters < 0 || !std::isfinite(frame.hysteresisMeters + frame.radiusMeters)))
+            {
+                status = {zenasset::StatusCode::InvalidArgument, "Invalid world scale or activation distances"};
+            }
+            if (status.Succeeded())
+            {
+                const glm::dvec3 eye =
+                    WorldOrigin(*world->Directory()) + glm::dvec3(frame.center) + glm::dvec3(frame.eye) / double(frame.scale);
+                const double initial = std::max(frame.radiusMeters, frame.preloadMeters);
+                status               = world->Prime({eye, initial, initial}, cancellation);
+            }
+            if (status.Succeeded())
+            {
+                imported =
+                    ReadSceneAssemblyAsset(request.path, limits, request.control.Get(), handoff, pages.Get(), world.Get());
+            }
+            else
+            {
+                SetSceneImportFailure(imported, AdaptProcessedStatus(status.code), request.path, status.message);
+            }
+        }
+        else if (format->id == "zenscene")
+        {
+            imported = ReadSceneAssemblyAsset(request.path, limits, request.control.Get(), handoff, pages.Get());
+        }
+        else if (pages)
+        {
+            const zenasset::Cancellation    cancellation(&ProcessedOperationCancelled, request.control.Get());
+            const zenasset::SceneReadLimits readLimits = ProcessedLimits(limits);
+            const zenasset::PackageResult   model      = zenasset::OpenPackage(request.path, readLimits.package, &cancellation);
+            zenasset::Status                status     = model.status;
+            if (status.Succeeded())
+            {
+                imported = ReadScenePackage(request.path, limits, request.control.Get(), false, handoff, model.package);
+                if (imported.asset)
+                {
+                    status =
+                        pages->AddModel(request.path, model.package->Identity(), *imported.asset, readLimits, cancellation);
+                }
+            }
+            if (!status.Succeeded())
+            {
+                runtimeOwner.Reset();
+                imported.asset.Reset();
+                SetSceneImportFailure(imported, AdaptProcessedStatus(status.code), request.path, status.message);
+            }
+        }
+        else
+        {
+            imported = ReadSceneAssetFile(request.path, limits, request.control.Get(), handoff);
+        }
     }
     else
     {
         SetSceneImportFailure(
             imported, SceneImportStatus::UnsupportedFormat, request.path,
-            "Runtime loading requires a .zenasset package or .zenscene assembly; source processing is available through AssetTools");
+            "Runtime loading requires a .zenasset package, .zenscene assembly or .zenworld directory. Source processing is available through AssetTools");
     }
-    return CompleteSceneLoad(request, std::move(imported), false, std::move(runtimeOwner));
+    SceneLoadResult result = CompleteSceneLoad(request, std::move(imported), false, std::move(runtimeOwner));
+    if (result.scene && world)
+    {
+        result.scene->worldSettings       = request.world;
+        result.scene->world               = std::move(world);
+        result.scene->normalizationScale  = request.world.scale;
+        result.scene->normalizationCenter = request.world.center;
+    }
+    if (result.scene && pages)
+    {
+        const zenasset::Cancellation cancellation(&ProcessedOperationCancelled, request.control.Get());
+        const zenasset::Status status = pages->PrepareFallbacks(*result.scene,cancellation);
+        if (status.Succeeded())
+        {
+            result.scene->geometryPages = std::move(pages);
+        }
+        else
+        {
+            result.scene.Reset();
+            result.asset.Reset();
+            SetSceneImportFailure(result,AdaptProcessedStatus(status.code),request.path,status.message);
+        }
+    }
+    return result;
 }
 
 SceneLoadResult CompleteSceneLoad(const SceneImportRequest&                 request,

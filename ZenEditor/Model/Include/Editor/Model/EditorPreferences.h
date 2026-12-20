@@ -35,7 +35,8 @@ struct EditorPreferences
     RecentFiles                recentFiles;
     // The Scene view's mouse and keyboard hint.
     bool showSceneControls{true};
-    // Normalized scene units per second; shared by all imported models.
+    bool automaticCameraSpeed{true};
+    // Retain the manual value while automatic speed follows the current framing.
     float cameraMoveSpeed{kDefaultEditorCameraMoveSpeed};
 };
 

@@ -26,11 +26,15 @@ set(ZEN_CORE_HEADERS
     Include/Graphics/RenderCore/RenderCoreDefs.h
     Include/Graphics/RenderCore/RenderingSettings.h
     Include/Graphics/RenderCore/RenderScene.h
+    Include/Graphics/RenderCore/ResidencyBudget.h
     Include/Graphics/RenderCore/SceneLighting.h
     Include/Graphics/RenderCore/ScenePresentation.h
     Include/Graphics/RenderCore/SceneRendering.h
     Include/Graphics/RenderCore/SpatialTextureSampling.h
     Include/Graphics/RenderCore/TextureManager.h
+    Include/Graphics/RenderCore/TextureStreaming.h
+    Include/Graphics/RenderCore/StreamingView.h
+    Include/Graphics/RenderCore/TextureDemand.h
     Include/Graphics/RenderCore/TransparencySettings.h
     Include/Graphics/RenderCore/VoxelGISettings.h
 
@@ -51,6 +55,7 @@ set(ZEN_CORE_HEADERS
     Include/SceneGraph/Camera.h
 
     Include/Systems/SceneEditor.h
+    Include/Systems/WorldActors.h
 
     Include/Platform/FileSystem.h
     Include/Platform/InputController.h
@@ -74,14 +79,26 @@ set(ZEN_CORE_SOURCES
     Source/AssetLib/AssetHash.cpp
     Source/AssetLib/SceneLoader.cpp
     Source/AssetLib/SceneAssembly.cpp
+    Source/AssetLib/WorldPartition.cpp
+    Source/AssetLib/WorldStream.cpp
+    Source/AssetLib/WorldLanding.cpp
+    Source/AssetLib/SceneGeometryPages.cpp
     Source/AssetLib/SceneImporter.cpp
     Source/AssetLib/SceneModelCatalog.cpp
 
     Source/Graphics/RenderCore/RenderConfig.cpp
     Source/Graphics/RenderCore/RenderingSettings.cpp
     Source/Graphics/RenderCore/RenderScene.cpp
+    Source/Graphics/RenderCore/WorldStreaming.cpp
+    Source/Graphics/RenderCore/WorldModels.cpp
+    Source/Graphics/RenderCore/WorldView.cpp
     Source/Graphics/RenderCore/RenderSceneGeometry.cpp
+    Source/Graphics/RenderCore/GeometryStreaming.cpp
     Source/Graphics/RenderCore/RenderSceneResources.cpp
+    Source/Graphics/RenderCore/RenderSceneTextures.cpp
+    Source/Graphics/RenderCore/GeometryPagePool.cpp
+    Source/Graphics/RenderCore/StreamingView.cpp
+    Source/Graphics/RenderCore/ResidencyBudget.cpp
     Source/Graphics/RenderCore/SceneCapture.cpp
     Source/Graphics/RenderCore/SceneLighting.cpp
     Source/Graphics/RenderCore/ScenePresentation.cpp
@@ -89,6 +106,8 @@ set(ZEN_CORE_SOURCES
     Source/Graphics/RenderCore/ViewPipelines.cpp
     Source/Graphics/RenderCore/SpatialTextureSampling.cpp
     Source/Graphics/RenderCore/TextureManager.cpp
+    Source/Graphics/RenderCore/TextureStreaming.cpp
+    Source/Graphics/RenderCore/TextureDemand.cpp
     Source/Graphics/RenderCore/VoxelGISettings.cpp
 
     Source/SceneGraph/Scene.cpp
@@ -98,6 +117,7 @@ set(ZEN_CORE_SOURCES
     Source/SceneGraph/Camera.cpp
 
     Source/Systems/SceneEditor.cpp
+    Source/Systems/WorldActors.cpp
 
     Source/Platform/FileSystem.cpp
     Source/Platform/WindowSurface.cpp
@@ -142,6 +162,11 @@ target_sources(ZenRenderCoreTestSources INTERFACE
     Source/Graphics/RenderCore/RenderingSettings.cpp
     Source/Graphics/RenderCore/VoxelGISettings.cpp
     Source/Graphics/RenderCore/RenderSceneResources.cpp
+    Source/Graphics/RenderCore/RenderSceneTextures.cpp
+    Source/Graphics/RenderCore/GeometryPagePool.cpp
+    Source/Graphics/RenderCore/StreamingView.cpp
+    Source/Graphics/RenderCore/ResidencyBudget.cpp
+    Source/Graphics/RenderCore/TextureStreaming.cpp
 )
 target_link_libraries(ZenCore PUBLIC ZenRender::RenderCore ZenRHI::ZenRHI ZenFoundation::Foundation)
 target_include_directories(ZenCore PUBLIC

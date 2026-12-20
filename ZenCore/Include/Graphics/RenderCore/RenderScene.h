@@ -2,6 +2,7 @@
 #include "ZenRender/Scene/SceneResources.h"
 #include "ZenRender/Scene/Math.h"
 #include "Graphics/RenderCore/TextureManager.h"
+#include "Graphics/RenderCore/TextureDemand.h"
 #include "ZenRender/Runtime/FrameBufferRing.h"
 #include "SceneGraph/Scene.h"
 #include "SceneLighting.h"
@@ -18,11 +19,28 @@ class Camera;
 namespace zen::asset
 {
 struct Vertex;
+struct SceneGeometryPages;
+struct LoadedScene;
 } // namespace zen::asset
 
 namespace zen::rc
 {
 struct RenderingLight;
+class GeometryStreaming;
+class WorldStreaming;
+
+struct WorldStreamingStats
+{
+    uint64_t   generation{0}, directoryBytes{0}, activeBytes{0}, peakOverlapBytes{0}, manifestReadBytes{0};
+    uint32_t   activeCells{0}, activeModels{0}, openedCells{0}, openedModels{0};
+    uint32_t   accepted{0}, rejected{0}, failed{0}, queued{0};
+    uint32_t   protectedFrames{0}, addedSlots{0}, reusedSlots{0};
+    uint32_t   uploadedModels{0}, releasedModels{0};
+    uint64_t   modelPoolBytes{0}, modelUsedBytes{0}, modelRetiringBytes{0};
+    double     readyMS{0};
+    uint64_t   originRevision{0};
+    glm::dvec3 renderOriginMeters{0};
+};
 
 struct SceneData
 {
@@ -36,9 +54,41 @@ struct SceneData
     // Empty honors a glTF-authored environment, then envTextureName.
     std::string environmentOverride;
     // Optional transfer from an unpublished LoadedScene. Raw-pointer callers keep copy semantics.
-    HeapVector<asset::Vertex>* ownedVertices{nullptr};
-    HeapVector<uint32_t>*      ownedIndices{nullptr};
-    // other scene data
+    HeapVector<asset::Vertex>*                                     ownedVertices{nullptr};
+    HeapVector<uint32_t>*                                          ownedIndices{nullptr};
+    SharedPtr<const asset::SceneGeometryPages, MultiThreadCounter> geometryPages;
+    uint64_t                                                       geometryPoolBytes{0};
+    // The stock renderer requests voxel records only when Compute GI needs them.
+    bool                      deferVoxelTriangles{false};
+    const asset::LoadedScene* worldSource{nullptr};
+};
+
+struct GeometryStreamingStats
+{
+    uint64_t streamCapacityBytes{0};
+    uint64_t residentBytes{0};
+    uint64_t retiringBytes{0};
+    uint64_t triangleBytes{0};
+    uint64_t readBytes{0};
+    uint64_t uploadedBytes{0};
+    uint32_t tracked{0};
+    uint32_t residentPages{0};
+    uint32_t missingVisible{0};
+    uint32_t readJobs{0};
+    uint32_t promotions{0};
+    uint32_t demotions{0};
+    uint32_t cancellations{0};
+    uint32_t failures{0};
+    uint32_t deferrals{0};
+};
+
+struct SceneMipChange
+{
+    uint32_t                                                logicalIndex{UINT32_MAX};
+    uint32_t                                                targetFirstLevel{0};
+    SharedPtr<const asset::ImagePixels, MultiThreadCounter> missingLevels;
+    uint64_t                                                maxAllocationBytes{UINT64_MAX};
+    MaterialMipTransitionResult                             result;
 };
 
 class RenderScene : public SceneResources
@@ -59,6 +109,10 @@ public:
     const void* GetMeshIdentity(uint32_t index) const override
     {
         return GetRenderableNodes()[index]->GetComponent<sg::Mesh>();
+    }
+    uint64_t GetMeshRevision(uint32_t slot) const override
+    {
+        return m_meshRevisions.empty() ? 0 : m_meshRevisions[GetRenderableIndex(slot)];
     }
     uint32_t GetPrimitiveCount(uint32_t index) const override
     {
@@ -82,6 +136,7 @@ public:
     static std::string GetResourceError(const RHIGPUInfo& gpu, const sg::Scene& scene, uint64_t vertices, uint64_t indices);
 
     RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData);
+    ~RenderScene() override;
 
     // Unlike an address, this identity is not reused when a replacement scene occupies
     // the same allocation. Geometry and lighting revisions are local to this identity.
@@ -91,7 +146,7 @@ public:
     }
 
     // False leaves a partially initialized scene that must be destroyed, never published.
-    bool Init(const SceneTextureVisitor& visitTexture = {});
+    bool Init(const SceneTextureVisitor& visitTexture = {}, uint32_t materialMipSkip = 0, bool streamIndexed = false);
 
     // Allocation and upload admission only; RenderDevice drains uploads before publication.
     bool HasRequiredResources() const;
@@ -102,14 +157,47 @@ public:
 
     void LoadSceneMaterials();
 
-    void LoadSceneTextures(const SceneTextureVisitor& visitTexture = {});
+    void LoadSceneTextures(const SceneTextureVisitor& visitTexture    = {},
+                           uint32_t                   materialMipSkip = 0,
+                           bool                       streamIndexed   = false);
+
+    const HeapVector<uint32_t>& GetStreamableTextureIndices() const
+    {
+        return m_streamableTextureIndices;
+    }
+
+    const MaterialMipSkipStats& GetMaterialMipSkipStats() const
+    {
+        return m_textures.GetLastMaterialMipSkipStats();
+    }
 
     void PrepareBuffers();
 
-    bool Update() override;
+    bool                       Update() override;
+    void                       OnViewDispatched(bool submitted, const RHISubmissionTicket& ticket) override;
+    const WorldStreamingStats* GetWorldStreamingStats() const;
+    // Submit before PrepareViewResources. Extra frusta are consumed once per
+    // view tick and never move the current camera or select a player.
+    void PrefetchWorldView(const sg::Camera& destination);
+    // Override the setup-relative eye with absolute meters for the next
+    // world update. The active camera supplies orientation and lens.
+    bool     SetWorldEye(const glm::dvec3& meters);
     float    GetWorldUnitsPerMeter() const override
     {
         return m_sceneUnitScale;
+    }
+    uint64_t GetOriginRevision() const override
+    {
+        return m_originRevision;
+    }
+    bool                          PrepareViewResources(uint32_t width, uint32_t height) override;
+    bool                          StartTextureStreaming();
+    void                          SetTexturePoolBytes(uint64_t bytes);
+    bool                          SetGeometryErrorPixels(float pixels);
+    const GeometryStreamingStats* GetGeometryStreamingStats() const;
+    const TextureStreaming*       GetTextureStreaming() const
+    {
+        return m_streaming.Get();
     }
 
     bool SetAnimation(uint32_t animation, bool loop = true);
@@ -118,6 +206,14 @@ public:
 
     bool SetMaterialVariant(int32_t variant);
     void SetNormalMapsEnabled(bool enabled);
+    void SetAnisotropicFiltering(bool enabled);
+
+    void SetToneMapping(const ToneMappingSettings& settings)
+    {
+        m_sceneUniformData.environmentProperties.y = settings.exposureEV;
+        m_sceneUniformData.environmentProperties.z = settings.contrast;
+        m_sceneUniformData.environmentProperties.w = settings.filmic ? 1.0f : 0.0f;
+    }
 
     // Scene storage buffers are the newest generation of their FrameBufferRing.
     RHIBuffer* GetUVBuffer() const override;
@@ -262,7 +358,7 @@ public:
 
     uint64_t GetLightingRevision() const override
     {
-        return m_lights.GetRevision() + m_cameraLightRevision;
+        return m_lights.GetRevision() + m_cameraLightRevision + m_originRevision;
     }
 
     SceneLights& GetLights()
@@ -272,7 +368,7 @@ public:
 
     const SceneLights& GetLights() const override
     {
-        return m_lights;
+        return m_frameLights ? *m_frameLights : m_lights;
     }
 
     // Lights imported with the scene; they replace the environment light by default.
@@ -287,13 +383,16 @@ public:
 
     bool HasVertexGeneration(const RHIBuffer* buffer, uint64_t generation) const override;
 
-    RHIBuffer* GetIndexBuffer() const override
+    bool RecyclesIndexRanges() const override
     {
-        return m_pIndexBuffer;
+        return !m_meshRevisions.empty();
     }
+    RHIBuffer* GetIndexBuffer() const override;
 
     // Full-scene triangle records shared by voxelization and software ray queries.
     HeapVector<glm::uvec4> BuildTriangleRecords() const;
+
+    bool PrepareVoxelTriangles() override;
 
     RHIBuffer* GetVoxelTriangleBuffer() const override
     {
@@ -319,9 +418,44 @@ public:
         return m_sceneTextures;
     }
 
+    SceneTextureSlots GetSceneTextureSlots() const override
+    {
+        return m_sceneTextureSlots;
+    }
+
+    // Publishes a new scene-texture view array and explicit physical bindless slot map
+    // before frame recording on a loaded scene. Preserves logical indices in m_materialsData.
+    // Rejected once texture version ownership is active.
+    bool PublishTextureBindings(const HeapVector<RHITextureView*>& views, SceneTextureSlots slots);
+
+    // Opt-in texture version ownership after scene commit on a clean descriptor heap,
+    // before the first frame. Called at most once per scene; atomic on failure.
+    bool ActivateTextureVersions();
+
+    // Independently prepare disjoint alias groups before frame update. Publish
+    // successful changes through one material snapshot per device frame.
+    void                        TransitionTextureMips(VectorView<SceneMipChange> changes);
+    MaterialMipTransitionResult TransitionTextureMips(
+        uint32_t                                                logicalIndex,
+        uint32_t                                                targetFirstLevel,
+        SharedPtr<const asset::ImagePixels, MultiThreadCounter> missingLevels      = {},
+        uint64_t                                                maxAllocationBytes = UINT64_MAX);
+
+    // Releases retired physical texture versions whose snapshots have all been dropped.
+    // Safe to call each frame on the render owner thread even when no updates occurred.
+    void CollectTextureVersions();
+
+    // Returns true while a retired physical texture with stableId is still retained by RenderScene.
+    bool IsTextureVersionRetained(uint64_t stableId) const;
+
     const HeapVector<RHISampler*>& GetSceneSamplers() const override
     {
         return m_sceneSamplers;
+    }
+
+    VectorView<RHISampler* const> GetRasterSamplers() const override
+    {
+        return m_rasterSamplers;
     }
 
     const zen::HeapVector<sg::Node*>& GetRenderableNodes() const
@@ -352,6 +486,19 @@ public:
     }
 
 private:
+    friend class GeometryStreaming;
+    friend class WorldStreaming;
+    static bool                 ValidateInstanceTransform(const Mat4& worldTransform, Mat4& normalMatrix);
+    UniquePtr<WorldStreaming>   m_worldStreaming;
+    HeapVector<uint8_t>         m_worldVisibility;
+    void                        MarkVisibilityDirty(uint32_t instance);
+    UniquePtr<TextureStreaming> m_streaming;
+    UniquePtr<TextureDemand>    m_textureDemand;
+    uint64_t                    m_lastDemandFrame{UINT64_MAX};
+
+    struct TextureVersionRecord;
+    struct TextureVersionTable;
+
     Vec4 MaterialTextureSampling(const sg::MaterialData& material) const;
 
     bool m_normalMapsEnabled{true};
@@ -367,7 +514,17 @@ private:
     // material data from source data goes through here.
     void StoreMaterialBindings(size_t material, const sg::MaterialData& source, sg::MaterialData& uploaded);
     void ApplyNormalMapBindings(size_t material, sg::MaterialData& uploaded) const;
-    void RefreshTransparency();
+    bool UploadMaterialBuffer(NameID name, const HeapVector<uint32_t>* slots, bool fullUpload = false);
+    bool PublishTextureBindingsInternal(const HeapVector<RHITextureView*>& views, SceneTextureSlots slots);
+    MaterialMipTransitionResult PrepareTextureChange(SceneMipChange& change);
+    bool StageTextureVersion(SceneMipChange& change, TextureVersionTable& table, HeapVector<RHITextureView*>& views);
+    void DiscardTextureChange(MaterialMipTransitionResult& result);
+    void ReleaseTextureVersions();
+    bool AppendModelTextures(sg::Scene& model);
+    void RemoveModelTextures(sg::Scene& model);
+    const sg::Texture*                           TextureSource(uint32_t index) const;
+    HeapVector<sg::Texture*>                     m_textureSources;
+    void                                         RefreshTransparency();
     const HeapVector<asset::AlphaMipStatistics>& TextureAlphaStatistics(uint32_t texture, const sg::Texture& source);
     bool HasAreaMask(const sg::MaterialData& material, const HeapVector<sg::Texture*>& sources);
     bool IsNearlyBinaryTexture(uint32_t texture, const sg::TextureTransformData& transform);
@@ -375,7 +532,19 @@ private:
     void UpdateAuthoredEnvironment();
 
 
-    void BuildMeshVertexIndices();
+    bool        CommitGeometryUpdates(bool pagesOnly);
+    void        BuildMeshVertexIndices(const sg::Scene& source, uint32_t firstVertex);
+    static void GenerateMissingSmoothTangents(const sg::Scene&            scene,
+                                              const HeapVector<uint32_t>& indices,
+                                              HeapVector<asset::Vertex>&  vertices);
+    bool        StageGeometryRange(uint32_t                         vertex,
+                                   uint32_t                         first,
+                                   const HeapVector<asset::Vertex>& vertices,
+                                   const HeapVector<uint32_t>&      indices,
+                                   const HeapVector<Vec2>&          uv);
+    void        AppendMaterial(const sg::MaterialData& material);
+    RHISampler* SceneSampler(const sg::Sampler& source);
+    void        PrepareRasterSamplers();
 
     void MarkVertexChanges(VectorView<const asset::Vertex> vertices, uint32_t first);
 
@@ -410,9 +579,12 @@ private:
 
     bool ComputeGeometryBounds(sg::AABB& bounds, HeapVector<ShadowCaster>& shadowCasters, SubMeshWorldBounds& subMeshBounds);
 
-    HeapVector<glm::uvec4> BuildTriangleRecords(HeapVector<InstanceTriangleRange>& ranges,
-                                                HeapVector<uint32_t>&              materialTriangles,
-                                                const HeapVector<glm::uvec2>&      decals) const;
+    bool                   BuildTriangleLayout(HeapVector<InstanceTriangleRange>& ranges,
+                                               HeapVector<uint32_t>&              materialTriangles,
+                                               uint32_t&                          count,
+                                               bool                               pageUpdate = false) const;
+    HeapVector<glm::uvec4> BuildTriangleRecords(const HeapVector<glm::uvec2>& decals, uint32_t count) const;
+    RHIBuffer*             UploadTriangleRecords(const HeapVector<glm::uvec2>& decals, uint32_t count);
 
     HeapVector<asset::Vertex> m_vertices;
 
@@ -420,10 +592,15 @@ private:
 
     HeapVector<Vec2> m_uvCoordinates;
 
-    FrameBufferRing m_vertexBuffers;
-    FrameBufferRing m_uvBuffers;
-    FrameBufferRing m_nodeBuffers;
-    FrameBufferRing m_materialBuffers;
+    UniquePtr<GeometryStreaming> m_geometryStreaming;
+    HeapVector<uint64_t>         m_meshRevisions;
+    uint64_t                     m_pageGeneration{1};
+    float                        m_geometryErrorPixels{1.0f};
+    FrameBufferRing              m_indexBuffers{true};
+    FrameBufferRing              m_vertexBuffers;
+    FrameBufferRing              m_uvBuffers{RHIGPUMemoryCategory::eGeometry};
+    FrameBufferRing              m_nodeBuffers{RHIGPUMemoryCategory::eGeometry};
+    FrameBufferRing              m_materialBuffers;
 
     int32_t m_animation{-1};
 
@@ -445,7 +622,8 @@ private:
     bool                          m_restingDecalsDirty{false};
     bool                          m_hasBlendCandidates{false};
     HeapVector<uint32_t>          m_indices;
-    // Loaded topology is immutable; shared instances reuse one unique vertex list.
+    // Shared per mesh. Paged scenes retain the fixed prefix list and extend
+    // caster bounds with the union of all page levels on transform changes.
     HashMap<const sg::Mesh*, HeapVector<uint32_t>>  m_meshVertexIndices;
     HeapVector<uint32_t>                            m_instanceClasses;
     HeapVector<uint32_t>                            m_instanceEnabled;
@@ -487,6 +665,9 @@ private:
     SceneUniformData    m_sceneUniformData{};
     SceneUniformData    m_indirectSceneUniformData{};
     SceneLights         m_lights;
+    const SceneLights*  m_frameLights{nullptr};
+    uint64_t            m_originRevision{0};
+    bool                SetRenderTransform(uint32_t instance, const Mat4& worldTransform);
     CameraLightSettings m_cameraLight;
     uint64_t            m_cameraLightRevision{0};
     uint64_t            m_environmentRevision{1};
@@ -495,20 +676,27 @@ private:
     float               m_environmentIntensity{1.0f};
     float               m_sceneUnitScale{1.0f};
 
-    RHIBuffer* m_pIndexBuffer{nullptr};
-
+    bool       m_deferVoxelTriangles{false};
     RHIBuffer* m_pVoxelTriangleBuffer{nullptr};
     uint32_t   m_voxelTriangleCount{0};
 
     // Borrowed views; scene destruction retires each unique base image once.
-    HeapVector<RHITextureView*>                              m_sceneTextures;
-    HeapVector<RHISampler*>                                  m_sceneSamplers;
-    HashMap<uint32_t, uint64_t>                              m_textureContentHashes;
-    HashMap<uint32_t, HeapVector<asset::AlphaMipStatistics>> m_textureAlphaStatistics;
-    TransparencySettings                                     m_transparency;
-    bool                                                     m_transparencyDirty{true};
-    std::string                                              m_envTextureName;
-    std::string                                              m_environmentOverride;
+    HeapVector<RHITextureView*>                                     m_sceneTextures;
+    HeapVector<uint32_t>                                            m_streamableTextureIndices;
+    bool                                                            m_streamIndexedTextures{false};
+    SceneTextureSlots                                               m_sceneTextureSlots;
+    SharedPtr<TextureVersionTable, MultiThreadCounter>              m_textureVersionTable;
+    HeapVector<SharedPtr<TextureVersionRecord, MultiThreadCounter>> m_retiredTextureVersions;
+    uint64_t                                                        m_lastTextureTransitionFrame{0};
+    bool                                                            m_hasTextureTransitionFrame{false};
+    HeapVector<RHISampler*>                                         m_sceneSamplers;
+    HeapVector<RHISampler*>                                         m_rasterSamplers;
+    HashMap<uint32_t, uint64_t>                                     m_textureContentHashes;
+    HashMap<uint32_t, HeapVector<asset::AlphaMipStatistics>>        m_textureAlphaStatistics;
+    TransparencySettings                                            m_transparency;
+    bool                                                            m_transparencyDirty{true};
+    std::string                                                     m_envTextureName;
+    std::string                                                     m_environmentOverride;
     // Preprocessing jobs retain this address until execution or cancellation.
     UniquePtr<EnvTexture> m_envTexture{MakeUnique<EnvTexture>()};
 };

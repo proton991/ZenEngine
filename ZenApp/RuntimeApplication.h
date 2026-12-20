@@ -47,9 +47,21 @@ struct RuntimeOptions
     std::optional<uint64_t>      stallFatalSeconds;
     bool                         pipelineStatistics{false};
     bool                         hybridHitStream{false};
-    bool                         hybridRayCounts{false};
+    bool                         traceDraws{false};
     bool                         disableRT{false};
     uint64_t                     deviceMemoryLimitMB{0}; // Zero uses the device's own heaps.
+    std::string                  geometryPageDirectory;
+    uint64_t                     worldRadiusMeters{240};
+    uint64_t                     worldPreloadMeters{0};
+    uint64_t                     worldPrefetchFrames{0};
+    uint64_t                     worldRebaseMeters{1024};
+    uint64_t                     worldHysteresisMeters{30};
+    uint64_t                     geometryPoolMiB{0};
+    std::optional<float>         geometryError;
+    bool                         textureStreaming{false};
+    uint64_t                     texturePoolMiB{4096};
+    uint32_t                     materialMipSkip{0};    // Diagnostic: drop N finest material mip levels on load (0..31).
+    bool                         traceResidency{false}; // Diagnostic: write <profile>.residency.jsonl sharing audit.
     bool                         gpuCulling{true};
     bool                         temporalAA{false};
 };

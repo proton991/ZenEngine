@@ -46,7 +46,6 @@ public:
     void AddSubMesh(SubMesh* pSubMesh)
     {
         m_subMeshes.push_back(pSubMesh);
-        m_numIndices += pSubMesh->GetIndexCount();
     }
 
     void SetAABB(const Vec3& min, const Vec3& max)
@@ -57,12 +56,15 @@ public:
 
     uint32_t GetNumIndices() const
     {
-        return m_numIndices;
+        uint32_t count = 0;
+        for (const SubMesh* part : m_subMeshes)
+        {
+            count += part->GetIndexCount();
+        }
+        return count;
     }
 
 private:
-    uint32_t m_numIndices{0};
-
     AABB m_aabb;
 
     HeapVector<SubMesh*> m_subMeshes;

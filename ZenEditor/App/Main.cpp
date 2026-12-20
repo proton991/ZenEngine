@@ -47,13 +47,11 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         }
         else if (argument.starts_with("--debug="))
         {
-            const std::string_view names[] = {"final",       "depth",       "albedo", "normal",           "shadow",
-                                              "voxels",      "voxel-slice", "gi-raw", "gi-reconstructed", "gi-history",
-                                              "gi-hit-miss", "gi-rejection"};
+            const std::string_view names[] = {"final", "depth", "albedo", "normal", "shadow", "gi-raw", "gi-reconstructed"};
 
             bool found                     = false;
 
-            for (uint32_t output = 0; output < 12; ++output)
+            for (uint32_t output = 0; output < std::size(names); ++output)
             {
                 if (argument.substr(8) == names[output])
                 {
@@ -81,11 +79,9 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         {
             options.scale = argument == "--scale=1" ? 1.0f : argument == "--scale=1.5" ? 1.5f : 2.0f;
         }
-        else if (argument == "--mode=pbr" || argument == "--mode=gi" || argument == "--mode=voxels")
+        else if (argument == "--mode=pbr" || argument == "--mode=gi")
         {
-            options.mode = argument == "--mode=pbr" ? zen::rc::RenderOption::ePBR
-                         : argument == "--mode=gi"  ? zen::rc::RenderOption::eVoxelGI
-                                                    : zen::rc::RenderOption::eVoxelize;
+            options.mode = argument == "--mode=pbr" ? zen::rc::RenderOption::ePBR : zen::rc::RenderOption::eVoxelGI;
         }
         else if (argument == "--enable-validation" || argument == "--disable-validation")
         {
@@ -188,9 +184,9 @@ int EditorMain(int argc, char** argv)
         std::fprintf(
             stderr,
             "Usage: zen_editor [--scene=path] [--rhi=inline|threaded] [--frames=N] "
-            "[--environment=path.hdr|path.ktx|path.dds] [--mode=pbr|gi|voxels] "
+            "[--environment=path.hdr|path.ktx|path.dds] [--mode=pbr|gi] "
             "[--enable-validation|--disable-validation] "
-            "[--debug=final|depth|albedo|normal|shadow|voxels|voxel-slice|gi-raw|gi-reconstructed|gi-history|gi-hit-miss|gi-rejection] "
+            "[--debug=final|depth|albedo|normal|shadow|gi-raw|gi-reconstructed] "
             "[--scale=1|1.5|2] [--settings-dir=path] [--capture=path.ppm] [--capture-scene=path.ppm] "
             "[--capture-graph=path.ppm] [--graph-select=pass] [--pipeline-full] [--pipeline-workers=1..16] [--pipeline-original-order] [--pipeline-learn] [--pipeline-serial] [--interaction-test] [--smoke-test] [--hidden] [--windowed]\n");
         std::fprintf(stderr, "Supported scene extensions: %s\n", zen::asset::GetSourceSceneFileFilterExtensions().c_str());

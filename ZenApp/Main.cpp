@@ -6,6 +6,7 @@
 #include <charconv>
 #include <iostream>
 #include <optional>
+#include <cmath>
 #include <limits>
 #include <fstream>
 #include <sstream>
@@ -298,6 +299,7 @@ bool ParseOptions(int              argc,
                   LaunchOverrides& overrides,
                   std::string&     error)
 {
+    bool geometryStreaming = false;
     for (int index = 1; index < argc && error.empty(); ++index)
     {
         const std::string_view argument(argv[index]);
@@ -426,11 +428,10 @@ bool ParseOptions(int              argc,
         {
             ParseGIOverride(argument, overrides, error);
         }
-        else if (argument == "--backend=auto" || argument == "--backend=compute" || argument == "--backend=hardware")
+        else if (argument == "--backend=auto" || argument == "--backend=hardware")
         {
-            overrides.backend = argument == "--backend=auto"    ? rc::VoxelGISettings::RayProvider::Auto
-                              : argument == "--backend=compute" ? rc::VoxelGISettings::RayProvider::Voxel
-                                                                : rc::VoxelGISettings::RayProvider::Hardware;
+            overrides.backend = argument == "--backend=auto" ? rc::VoxelGISettings::RayProvider::Auto
+                                                             : rc::VoxelGISettings::RayProvider::Hardware;
         }
         else if (argument == "--no-ui")
         {
@@ -461,10 +462,6 @@ bool ParseOptions(int              argc,
         {
             options.hybridHitStream = true;
         }
-        else if (argument == "--hybrid-ray-counts")
-        {
-            options.hybridRayCounts = true;
-        }
         else if (argument == "--disable-rt")
         {
             options.disableRT = true;
@@ -472,6 +469,81 @@ bool ParseOptions(int              argc,
         else if (argument.starts_with("--device-memory-limit-mb="))
         {
             ParseUnsigned(argument, options.deviceMemoryLimitMB, 1024ull * 1024, error);
+        }
+        else if (argument.starts_with("--material-mip-skip="))
+        {
+            uint64_t value = 0;
+            if (ParseUnsigned(argument, value, 31, error, 0))
+            {
+                options.materialMipSkip = static_cast<uint32_t>(value);
+            }
+        }
+        else if (argument.starts_with("--geometry-coarse=") || argument.starts_with("--geometry-pages="))
+        {
+            const std::string_view directory = argument.substr(argument.find('=') + 1);
+            if (!options.geometryPageDirectory.empty() || directory.empty())
+            {
+                error = "Specify one nonempty directory with --geometry-coarse or --geometry-pages";
+            }
+            else
+            {
+                geometryStreaming             = argument.starts_with("--geometry-pages=");
+                options.geometryPageDirectory = directory;
+            }
+        }
+        else if (argument.starts_with("--geometry-error="))
+        {
+            const std::string_view       text   = argument.substr(argument.find('=') + 1);
+            float                        pixels = 0;
+            const std::from_chars_result parsed = std::from_chars(text.data(), text.data() + text.size(), pixels);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !std::isfinite(pixels) || pixels < 0)
+            {
+                error = "--geometry-error requires a nonnegative error in pixels";
+            }
+            else
+            {
+                options.geometryError = pixels;
+            }
+        }
+        else if (argument.starts_with("--world-radius-m="))
+        {
+            ParseUnsigned(argument, options.worldRadiusMeters, 1000000, error);
+        }
+        else if (argument.starts_with("--world-rebase-m="))
+        {
+            ParseUnsigned(argument, options.worldRebaseMeters, 1000000, error, 0);
+        }
+        else if (argument.starts_with("--world-prefetch-frames="))
+        {
+            ParseUnsigned(argument, options.worldPrefetchFrames, UINT32_MAX, error, 0);
+        }
+        else if (argument.starts_with("--world-preload-m="))
+        {
+            ParseUnsigned(argument, options.worldPreloadMeters, 1000000, error);
+        }
+        else if (argument.starts_with("--world-hysteresis-m="))
+        {
+            ParseUnsigned(argument, options.worldHysteresisMeters, 1000000, error, 0);
+        }
+        else if (argument.starts_with("--geometry-pool-mib="))
+        {
+            ParseUnsigned(argument, options.geometryPoolMiB, 1048576, error);
+        }
+        else if (argument == "--texture-streaming")
+        {
+            options.textureStreaming = true;
+        }
+        else if (argument.starts_with("--texture-pool-mib="))
+        {
+            options.textureStreaming = ParseUnsigned(argument, options.texturePoolMiB, 1024ull * 1024, error, 0);
+        }
+        else if (argument == "--trace-draws")
+        {
+            options.traceDraws = true;
+        }
+        else if (argument == "--trace-residency")
+        {
+            options.traceResidency = true;
         }
         else if (argument == "--capture-linear")
         {
@@ -494,13 +566,22 @@ bool ParseOptions(int              argc,
             error = "Unknown or incomplete argument: " + std::string(argument);
         }
     }
+    if (geometryStreaming && !options.geometryPoolMiB)
+    {
+        options.geometryPoolMiB = 160;
+    }
+    if (error.empty() && (options.geometryPoolMiB || options.geometryError) && !geometryStreaming)
+    {
+        error = "Geometry pool and error overrides require --geometry-pages";
+    }
     if (error.empty() && !options.groundTruth.empty())
     {
         if (!path.empty() || options.output.empty() || options.startPaused || options.disableRT
-            || options.deviceMemoryLimitMB != 0 || !options.capture.empty() || !options.profile.empty()
-            || options.captureStart != 0 || overrides.rhi || overrides.fullscreen || overrides.vsync || overrides.validation
-            || overrides.asyncCompute || overrides.gpuCulling || overrides.width || overrides.height || overrides.backend
-            || !overrides.giConfiguration.empty() || !overrides.giConfigPath.empty())
+            || options.deviceMemoryLimitMB != 0 || options.materialMipSkip != 0 || options.traceResidency
+            || options.textureStreaming || !options.geometryPageDirectory.empty() || !options.capture.empty()
+            || !options.profile.empty() || options.captureStart != 0 || overrides.rhi || overrides.fullscreen || overrides.vsync
+            || overrides.validation || overrides.asyncCompute || overrides.gpuCulling || overrides.temporalAA || overrides.width
+            || overrides.height || overrides.backend || !overrides.giConfiguration.empty() || !overrides.giConfigPath.empty())
         {
             error = "--ground-truth requires --output and uses the dataset's setup values without run overrides";
         }
@@ -510,7 +591,8 @@ bool ParseOptions(int              argc,
             options.frames = std::max(uint64_t(128), options.frames);
             for (const GroundTruthFrame& frame : options.batch)
             {
-                options.frames = std::max(options.frames, uint64_t(frame.setup.rendering.gi.cone.historyFrames) + 32);
+                options.frames =
+                    std::max(options.frames, uint64_t(frame.setup.rendering.gi.cone.reblurSettings.historyFrames) + 32);
             }
             options.fixedStep = true;
             options.noUI      = true;
@@ -545,13 +627,9 @@ bool ParseOptions(int              argc,
         error = "--capture-linear and --capture-linear-rgb require --capture";
     }
     if (error.empty() && options.captureGI.z
-        && (options.capture.empty() || options.captureFrames.empty() || !options.profile.empty() || options.hybridRayCounts))
+        && (options.capture.empty() || options.captureFrames.empty() || !options.profile.empty()))
     {
-        error = "--capture-gi requires --capture and --capture-frames without profiling or ray counts";
-    }
-    if (error.empty() && options.hybridRayCounts && (options.frames < 2 || !options.groundTruth.empty()))
-    {
-        error = "--hybrid-ray-counts requires --frames=2 or more and cannot be combined with --ground-truth";
+        error = "--capture-gi requires --capture and --capture-frames without profiling";
     }
     if (error.empty() && !options.lightPath.empty())
     {
@@ -575,6 +653,19 @@ bool ParseOptions(int              argc,
     {
         error = "--capture-frames requires --capture and --frames >= its last frame, without --capture-start or --start-paused";
     }
+    if (error.empty() && options.textureStreaming && (options.traceResidency || options.materialMipSkip != 0))
+    {
+        error = "Texture streaming cannot be combined with --trace-residency or nonzero --material-mip-skip";
+    }
+    if (error.empty() && options.traceDraws
+        && (options.profile.empty() || !options.frames || !overrides.gpuCulling.value_or(true)))
+    {
+        error = "--trace-draws requires --profile, --frames and GPU culling";
+    }
+    if (error.empty() && options.traceResidency && options.profile.empty())
+    {
+        error = "--trace-residency requires --profile";
+    }
     if (error.empty() && options.disableRT && overrides.backend == rc::VoxelGISettings::RayProvider::Hardware)
     {
         error = "--backend=hardware cannot be combined with --disable-rt";
@@ -595,16 +686,25 @@ int RuntimeMain(int argc, char** argv)
             << "ZenApp --setup=<file.zenrender> [--frames=N] [--read-workers=1..64] [--capture=scene.ppm] [--profile=prefix]\n"
                "       [--fullscreen[=0|1] | --windowed] [--width=N] [--height=N]\n"
                "       [--rhi=inline|threaded] [--async-compute=0|1] [--vsync=0|1] [--validation=0|1|required]\n"
-               "       [--backend=auto|compute|hardware] [--gpu-culling=0|1] [--taa=0|1] [--disable-rt] [--gpu-markers] [--no-ui]\n"
+               "       [--backend=auto|hardware] [--gpu-culling=0|1] [--taa=0|1] [--disable-rt] [--gpu-markers] [--no-ui]\n"
                "       [--gi-entry-frame=N (start in PBR and request the configured GI at scene frame N)]\n"
                "       [--warmup-frames=N (hidden scene frames at the first camera before frame 1; default 128)]\n"
                "       [--device-loss-diagnostics] [--rhi-stall-report-seconds=N] [--rhi-stall-fatal-seconds=N]\n"
                "       [--gi-config=engine.cfg (read like Data/engine.cfg; --gi-* options below override it)]\n"
                "       [--device-memory-limit-mb=N (caps device-local heaps; 8192 emulates an 8 GB GPU)]\n"
+               "       [--world-radius-m=N --world-preload-m=N --world-hysteresis-m=N --world-prefetch-frames=N]\n"
+               "       [--world-rebase-m=N (origin grid in meters, zero disables rebasing)]\n"
+               "       [--geometry-pages=DIR [--geometry-pool-mib=N] (detail pool, default 160 MiB)]\n"
+               "       [--geometry-error=N (projected pixels, zero requests original geometry)]\n"
+               "       [--geometry-coarse=DIR (diagnostic, pin coarsest geometry pages)]\n"
+               "       [--texture-streaming (stream indexed material mips, default pool 4096 MiB)]\n"
+               "       [--texture-pool-mib=N (enable streaming with a 0..1048576 MiB pool)]\n"
+               "       [--material-mip-skip=N (diagnostic: allocate coarser material mips by skipping N finest levels, 0..31)]\n"
+               "       [--trace-draws (capture GPU G-buffer commands for a fixed-frame profile)]\n"
+               "       [--trace-residency (diagnostic: write <profile>.residency.jsonl texture sharing audit; requires --profile)]\n"
                "       [--pipeline-cache=file (load a compatible seed and save on clean shutdown)]\n"
                "       [--pipeline-statistics (compiler diagnostics; exclude from timing runs)]\n"
                "       [--hybrid-hit-stream (optional compact secondary-hit buffers)]\n"
-               "       [--hybrid-ray-counts (logs HybridTrace ray and candidate counts of the last two frames)]\n"
                "       [--fixed-step] [--start-paused] [--camera-path=<keys.json> (with --fixed-step)]\n"
                "       [--scene-path=<keys.json> or --light-path=<keys.json> (with --fixed-step)]\n"
                "       [--capture-start=N (writes <capture>.frame-N.ppm each frame from N)]\n"
@@ -636,11 +736,6 @@ int RuntimeMain(int argc, char** argv)
             options.gpuCulling  = overrides.gpuCulling.value_or(true);
             options.temporalAA  = overrides.temporalAA.value_or(false);
             valid               = valid && ValidateRuntimeLaunchSettings(setup, error);
-            if (valid && setup.rendering.gi.cone.perPixelDiffuse && options.hybridRayCounts)
-            {
-                error = "--hybrid-ray-counts measures HybridTrace and cannot be used with per-pixel-diffuse";
-                valid = false;
-            }
             if (valid && options.giEntryFrame
                 && (setup.rendering.algorithm != zen::rc::RenderAlgorithm::eVoxelGI || !options.groundTruth.empty()
                     || (options.frames && options.giEntryFrame > options.frames)))

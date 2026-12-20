@@ -9,18 +9,6 @@
 
 namespace zen::asset
 {
-namespace
-{
-struct ResolveTextureReference
-{
-    const HeapVector<sg::Texture*>& textures;
-
-    sg::Texture* operator()(TextureId id) const
-    {
-        return id.IsValid() ? textures[id.value] : nullptr;
-    }
-};
-
 void ResolveMaterialSamplers(sg::Material& material)
 {
     const sg::Texture* core[] = {material.m_pBaseColorTexture, material.m_pMetallicRoughnessTexture, material.m_pNormalTexture,
@@ -35,6 +23,18 @@ void ResolveMaterialSamplers(sg::Material& material)
         binding.transform.row0.w = binding.texture != nullptr ? static_cast<float>(binding.texture->samplerIndex + 1) : 0.0f;
     }
 }
+
+namespace
+{
+struct ResolveTextureReference
+{
+    const HeapVector<sg::Texture*>& textures;
+
+    sg::Texture* operator()(TextureId id) const
+    {
+        return id.IsValid() ? textures[id.value] : nullptr;
+    }
+};
 
 void BuildImagesAndMaterials(const SceneAsset& asset, sg::Scene& scene)
 {

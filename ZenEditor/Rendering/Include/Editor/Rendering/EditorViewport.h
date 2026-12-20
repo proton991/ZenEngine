@@ -23,9 +23,6 @@ struct EditorRenderSnapshot
     std::string                    rayQueryReason;
     bool                           rayQueriesSupported{false}; // Device capability for the GI tracing tiers.
     bool                           rayTracingPipelineSupported{false};
-    std::string                    giTierFallbackReason; // HW failure that moved the automatic tier to Compute.
-    bool                           preparingGI{false};   // RendererServer::IsPreparingGI.
-    bool                           refiningGI{false};    // Published field still has pending updates/local volumes.
     bool                           temporalAA{false};
     bool                           temporalAAResolved{false};
     bool                           gpuTimingsEnabled{false};
@@ -58,7 +55,10 @@ public:
     // the per-scene resources. Rendering the current scene between prepare and commit is
     // allowed. A failed preparation/commit leaves it active; discard the pending scene
     // before releasing the candidate's CPU data.
-    bool PrepareScene(LoadedScene& candidate, std::string& error);
+    bool PrepareScene(LoadedScene&               candidate,
+                      std::string&               error,
+                      bool                       streamIndexed = false,
+                      const rc::SceneAppearance* appearance    = nullptr);
 
     bool CommitScene(std::string& error);
 
@@ -89,6 +89,16 @@ public:
 
     // The open scene's GPU data, or null when it has no renderable geometry.
     const rc::RenderScene* GetRenderScene() const;
+
+    // Session settings. Opening a scene fixes how its image sources are leased.
+    // Pool changes take effect on the next rendered frame without a reload.
+    bool streamTexturesOnOpen{false};
+    bool showTextureResidency{false};
+    int  GetTexturePoolMiB() const
+    {
+        return m_texturePoolMiB;
+    }
+    void SetTexturePoolMiB(int value);
 
     EditorRenderSnapshot GetSnapshot() const;
 
@@ -146,6 +156,7 @@ private:
     const EditorScene&                          m_editorScene;
     const EditorSelection&                      m_selection;
     EditorCamera&                               m_camera;
+    int                                         m_texturePoolMiB{4096};
     rc::SceneRendering                          m_sceneRendering;
     rc::SceneRenderTarget                       m_target;
     HeapVector<RHIBuffer*>                      m_boundsBuffers;

@@ -1,7 +1,9 @@
 #include "Graphics/RenderCore/RenderCoreDefs.h"
 #include "ZenRender/Scene/Math.h"
 #include "AssetTools/SceneTools.h"
+#include "AssetLib/SceneAssetIO.h"
 #include "Editor/Services/EditorController.h"
+#include "Editor/Model/EditorText.h"
 #include "Platform/ConfigLoader.h"
 #include "Utils/Errors.h"
 #include <chrono>
@@ -25,6 +27,43 @@ bool Unavailable()
 
 void Ignore() {}
 
+bool ReadSceneDefaults(const std::filesystem::path& directory, const std::string& path, runtime::RuntimeLaunchSettings& setup)
+{
+    const std::filesystem::path asset = std::filesystem::u8path(path);
+    std::filesystem::path       file  = directory / "SceneDefaults" / asset.filename();
+    file.replace_extension(".zenrender");
+    std::error_code ec;
+    bool            valid = !directory.empty() && std::filesystem::is_regular_file(file, ec);
+    if (valid)
+    {
+        std::string error;
+        valid = runtime::ReadRuntimeLaunchSettings(file, setup, error);
+        if (valid)
+        {
+            const rc::RenderingSettings& settings = setup.rendering;
+            const std::filesystem::path  source   = std::filesystem::u8path(setup.sourcePath);
+            // The filename is only a lookup key. Confirm asset identity before using any defaults.
+            valid = ((source.is_absolute() && std::filesystem::equivalent(asset, source, ec))
+                     || std::filesystem::equivalent(asset, std::filesystem::u8path(setup.packagePath), ec));
+            if (!valid)
+            {
+                error = "The asset differs from the saved view.";
+            }
+            else if (!settings.environment.texturePath.empty()
+                     && !std::filesystem::is_regular_file(std::filesystem::u8path(settings.environment.texturePath), ec))
+            {
+                valid = false;
+                error = "The environment texture is missing.";
+            }
+        }
+        if (!valid)
+        {
+            LOGW("Ignoring {}: {}", PathToUtf8(file), error);
+        }
+    }
+    return valid;
+}
+
 // Commands shown now and implemented by later plan steps.
 struct Placeholder
 {
@@ -46,7 +85,7 @@ EditorController::EditorController(rc::RenderDevice& device) :
 
 EditorController::~EditorController() = default;
 
-bool EditorController::Init()
+bool EditorController::Init(const std::filesystem::path& settingsDirectory)
 {
     const bool valid = m_viewport.Init() && m_meshPreview.Init();
 
@@ -55,6 +94,8 @@ bool EditorController::Init()
         const EditorRenderSnapshot snapshot = m_viewport.GetSnapshot();
 
         rc::RenderingSettings settings;
+        m_settingsDirectory           = settingsDirectory;
+        settings.anisotropicFiltering = true;
 
         settings.gi              = snapshot.settings;
 
@@ -67,8 +108,7 @@ bool EditorController::Init()
         settings.algorithm =
             snapshot.requestedMode == rc::RenderOption::eVoxelGI ? rc::RenderAlgorithm::eVoxelGI : rc::RenderAlgorithm::ePBR;
 
-        settings.debug.output =
-            snapshot.requestedMode == rc::RenderOption::eVoxelize ? rc::DebugOutput::eVoxels : rc::DebugOutput::eFinal;
+        settings.debug.output = rc::DebugOutput::eFinal;
 
         m_rendering.Initialize(settings);
 
@@ -196,6 +236,20 @@ const InspectorNavigation& EditorController::GetInspector() const
 EditorCamera& EditorController::GetCamera()
 {
     return m_camera;
+}
+
+float EditorController::GetCameraMoveSpeed() const
+{
+    float speed = m_preferences.cameraMoveSpeed;
+    if (m_preferences.automaticCameraSpeed)
+    {
+        const runtime::NavigationCameraState state = m_camera.GetState();
+        // Cross a framed subject in four seconds. Dolly closer for finer control without
+        // letting a narrow lens or a distant orbit accelerate an overview.
+        const float span = std::min(state.sceneScale, glm::length(state.eye - state.target));
+        speed            = m_openingSpeed > 0.0f ? m_openingSpeed : span * 0.25f;
+    }
+    return ClampEditorCameraMoveSpeed(speed);
 }
 
 EditorActions& EditorController::GetActions()
@@ -467,6 +521,97 @@ void EditorController::RestoreRenderingSettings()
     }
 }
 
+void EditorController::ConfigureOpeningView(asset::SceneImportRequest& request)
+{
+    m_pendingView.reset();
+    runtime::RuntimeLaunchSettings setup;
+    if (ReadSceneDefaults(m_settingsDirectory, request.path, setup))
+    {
+        // An ordinary source open can match the package's mip and compression choices.
+        // Read metadata only. Import the actual source and keep the normal content-validated cache.
+        if (!m_sourceProcessingEdited && !request.forceRecook && request.profile == "desktop"
+            && request.processing == asset::DefaultSourceProcessing && setup.processingProfile == request.profile
+            && asset::FindSceneImportFormat(request.path) != nullptr)
+        {
+            const asset::SceneAssetFileResult package = asset::ReadSceneAssetMetadata(setup.packagePath);
+            if (package.status == asset::SceneImportStatus::Success && package.metadata.profile == request.profile)
+            {
+                request.processing.textures = package.metadata.processing.textures;
+                LOGI("Using saved view texture settings from {}", setup.packagePath);
+            }
+        }
+        m_pendingView = std::move(setup);
+    }
+}
+
+bool EditorController::PrepareScene(LoadedScene& candidate, std::string& error, bool streamIndexed)
+{
+    if (m_pendingView)
+    {
+        const rc::RenderingSettings& settings = m_pendingView->rendering;
+        // Reimporting changed geometry may invalidate a normalized pose even for the same file.
+        if (std::abs(settings.normalizationScale - candidate.normalizationScale) > candidate.normalizationScale * 0.0001f
+            || glm::length(settings.normalizationCenter - candidate.normalizationCenter) * candidate.normalizationScale
+                   > 0.0001f)
+        {
+            LOGW("Ignoring saved view because the coordinate frame changed for {}", candidate.path);
+            m_pendingView.reset();
+        }
+    }
+    const rc::RenderingSettings& current = m_rendering.GetApplied();
+    rc::SceneAppearance          appearance{m_viewport.GetEnvironment(), current.toneMapping, current.anisotropicFiltering};
+    if (m_pendingView)
+    {
+        // Device policy, GI, debug output and imported lights belong to the editor.
+        appearance.environment = m_pendingView->rendering.environment;
+        appearance.toneMapping = m_pendingView->rendering.toneMapping;
+    }
+    else if (m_sessionAppearance)
+    {
+        appearance.environment = m_sessionAppearance->environment;
+        appearance.toneMapping = m_sessionAppearance->toneMapping;
+    }
+    return m_viewport.PrepareScene(candidate, error, streamIndexed, &appearance);
+}
+
+void EditorController::SetOpeningCamera(const LoadedScene& loaded)
+{
+    const rc::RenderView& view   = m_viewport.GetRenderView();
+    const float           aspect = view.width && view.height ? float(view.width) / float(view.height) : 1.0f;
+    // Clear fixed aspect, roll and projection inherited from a previous authored camera.
+    sg::SceneCamera initial("Editor");
+    initial.verticalFov = glm::radians(runtime::NavigationCameraState{}.verticalFovDegrees);
+    m_camera.GetCamera().SetupFromSceneCamera(initial, aspect);
+    m_camera.SynchronizeFromCamera();
+    m_openingSpeed     = 0.0f;
+    m_frameAllRevision = 0;
+    const sg::SceneCamera* selected =
+        loaded.scene->GetAssetData().explicitCameraSelection ? loaded.scene->GetSelectedCamera() : nullptr;
+    if (selected)
+    {
+        FrameAll();
+        m_camera.GetCamera().SetupFromSceneCamera(*selected, aspect);
+        m_camera.SynchronizeFromCamera();
+    }
+    else if (m_pendingView)
+    {
+        runtime::NavigationCameraState camera = m_pendingView->camera;
+        camera.aspect                         = aspect;
+        if (m_camera.SetState(camera))
+        {
+            m_openingSpeed = m_pendingView->run.cameraMoveSpeed;
+        }
+        else
+        {
+            FrameAll();
+        }
+    }
+    else
+    {
+        FrameAll();
+    }
+}
+
 bool EditorController::PublishScene(UniquePtr<LoadedScene> candidate, std::string& error)
 {
     // Commit drains old-scene work before the CPU scene it references is replaced.
@@ -500,14 +645,25 @@ bool EditorController::PublishScene(UniquePtr<LoadedScene> candidate, std::strin
         m_renderDefaults.environment.lighting = rc::ResolveEnvironmentLighting(
             m_configuredEnvironmentLighting, !m_importedLights.empty(), platform::ConfigLoader::GetInstance());
 
-        m_rendering.ChangeScene(path, loaded.normalizationCenter, loaded.normalizationScale, m_importedLights,
-                                m_renderDefaults.environment.lighting);
-
-        // Only the lighting state follows the scene; the session's environment preview survives.
-        const EditorEnvironment environment = m_viewport.GetEnvironment();
-
-        m_viewport.SetEnvironmentLighting(environment.intensity, environment.rotationDegrees,
-                                          m_renderDefaults.environment.lighting, environment.skybox);
+        rc::SceneAppearance appearance = m_viewport.GetSceneRendering().GetAppearance();
+        if (m_pendingView)
+        {
+            if (!m_sessionAppearance)
+            {
+                const rc::RenderingSettings& current = m_rendering.GetApplied();
+                m_sessionAppearance =
+                    rc::SceneAppearance{current.environment, current.toneMapping, current.anisotropicFiltering};
+            }
+        }
+        else
+        {
+            m_sessionAppearance.reset();
+            EditorEnvironment& environment = appearance.environment;
+            environment.lighting           = m_renderDefaults.environment.lighting;
+            m_viewport.SetEnvironmentLighting(environment.intensity, environment.rotationDegrees, environment.lighting,
+                                              environment.skybox);
+        }
+        m_rendering.ChangeScene(path, loaded.normalizationCenter, loaded.normalizationScale, m_importedLights, appearance);
 
         m_hasSuccessfulRendering = false;
 
@@ -519,19 +675,11 @@ bool EditorController::PublishScene(UniquePtr<LoadedScene> candidate, std::strin
 
         m_error.clear();
 
-        FrameAll();
-
-        if (loaded.scene->GetAssetData().explicitCameraSelection)
-        {
-            const sg::SceneCamera* selectedCamera = loaded.scene->GetSelectedCamera();
-            if (selectedCamera != nullptr)
-            {
-                m_camera.GetCamera().SetupFromSceneCamera(*selectedCamera, m_camera.GetCamera().GetAspect());
-                m_camera.SynchronizeFromCamera();
-            }
-        }
-
-        LOGI("Editor opened {}", path);
+        SetOpeningCamera(loaded);
+        LOGI("Editor opened {} (scene defaults={}, FOV={}, speed={}, exposure EV={}, contrast={}, anisotropic={})", path,
+             m_pendingView.has_value(), m_camera.GetState().verticalFovDegrees, GetCameraMoveSpeed(),
+             appearance.toneMapping.exposureEV, appearance.toneMapping.contrast, appearance.anisotropicFiltering);
+        m_pendingView.reset();
     }
     else
     {
@@ -552,22 +700,25 @@ asset::SceneImportRequest EditorController::MakeLoadRequest(std::string path) co
     asset::SceneImportRequest request{std::move(path)};
     // Editor opens are runtime-only: the viewport consumes the geometry and leases images.
     request.retainCanonicalAsset = false;
+    request.deferIndexedPayloads = m_viewport.streamTexturesOnOpen;
     request.readWorkers          = 8;
     ApplySceneProcessingSettings(m_sourceProcessing.draft, request);
     return request;
 }
 
-bool EditorController::Load(const asset::SceneImportRequest& request)
+bool EditorController::Load(asset::SceneImportRequest request)
 {
     bool valid = false;
 
     if (!IsPreviewFrozen() && !m_loadState.IsActive() && !m_environmentPending)
     {
+        ConfigureOpeningView(request);
         asset::SceneLoadResult imported  = asset::LoadSourceScene(request);
         std::string            error     = std::move(imported.error);
         UniquePtr<LoadedScene> candidate = std::move(imported.scene);
 
-        valid = candidate && m_viewport.PrepareScene(*candidate, error) && PublishScene(std::move(candidate), error);
+        valid                            = candidate && PrepareScene(*candidate, error, request.deferIndexedPayloads)
+                                        && PublishScene(std::move(candidate), error);
 
         if (valid)
         {
@@ -600,6 +751,7 @@ bool EditorController::RequestLoad(asset::SceneImportRequest request)
 
     if (accepted)
     {
+        ConfigureOpeningView(request);
         m_loadState        = {SceneLoadStage::Queued, request.path};
         m_loadState.recook = request.forceRecook;
         m_loadControl.Reset(new asset::SceneImportControl);
@@ -624,6 +776,7 @@ bool EditorController::RequestRecook()
     if (CanRecook())
     {
         asset::SceneImportRequest request = m_appliedLoadRequest;
+        request.deferIndexedPayloads      = m_viewport.streamTexturesOnOpen;
         ApplySceneProcessingSettings(m_sourceProcessing.draft, request);
         request.useCache    = true;
         request.forceRecook = true;
@@ -639,6 +792,7 @@ bool EditorController::StageSourceProcessing(const SceneProcessingSettings& sett
     if (status.Succeeded())
     {
         m_sourceProcessing.draft = settings;
+        m_sourceProcessingEdited = true;
     }
     return status.Succeeded();
 }
@@ -850,7 +1004,7 @@ bool EditorController::UpdateSceneLoad()
         {
             std::string error;
 
-            if (m_viewport.PrepareScene(*m_loadCandidate, error))
+            if (PrepareScene(*m_loadCandidate, error, m_queuedLoadRequest.deferIndexedPayloads))
             {
                 m_loadState.stage = SceneLoadStage::Publishing;
             }
@@ -943,7 +1097,13 @@ bool EditorController::ResizeViewport(uint32_t width, uint32_t height)
 
     if (valid && !IsPreviewFrozen())
     {
+        const uint64_t previous = m_camera.GetRevision();
         m_camera.SetExtent(m_viewport.GetRenderView().width, m_viewport.GetRenderView().height);
+        // The actual dock size can arrive after opening. Never reframe a navigated or saved view.
+        if (previous == m_frameAllRevision && previous != m_camera.GetRevision())
+        {
+            FrameAll();
+        }
     }
 
     return valid;
@@ -956,6 +1116,8 @@ void EditorController::FrameAll()
     if (!IsPreviewFrozen() && m_scene.GetSceneBounds(bounds))
     {
         m_camera.Frame(bounds);
+        m_openingSpeed     = 0.0f;
+        m_frameAllRevision = m_camera.GetRevision();
     }
 }
 
@@ -966,6 +1128,7 @@ void EditorController::FrameSelection()
     if (!IsPreviewFrozen() && m_scene.GetBounds(m_selection.GetNode(), bounds))
     {
         m_camera.Frame(bounds);
+        m_openingSpeed = 0.0f;
     }
 }
 
@@ -1062,7 +1225,7 @@ bool EditorController::StartOrResumeRuntime()
         }
         if (ready)
         {
-            accepted = m_playSession.Start(m_runSettings, m_preferences.cameraMoveSpeed);
+            accepted = m_playSession.Start(m_runSettings, GetCameraMoveSpeed());
             if (accepted)
             {
                 m_meshPreview.Cancel();

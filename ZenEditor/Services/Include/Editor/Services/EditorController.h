@@ -11,6 +11,8 @@
 #include "Editor/Rendering/EditorViewport.h"
 #include "Editor/Rendering/MeshPreviewRenderer.h"
 #include "ZenApp/RuntimeWindow.h"
+#include "Runtime/RuntimeLaunchSettings.h"
+#include <optional>
 
 namespace zen::editor
 {
@@ -30,7 +32,7 @@ public:
     EditorController& operator=(const EditorController&) = delete;
 
     // The device's RendererServer must be initialized first.
-    bool Init();
+    bool Init(const std::filesystem::path& settingsDirectory = {});
 
     void Destroy();
 
@@ -52,6 +54,7 @@ public:
     const InspectorNavigation& GetInspector() const;
 
     EditorCamera& GetCamera();
+    float         GetCameraMoveSpeed() const;
 
     EditorActions& GetActions();
 
@@ -99,7 +102,7 @@ public:
     // Parses, prepares GPU data and publishes both, or keeps the current scene and
     // reports the error. Synchronous; frontends normally call RequestLoad instead.
     bool Load(const std::string& path);
-    bool Load(const asset::SceneImportRequest& request);
+    bool Load(asset::SceneImportRequest request);
 
     // Queues an interactive load. Rejects empty paths or another request while busy.
     bool                        RequestLoad(std::string path);
@@ -187,6 +190,9 @@ public:
 private:
     void RegisterActions();
 
+    void ConfigureOpeningView(asset::SceneImportRequest& request);
+    bool PrepareScene(LoadedScene& candidate, std::string& error, bool streamIndexed);
+    void SetOpeningCamera(const LoadedScene& loaded);
     bool PublishScene(UniquePtr<LoadedScene> candidate, std::string& error);
 
     void                      FailSceneLoad(std::string error);
@@ -205,6 +211,12 @@ private:
     EditorSelection                m_selection;
     InspectorNavigation            m_inspector;
     EditorCamera                   m_camera;
+    std::filesystem::path                         m_settingsDirectory;
+    std::optional<runtime::RuntimeLaunchSettings> m_pendingView;
+    // Kept only while a scene-specific view is active, including across failed replacements.
+    std::optional<rc::SceneAppearance> m_sessionAppearance;
+    float                              m_openingSpeed{0.0f};
+    uint64_t                           m_frameAllRevision{0};
     EditorActions                  m_actions;
     EditorPreferences              m_preferences;
     EditorViewport                 m_viewport;
@@ -228,6 +240,7 @@ private:
     SceneAssetId              m_previewMesh;
     SceneLoadState            m_loadState;
     SceneProcessingState      m_sourceProcessing;
+    bool                      m_sourceProcessingEdited{false};
     asset::SceneImportRequest m_queuedLoadRequest;
     asset::SceneImportRequest m_appliedLoadRequest;
     bool                      m_pendingCacheHit{false};
