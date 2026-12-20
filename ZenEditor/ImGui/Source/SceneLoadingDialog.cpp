@@ -129,6 +129,22 @@ SceneLoadingAction DrawSceneLoadingDialog(const SceneLoadState& state, const std
                                       readingCache ? "loaded" : "saved");
                     }
                 }
+                else if (state.stage == SceneLoadStage::Reading && state.importStage == asset::SceneImportStage::CookingAssets
+                         && state.cookProgress.totalTextures != 0)
+                {
+                    const uint32_t total     = state.cookProgress.totalTextures;
+                    const uint32_t completed = std::min(state.cookProgress.completedTextures, total);
+                    progress                 = static_cast<float>(completed) / static_cast<float>(total);
+                    if (completed >= 3 && completed < total && state.cookProgress.elapsedSeconds >= 1.0)
+                    {
+                        const double seconds = state.cookProgress.elapsedSeconds * (total - completed) / completed;
+                        std::snprintf(overlay, sizeof(overlay), "%u / %u textures  (~%.0f s left)", completed, total, seconds);
+                    }
+                    else
+                    {
+                        std::snprintf(overlay, sizeof(overlay), "%u / %u textures", completed, total);
+                    }
+                }
                 else if (state.stage != SceneLoadStage::Reading || !state.fileProgress.totalKnown
                          || state.fileProgress.totalFiles <= 1
                          || state.fileProgress.processedFiles == state.fileProgress.totalFiles)

@@ -27,6 +27,7 @@ struct SceneLoadState
     bool                            recook{false};
     asset::SceneImportFileProgress  fileProgress;
     asset::SceneImportCacheProgress cacheProgress;
+    asset::SceneImportCookProgress  cookProgress;
 
     bool IsActive() const
     {

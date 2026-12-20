@@ -5,6 +5,7 @@
 #include "ZenFoundation/Utils/SharedPtr.h"
 #include "ZenAsset/Format/Processing.h"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -70,6 +71,13 @@ struct SceneImportFileProgress
     bool     totalKnown{false};
 };
 
+struct SceneImportCookProgress
+{
+    uint32_t completedTextures{0};
+    uint32_t totalTextures{0};
+    double   elapsedSeconds{0};
+};
+
 struct SceneImportCacheProgress
 {
     uint64_t completedResources{0};
@@ -118,6 +126,23 @@ public:
         m_fileProgress = progress;
     }
 
+    SceneImportCookProgress GetCookProgress() const
+    {
+        const std::lock_guard<std::mutex> lock(m_fileProgressMutex);
+        return m_cookProgress;
+    }
+
+    void SetCookProgress(uint32_t completed, uint32_t total)
+    {
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        const std::lock_guard<std::mutex>           lock(m_fileProgressMutex);
+        if (completed == 0)
+        {
+            m_cookStart = now;
+        }
+        m_cookProgress = {completed, total, std::chrono::duration<double>(now - m_cookStart).count()};
+    }
+
     SceneImportCacheProgress GetCacheProgress() const
     {
         const std::lock_guard<std::mutex> lock(m_fileProgressMutex);
@@ -146,11 +171,13 @@ public:
     }
 
 private:
-    std::atomic<bool>             m_cancelled{false};
-    std::atomic<SceneImportStage> m_stage{SceneImportStage::Queued};
-    mutable std::mutex            m_fileProgressMutex;
-    SceneImportFileProgress       m_fileProgress;
-    SceneImportCacheProgress      m_cacheProgress;
+    std::atomic<bool>                     m_cancelled{false};
+    std::atomic<SceneImportStage>         m_stage{SceneImportStage::Queued};
+    mutable std::mutex                    m_fileProgressMutex;
+    SceneImportFileProgress               m_fileProgress;
+    std::chrono::steady_clock::time_point m_cookStart;
+    SceneImportCookProgress               m_cookProgress;
+    SceneImportCacheProgress              m_cacheProgress;
 };
 
 struct SceneImportSettings

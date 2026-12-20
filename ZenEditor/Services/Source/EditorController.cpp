@@ -973,6 +973,10 @@ bool EditorController::UpdateSceneLoad()
             m_loadState.importStage   = m_loadControl->GetStage();
             m_loadState.fileProgress  = m_loadControl->GetFileProgress();
             m_loadState.cacheProgress = m_loadControl->GetCacheProgress();
+            if (m_loadState.importStage == asset::SceneImportStage::CookingAssets)
+            {
+                m_loadState.cookProgress = m_loadControl->GetCookProgress();
+            }
             if (m_loadResult.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
             {
                 asset::SceneLoadResult result = m_loadResult.get();
