@@ -107,6 +107,50 @@ sg::AABB RenderScene::GetSubMeshWorldBounds(uint32_t instance, uint32_t subMeshI
     return bounds;
 }
 
+void RenderScene::WriteEnclosureRadii(SceneUniformData& indirect) const
+{
+    for (const ImportedEnclosure& enclosure : m_importedEnclosures)
+    {
+        const uint32_t instance = enclosure.surface.x;
+        if (IsGIEnclosureDisabled(instance, enclosure.surface.y) || !GetInstanceMask(instance))
+        {
+            continue;
+        }
+        // Uniform slots compact enabled lights. Match the stable runtime ID
+        // so disabling or reordering another light cannot move the guide.
+        for (uint32_t i = 0; i < MaxSceneLights && i < indirect.lightInfo.x; ++i)
+        {
+            const glm::uvec4& ids   = indirect.lightIds[i / 2u];
+            const uint32_t    word  = (i % 2u) * 2u;
+            const LightId     id    = ids[word] | (LightId(ids[word + 1]) << 32u);
+            GPULight&         light = indirect.lights[i];
+            if (id != enclosure.lightId || light.directionType.w == 0.0f || light.colorIntensity.w <= 0.0f)
+            {
+                continue;
+            }
+            sg::AABB bounds;
+            for (uint32_t part : enclosure.subMeshes)
+            {
+                const sg::AABB box = GetSubMeshWorldBounds(instance, part);
+                bounds.SetMin(box.GetMin());
+                bounds.SetMax(box.GetMax());
+            }
+            // A moved lamp need no longer be inside its original shade.
+            const Vec3 position(light.positionRange);
+            if (IsFiniteBounds(bounds) && glm::all(glm::greaterThanEqual(position, bounds.GetMin()))
+                && glm::all(glm::lessThanEqual(position, bounds.GetMax())))
+            {
+                const float radius = glm::length(glm::max(position - bounds.GetMin(), bounds.GetMax() - position));
+                if (std::isfinite(radius) && radius > 0.0f)
+                {
+                    light.coneShadow.w = radius;
+                }
+            }
+            break;
+        }
+    }
+}
+
 uint32_t RenderScene::MarkLightFixtures()
 {
     m_lightFixtures.clear();

@@ -182,7 +182,16 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
             {
                 if (node->GetIndex() == light->enclosure.x)
                 {
-                    m_importedEnclosures.push_back({id, {node->GetRenderableIndex(), light->enclosure.y}});
+                    ImportedEnclosure               enclosure{id, {node->GetRenderableIndex(), light->enclosure.y}, {}};
+                    const HeapVector<sg::SubMesh*>& parts = node->GetComponent<sg::Mesh>()->GetSubMeshes();
+                    for (uint32_t part = 0; part < parts.size(); ++part)
+                    {
+                        if (parts[part]->GetMaterial()->index == enclosure.surface.y)
+                        {
+                            enclosure.subMeshes.push_back(part);
+                        }
+                    }
+                    m_importedEnclosures.push_back(std::move(enclosure));
                     break;
                 }
             }
@@ -1022,6 +1031,10 @@ bool RenderScene::Update()
     m_indirectSceneUniformData = m_sceneUniformData;
 
     lighting.WriteIndirectUniforms(m_indirectSceneUniformData);
+    if (ready && HasLampShades())
+    {
+        WriteEnclosureRadii(m_indirectSceneUniformData);
+    }
 
     return ready;
 }

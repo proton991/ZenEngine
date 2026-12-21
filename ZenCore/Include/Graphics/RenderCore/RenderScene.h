@@ -574,6 +574,7 @@ private:
     // is fully blocked. Records per-(instance, subMeshIndex) entries in m_lightFixtures without
     // mutating shared sg::SubMesh::castsShadows, and returns the fixture instances found.
     uint32_t MarkLightFixtures();
+    void     WriteEnclosureRadii(SceneUniformData& indirect) const;
     bool     FindRestingDecals(const SubMeshWorldBounds& bounds, HeapVector<glm::uvec2>& detected) const;
     void     BuildRayMeshVariants();
 
@@ -611,8 +612,9 @@ private:
     HeapVector<LightId> m_importedLightIds;
     struct ImportedEnclosure
     {
-        LightId    lightId;
-        glm::uvec2 surface; // Renderable instance and material.
+        LightId              lightId;
+        glm::uvec2           surface; // Renderable instance and material.
+        HeapVector<uint32_t> subMeshes;
     };
     HeapVector<ImportedEnclosure> m_importedEnclosures;
     HeapVector<glm::uvec2>        m_disabledGIEnclosures;
