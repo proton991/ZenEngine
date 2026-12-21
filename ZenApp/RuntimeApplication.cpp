@@ -1298,6 +1298,7 @@ private:
                 << ",\"gpuCullingCandidates\":" << culling.candidateCount
                 << ",\"gpuCullingUploadedBytes\":" << culling.uploadedBytes;
         summary << ",\"perPixelSamples\":" << (activeGI ? recordedSettings.perPixelSamples : 0.0f);
+        summary << ",\"diffuseCache\":" << (activeGI && recordedSettings.diffuseCache ? "true" : "false");
         if (activeGI && recordedSettings.reblur)
         {
             const ReblurSettings& reblur = recordedSettings.reblurSettings;

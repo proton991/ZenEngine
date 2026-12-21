@@ -20,7 +20,7 @@ struct DenoiserFrame
     std::span<const float, 16> projection;
     std::span<const float, 16> view;
     float                      worldUnitsPerMeter;
-    uint64_t                   lightingRevision;
+    uint64_t                   lightingRevision; // Changes on a light switch, stays stable during motion
     bool                       specular;
     bool                       separateSpecularGuide;
     ReblurSettings             settings;
@@ -34,6 +34,7 @@ struct DenoiserInputs
     rc::RDGTexture position; // World XYZ, previous clip W
     rc::RDGTexture motion;   // Previous minus current raster NDC, including jitter
     rc::RDGTexture normal;   // Octahedral UNORM
+    rc::RDGTexture receiver; // Packed geometric normal and receiver identity
     rc::RDGTexture material; // Metallic and linear roughness
     rc::RDGTexture albedo;   // Coat roughness in alpha when a separate guide is needed
     rc::RDGTexture sky;      // Residual irradiance/pi, valid in alpha
@@ -45,6 +46,7 @@ struct DenoiserOutputs
 {
     rc::RDGTexture diffuse;
     rc::RDGTexture specular;
+    rc::RDGTexture footprint; // R8_UINT, missing neighbors [0:3], repair rings [4:6], invalid diffuse [7]
 };
 
 // One instance per view, owned by the render thread. Prepare validates the
@@ -58,7 +60,7 @@ public:
     RayDenoiser& operator=(const RayDenoiser&) = delete;
 
     bool Prepare(rc::RenderDevice& device, const DenoiserFrame& frame);
-    // Outputs use REBLUR YCoCg. The caller restores compact lighting after decoding.
+    // Lighting uses REBLUR YCoCg with history length in alpha. The caller restores compact lighting after decoding.
     DenoiserOutputs Record(rc::RenderGraph& graph, const DenoiserInputs& inputs);
     void            FinishFrame(bool submitted);
     void            Reset();

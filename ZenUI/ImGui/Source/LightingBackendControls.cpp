@@ -86,6 +86,8 @@ void DrawPerPixelLighting(rc::VoxelGISettings& cone, GIChanges& changes)
         changes.configuration = true;
     }
     ImGui::SetItemTooltip("Per enabled lobe. Quarter rotates over 2x2 blocks. Half alternates checkerboard pixels.");
+    changes.configuration |= ImGui::Checkbox("Diffuse cache", &cone.diffuseCache);
+    ImGui::SetItemTooltip("Reuse indirect lighting at ray hits. Adds sparse update rays and two history buffers.");
     changes.configuration |= DrawCount("Sampling phase", cone.samplingPhase, 0, 63);
     ImGui::SetItemTooltip("Select the starting point in the ray sequence. Changing it resets history.");
     changes.configuration |= ImGui::Checkbox("Freeze diffuse sampling", &cone.freezeDiffuseSampling);

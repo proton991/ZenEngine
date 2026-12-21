@@ -203,6 +203,7 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.LegacyField("probeRadianceCache");
     archive.LegacyField("localHistoryResponse");
     archive.Field("perPixelSamples", value.perPixelSamples, false);
+    archive.Field("diffuseCache", value.diffuseCache, false);
     if constexpr (std::is_same_v<Archive, JsonReader>)
     {
         // Archived setups used integer rays per pixel. Keep their full coverage.

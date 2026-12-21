@@ -116,7 +116,7 @@ RHIShader* CreateCompute(RenderDevice& device, const std::string& name, std::spa
     return shader;
 }
 
-nrd::ReblurSettings MakeReblurSettings(const ReblurSettings& controls, bool separateGuide)
+nrd::ReblurSettings MakeReblurSettings(const ReblurSettings& controls, bool joint)
 {
     nrd::ReblurSettings settings{};
     settings.maxAccumulatedFrameNum = controls.historyFrames;
@@ -131,21 +131,32 @@ nrd::ReblurSettings MakeReblurSettings(const ReblurSettings& controls, bool sepa
     settings.diffusePrepassBlurRadius  = controls.diffusePrepassRadius;
     settings.specularPrepassBlurRadius = controls.specularPrepassRadius;
     settings.enableAntiFirefly         = controls.antiFirefly;
-    if (separateGuide)
+    // Prepare uses both material bits for all guide layouts. The SDK
+    // defaults admit history from every material, including backfaces.
+    settings.minMaterialForDiffuse  = 0.0f;
+    settings.minMaterialForSpecular = 0.0f;
+    // The joint normal is pulled toward the plane on broad lobes.
+    // Keep its repair taps nearby so they stay on thin features.
+    // Independent guides retain the SDK footprint for each lobe.
+    if (joint)
     {
-        // The separate specular guide encodes coat membership in the material ID.
-        settings.minMaterialForSpecular = 0.0f;
+        settings.historyFixBasePixelStride      = 3;
+        settings.historyFixAlternatePixelStride = settings.historyFixBasePixelStride;
+        settings.lobeAngleFraction              = 0.25f;
     }
+    // ResolveEdge weights each tap by its own history length.
+    settings.returnHistoryLengthInsteadOfOcclusion = true;
     return settings;
 }
 
 struct PackConstants
 {
-    float viewDepth[4];
-    float hitParams[3];
-    float metersPerUnit;
-    float motionBias[2];
-    float padding[2];
+    float    viewDepth[4];
+    float    hitParams[3];
+    float    metersPerUnit;
+    float    motionBias[2];
+    uint32_t edgeRings;
+    float    padding;
 };
 static_assert(sizeof(PackConstants) == 48);
 
@@ -153,6 +164,7 @@ struct Resources
 {
     RDGTexture             user[static_cast<uint32_t>(Resource::MAX_NUM)]{};
     RDGTexture             specularGuide{};
+    RDGTexture             footprint{};
     HeapVector<RDGTexture> history;
     HeapVector<RDGTexture> scratch;
 
@@ -369,8 +381,11 @@ bool RayDenoiser::State::Update(const DenoiserFrame& frame)
 
     // NRD reconstructs a positive-Y projection in meters. Both motion axes in
     // the receiver buffer already point from current to previous raster NDC.
-    constants.metersPerUnit = 1.0f / frame.worldUnitsPerMeter;
-    const nrd::ReblurSettings settings = MakeReblurSettings(frame.settings, separateGuide);
+    constants.metersPerUnit            = 1.0f / frame.worldUnitsPerMeter;
+    const nrd::ReblurSettings settings = MakeReblurSettings(frame.settings, specular && !separateGuide);
+    // ResolveEdge uses the orthogonal pixel steps (2,0) and (0,2).
+    // The outermost corner is sqrt(8) pixels per ring from the center.
+    constants.edgeRings    = std::min(4u, static_cast<uint32_t>(settings.maxBlurRadius / std::sqrt(8.0f)));
     constants.hitParams[0] = settings.hitDistanceParameters.A;
     constants.hitParams[1] = settings.hitDistanceParameters.B;
     constants.hitParams[2] = settings.hitDistanceParameters.C;
@@ -432,6 +447,7 @@ void RayDenoiser::State::Pack(rc::RenderGraph& graph, Resources& images, const D
     pass.BindSeparateTexture("nrd_0_1", inputs.position);
     pass.BindSeparateTexture("nrd_0_2", inputs.motion);
     pass.BindSeparateTexture("nrd_0_3", inputs.normal);
+    pass.BindSeparateTexture("nrd_0_17", inputs.receiver);
     pass.BindSeparateTexture("nrd_0_4", inputs.material);
     pass.BindSeparateTexture("nrd_0_5", inputs.sky);
     pass.BindSeparateTexture("nrd_0_6", inputs.bounce);
@@ -449,6 +465,8 @@ void RayDenoiser::State::Pack(rc::RenderGraph& graph, Resources& images, const D
         pass.BindStorageImage("nrd_0_15", images[Resource::IN_SPEC_CONFIDENCE], full);
         pass.BindStorageImage("nrd_0_16", images[Resource::IN_DIFF_CONFIDENCE], full);
     }
+    images.footprint = Scratch(resources, Texture(width, height, DataFormat::eR8UInt), "REBLURFootprint");
+    pass.BindStorageImage("nrd_0_18", images.footprint, full);
     pass.BindStorageImage("nrd_0_9", images[Resource::IN_DIFF_RADIANCE_HITDIST], full);
     pass.BindStorageImage("nrd_0_10", images[Resource::IN_VIEWZ], full);
     pass.BindStorageImage("nrd_0_11", images[Resource::IN_NORMAL_ROUGHNESS], full);
@@ -592,7 +610,7 @@ DenoiserOutputs RayDenoiser::Record(rc::RenderGraph& graph, const DenoiserInputs
         }
     }
     state.recorded = true;
-    return {images[Resource::OUT_DIFF_RADIANCE_HITDIST], images[Resource::OUT_SPEC_RADIANCE_HITDIST]};
+    return {images[Resource::OUT_DIFF_RADIANCE_HITDIST], images[Resource::OUT_SPEC_RADIANCE_HITDIST], images.footprint};
 }
 
 void RayDenoiser::FinishFrame(bool submitted)

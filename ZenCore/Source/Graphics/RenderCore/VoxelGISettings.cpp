@@ -43,6 +43,7 @@ bool LoadVoxelGISettings(const platform::ConfigLoader& config, VoxelGISettings& 
     valid &= config.ReadNumber("voxel_gi_acceleration_structure_budget_mb", settings.accelerationStructureBudgetMB);
     valid &= config.ReadNumber("voxel_gi_sampling_phase", settings.samplingPhase);
     valid &= config.ReadNumber("voxel_gi_per_pixel_samples", settings.perPixelSamples);
+    valid &= config.ReadBool("voxel_gi_diffuse_cache", settings.diffuseCache);
     valid &= config.ReadNumber("voxel_gi_reblur_history_frames", settings.reblurSettings.historyFrames);
     valid &= config.ReadNumber("voxel_gi_reblur_stabilization_frames", settings.reblurSettings.stabilizationFrames);
     valid &= config.ReadNumber("voxel_gi_reblur_blur_radius", settings.reblurSettings.blurRadius);
@@ -105,6 +106,7 @@ constexpr GIConfigOption kOptions[]     = {
     {"voxel_gi_denoiser", "off|reblur", true},
     {"voxel_gi_sampling_phase", "0..63", true},
     {"voxel_gi_per_pixel_samples", "0.25|0.5|1", true},
+    {"voxel_gi_diffuse_cache", "true|false", true},
     {"voxel_gi_reblur_history_frames", "1..63", true},
     {"voxel_gi_reblur_stabilization_frames", "0..63", true},
     {"voxel_gi_reblur_blur_radius", "0..128", true},
@@ -193,6 +195,10 @@ std::string GetGIOptionValue(std::string_view key, const VoxelGIRuntimeSettings&
     else if (key == "voxel_gi_per_pixel_samples")
     {
         value = fmt::format("{}", cone.perPixelSamples);
+    }
+    else if (key == "voxel_gi_diffuse_cache")
+    {
+        value = FormatBool(cone.diffuseCache);
     }
     else if (key == "voxel_gi_reblur_history_frames")
     {

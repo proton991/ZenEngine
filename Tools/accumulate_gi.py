@@ -12,6 +12,8 @@ def capture_layout(meta, components):
         raise ValueError("Static convergence requires one sample per frame (--gi-per-pixel-samples=1)")
     if meta.get("perPixelReSTIR", False):
         raise ValueError("Static convergence requires independent rays (--gi-restir=false)")
+    if meta.get("diffuseCache", False):
+        raise ValueError("Static convergence requires fresh hit lighting (--gi-diffuse-cache=false)")
     if meta["giMethod"] != "per-pixel-diffuse" or meta.get("giHigherBounces", "off") != "off" or any(
         meta[key] for key in ("freezeDiffuseSampling", "temporalAAResolved", "giDenoiser", "restirHistory")
     ) or any(

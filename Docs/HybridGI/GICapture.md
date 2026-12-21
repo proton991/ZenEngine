@@ -19,7 +19,7 @@ receiver_id = pixels[..., 13, 3].view("<u4")
 
 ## Static raw convergence
 
-Use a fixed camera and static scene with `--gi-method=per-pixel-diffuse --gi-restir=false --gi-denoiser=off --gi-freeze-diffuse-sampling=false --taa=0`. Capture consecutive frames with `--capture-linear-rgb` for full HDR, or use `--capture-gi` for a smaller area with separate lighting components. The [Phase 5B runs](PerPixelConvergencePhase5B.md) used `--capture-frames=5,1021-2044` after four warm-up frames. Frame 5 checks the camera. The sequence starting at frame 1021 covers GI indices 1024–2047.
+Use a fixed camera and static scene with `--gi-method=per-pixel-diffuse --gi-diffuse-cache=false --gi-restir=false --gi-denoiser=off --gi-freeze-diffuse-sampling=false --taa=0`. Capture consecutive frames with `--capture-linear-rgb` for full HDR, or use `--capture-gi` for a smaller area with separate lighting components. The [Phase 5B runs](PerPixelConvergencePhase5B.md) used `--capture-frames=5,1021-2044` after four warm-up frames. Frame 5 checks the camera. The sequence starting at frame 1021 covers GI indices 1024–2047.
 
 Keep `--gi-per-pixel-samples=1` for this workflow. [accumulate_gi.py](../../Tools/accumulate_gi.py) needs one observation per saved frame to split the sequence at sample boundaries. Supply the original `--capture` path and a new output directory.
 
