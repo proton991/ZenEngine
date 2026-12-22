@@ -23,6 +23,7 @@ target_compile_features(ZenRayDenoiser PUBLIC cxx_std_20)
 find_program(ZEN_NRD_DXC dxc HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
 target_include_directories(ZenRayDenoiser PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set(guide_dir "${ZEN_RENDER_SOURCE_DIR}/Shaders/Common")
+set(shared_dir "${ZEN_RENDER_SOURCE_DIR}/Include/ZenRender/Features/Shared")
 foreach(variant IN ITEMS Diffuse Combined Separate)
     set(header "${CMAKE_CURRENT_BINARY_DIR}/Prepare${variant}.h")
     set(defines)
@@ -34,9 +35,9 @@ foreach(variant IN ITEMS Diffuse Combined Separate)
     endif()
     add_custom_command(OUTPUT "${header}"
         COMMAND "${ZEN_NRD_DXC}" -spirv -fspv-target-env=vulkan1.2 -T cs_6_0 -E main
-            -I "${ZEN_NRD_SOURCE_DIR}/Shaders" -I "${guide_dir}" ${defines} -Vn "kPrepare${variant}" -Fh "${header}"
+            -I "${ZEN_NRD_SOURCE_DIR}/Shaders" -I "${guide_dir}" -I "${shared_dir}" ${defines} -Vn "kPrepare${variant}" -Fh "${header}"
             "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/Prepare.hlsl"
-        DEPENDS Shaders/Prepare.hlsl "${guide_dir}/gbuffer_coat.glsl" "${ZEN_NRD_SOURCE_DIR}/Shaders/NRD.hlsli"
+        DEPENDS Shaders/Prepare.hlsl "${guide_dir}/gbuffer_coat.glsl" "${shared_dir}/PerPixelGI.h" "${ZEN_NRD_SOURCE_DIR}/Shaders/NRD.hlsli"
             "${ZEN_NRD_SOURCE_DIR}/Shaders/NRDConfig.hlsli" VERBATIM)
     target_sources(ZenRayDenoiser PRIVATE "${header}")
 endforeach()

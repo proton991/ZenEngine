@@ -137,7 +137,6 @@ nrd::ReblurSettings MakeReblurSettings(const ReblurSettings& controls, bool join
     settings.minMaterialForSpecular = 0.0f;
     // The joint normal is pulled toward the plane on broad lobes.
     // Keep its repair taps nearby so they stay on thin features.
-    // Independent guides retain the SDK footprint for each lobe.
     if (joint)
     {
         settings.historyFixBasePixelStride      = 3;
@@ -156,14 +155,17 @@ struct PackConstants
     float    metersPerUnit;
     float    motionBias[2];
     uint32_t edgeRings;
-    float    padding;
+    float    meanHistoryAge;
+    float    viewOrigin[4];
+    float    previousViewOrigin[4];
 };
-static_assert(sizeof(PackConstants) == 48);
+static_assert(sizeof(PackConstants) == 80);
 
 struct Resources
 {
     RDGTexture             user[static_cast<uint32_t>(Resource::MAX_NUM)]{};
     RDGTexture             specularGuide{};
+    RDGTexture             specularMotion{};
     RDGTexture             footprint{};
     HeapVector<RDGTexture> history;
     HeapVector<RDGTexture> scratch;
@@ -175,7 +177,8 @@ struct Resources
 
     RDGTexture Get(const nrd::ResourceDesc& resource, nrd::Identifier id) const
     {
-        return resource.type == Resource::IN_NORMAL_ROUGHNESS && id == kSpecularIdentifier ? specularGuide
+        return resource.type == Resource::IN_MV && id == kSpecularIdentifier               ? specularMotion
+             : resource.type == Resource::IN_NORMAL_ROUGHNESS && id == kSpecularIdentifier ? specularGuide
              : resource.type == Resource::PERMANENT_POOL                                   ? history[resource.indexInPool]
              : resource.type == Resource::TRANSIENT_POOL ? scratch[resource.indexInPool]
                                                          : user[static_cast<uint32_t>(resource.type)];
@@ -385,10 +388,11 @@ bool RayDenoiser::State::Update(const DenoiserFrame& frame)
     const nrd::ReblurSettings settings = MakeReblurSettings(frame.settings, specular && !separateGuide);
     // ResolveEdge uses the orthogonal pixel steps (2,0) and (0,2).
     // The outermost corner is sqrt(8) pixels per ring from the center.
-    constants.edgeRings    = std::min(4u, static_cast<uint32_t>(settings.maxBlurRadius / std::sqrt(8.0f)));
-    constants.hitParams[0] = settings.hitDistanceParameters.A;
-    constants.hitParams[1] = settings.hitDistanceParameters.B;
-    constants.hitParams[2] = settings.hitDistanceParameters.C;
+    constants.edgeRings      = std::min(4u, static_cast<uint32_t>(settings.maxBlurRadius / std::sqrt(8.0f)));
+    constants.meanHistoryAge = 0.5f * static_cast<float>(settings.maxAccumulatedFrameNum);
+    constants.hitParams[0]   = settings.hitDistanceParameters.A;
+    constants.hitParams[1]   = settings.hitDistanceParameters.B;
+    constants.hitParams[2]   = settings.hitDistanceParameters.C;
     for (uint32_t i = 0; i < 16; ++i)
     {
         common.worldToViewMatrixPrev[i] = common.worldToViewMatrix[i];
@@ -396,7 +400,8 @@ bool RayDenoiser::State::Update(const DenoiserFrame& frame)
         common.worldToViewMatrix[i]     = frame.view[i] * (i >= 12 && i < 15 ? constants.metersPerUnit : 1.0f);
         common.viewToClipMatrix[i]      = frame.projection[i] * (i % 4 == 1 ? -1.0f : 1.0f);
     }
-    if (frame.projection[15] == 0.0f)
+    const bool perspective = frame.projection[15] == 0.0f;
+    if (perspective)
     {
         common.viewToClipMatrix[14] *= constants.metersPerUnit;
     }
@@ -411,8 +416,19 @@ bool RayDenoiser::State::Update(const DenoiserFrame& frame)
     {
         constants.viewDepth[i] = frame.view[4 * i + 2] * constants.metersPerUnit;
     }
+    // Recover the eye from the rigid view transform in the receiver's world units.
+    // An orthographic view has one direction to the camera for every receiver.
+    std::copy_n(constants.viewOrigin, 4, constants.previousViewOrigin);
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+        const float* axis = frame.view.data() + 4 * i;
+        constants.viewOrigin[i] =
+            perspective ? -(axis[0] * frame.view[12] + axis[1] * frame.view[13] + axis[2] * frame.view[14]) : axis[2];
+    }
+    constants.viewOrigin[3] = perspective ? 1.0f : 0.0f;
     if (reset)
     {
+        std::copy_n(constants.viewOrigin, 4, constants.previousViewOrigin);
         std::copy_n(common.worldToViewMatrix, 16, common.worldToViewMatrixPrev);
         std::copy_n(common.viewToClipMatrix, 16, common.viewToClipMatrixPrev);
     }
@@ -420,7 +436,15 @@ bool RayDenoiser::State::Update(const DenoiserFrame& frame)
     bool           ok    = nrd::SetCommonSettings(*instance, common) == nrd::Result::SUCCESS;
     for (uint32_t i = 0; ok && i < count; ++i)
     {
-        ok = nrd::SetDenoiserSettings(*instance, kIdentifiers[i], &settings) == nrd::Result::SUCCESS;
+        nrd::ReblurSettings passSettings = settings;
+        if (kIdentifiers[i] == kSpecularIdentifier)
+        {
+            // A freshly rejected reflection should not seed the new history
+            // from across a highlight. Halve the default repair footprint.
+            passSettings.historyFixBasePixelStride      = settings.historyFixBasePixelStride / 2;
+            passSettings.historyFixAlternatePixelStride = passSettings.historyFixBasePixelStride;
+        }
+        ok = nrd::SetDenoiserSettings(*instance, kIdentifiers[i], &passSettings) == nrd::Result::SUCCESS;
     }
     ok = ok && nrd::GetComputeDispatches(*instance, kIdentifiers, count, dispatches, dispatchCount) == nrd::Result::SUCCESS
       && dispatchCount != 0;
@@ -436,7 +460,10 @@ void RayDenoiser::State::Pack(rc::RenderGraph& graph, Resources& images, const D
     rc::RDGResourceManager& resources = *graph.GetResourceManager();
     const TextureFormat     rgba      = Texture(width, height, DataFormat::eR16G16B16A16SFloat);
     images[Resource::IN_VIEWZ]        = Scratch(resources, Texture(width, height, DataFormat::eR32SFloat), "REBLURViewZ");
-    images[Resource::IN_MV] = Scratch(resources, Texture(width, height, DataFormat::eR32G32B32A32SFloat), "REBLURMotion");
+    // Two-channel screen motion lets the specular pass reject its own
+    // reprojections without invalidating diffuse history on the same pixel.
+    const TextureFormat motion                 = Texture(width, height, DataFormat::eR32G32SFloat);
+    images[Resource::IN_MV]                    = Scratch(resources, motion, "REBLURMotion");
     const TextureFormat guide         = Texture(width, height, DataFormat::eA2B10G10R10UNORM);
     images[Resource::IN_NORMAL_ROUGHNESS]      = Scratch(resources, guide, "REBLURNormal");
     images[Resource::IN_DIFF_RADIANCE_HITDIST] = Scratch(resources, rgba, "REBLURDiffIn");
@@ -473,6 +500,8 @@ void RayDenoiser::State::Pack(rc::RenderGraph& graph, Resources& images, const D
     pass.BindStorageImage("nrd_0_12", images[Resource::IN_MV], full);
     if (separateGuide)
     {
+        images.specularMotion = Scratch(resources, motion, "REBLURSpecMotion");
+        pass.BindStorageImage("nrd_0_19", images.specularMotion, full);
         images.specularGuide = Scratch(resources, guide, "REBLURSpecularNormal");
         pass.BindSeparateTexture("nrd_0_13", inputs.albedo);
         pass.BindStorageImage("nrd_0_14", images.specularGuide, full);

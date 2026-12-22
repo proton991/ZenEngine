@@ -31,7 +31,7 @@ struct DenoiserFrame
 
 struct DenoiserInputs
 {
-    rc::RDGTexture position; // World XYZ, previous clip W
+    rc::RDGTexture position; // World XYZ, positive W for valid reprojection
     rc::RDGTexture motion;   // Previous minus current raster NDC, including jitter
     rc::RDGTexture normal;   // Octahedral UNORM
     rc::RDGTexture receiver; // Packed geometric normal and receiver identity
