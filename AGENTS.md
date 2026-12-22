@@ -18,6 +18,7 @@
 
 # Rendering & GI engineering principles
 
+- For rendering and GI work, consult the relevant implementations in the local RTXGI and Unreal Engine checkouts at `E:\Dev\RTXGI` and `E:\Dev\UE5`. Verify any approach against ZenEngine's own data and rendering paths.
 - Do not use brute-force fixes (such as high-spp inline ray loops in forward/fragment shaders or uncovered-pixel fallbacks) to hide GI or reflection variance/aliasing. Keep real-time tracing bounded-ray (e.g. 1–2 spp/frame) and converge through proper importance sampling, analytic/residual separation, and spatiotemporal denoising.
 - Route opaque material specular lobes (including `KHR_materials_anisotropy`) through the shared GBuffer + `GlossyReflections` + `ScreenProbeSources` denoised pipeline instead of duplicating inline ray-tracing loops in forward shaders.
 - Fix variance and energy bias at the mathematical source (unbiased VNDF/MIS sampling, analytic compact-source separation, physical energy conservation) rather than masking 1-spp noise behind arbitrary heuristic clamp constants or scene-specific workarounds.
