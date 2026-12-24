@@ -132,12 +132,26 @@ SceneLoadingAction DrawSceneLoadingDialog(const SceneLoadState& state, const std
                 else if (state.stage == SceneLoadStage::Reading && state.importStage == asset::SceneImportStage::CookingAssets
                          && state.cookProgress.totalTextures != 0)
                 {
-                    const uint32_t total     = state.cookProgress.totalTextures;
-                    const uint32_t completed = std::min(state.cookProgress.completedTextures, total);
-                    progress                 = static_cast<float>(completed) / static_cast<float>(total);
-                    if (completed >= 3 && completed < total && state.cookProgress.elapsedSeconds >= 1.0)
+                    const asset::SceneImportCookProgress& cook      = state.cookProgress;
+                    const uint32_t                        total     = cook.totalTextures;
+                    const uint32_t                        completed = std::min(cook.completedTextures, total);
+                    progress                                        = static_cast<float>(completed) / static_cast<float>(total);
+                    if (completed < total && cook.currentMip != 0)
                     {
-                        const double seconds = state.cookProgress.elapsedSeconds * (total - completed) / completed;
+                        if (cook.normalCheck != 0)
+                        {
+                            std::snprintf(overlay, sizeof(overlay), "Texture %u / %u    mip %u / %u    normal check %u",
+                                          completed + 1, total, cook.currentMip, cook.totalMips, cook.normalCheck);
+                        }
+                        else
+                        {
+                            std::snprintf(overlay, sizeof(overlay), "Texture %u / %u    mip %u / %u", completed + 1, total,
+                                          cook.currentMip, cook.totalMips);
+                        }
+                    }
+                    else if (completed >= 3 && completed < total && cook.elapsedSeconds >= 1.0)
+                    {
+                        const double seconds = cook.elapsedSeconds * (total - completed) / completed;
                         std::snprintf(overlay, sizeof(overlay), "%u / %u textures  (~%.0f s left)", completed, total, seconds);
                     }
                     else

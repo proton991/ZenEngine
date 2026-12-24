@@ -76,6 +76,9 @@ struct SceneImportCookProgress
     uint32_t completedTextures{0};
     uint32_t totalTextures{0};
     double   elapsedSeconds{0};
+    uint32_t currentMip{0};
+    uint32_t totalMips{0};
+    uint32_t normalCheck{0};
 };
 
 struct SceneImportCacheProgress
@@ -141,6 +144,14 @@ public:
             m_cookStart = now;
         }
         m_cookProgress = {completed, total, std::chrono::duration<double>(now - m_cookStart).count()};
+    }
+
+    void SetCookMipProgress(uint32_t mip, uint32_t total, uint32_t check)
+    {
+        const std::lock_guard<std::mutex> lock(m_fileProgressMutex);
+        m_cookProgress.currentMip  = mip;
+        m_cookProgress.totalMips   = total;
+        m_cookProgress.normalCheck = check;
     }
 
     SceneImportCacheProgress GetCacheProgress() const

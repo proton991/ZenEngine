@@ -40,6 +40,11 @@ void TextureCookProgressChanged(void* user, uint32_t completed, uint32_t total)
     static_cast<SceneImportControl*>(user)->SetCookProgress(completed, total);
 }
 
+void TextureMipProgressChanged(void* user, uint32_t mip, uint32_t total, uint32_t check)
+{
+    static_cast<SceneImportControl*>(user)->SetCookMipProgress(mip, total, check);
+}
+
 HeapVector<SceneFormatDescriptor> ImportFormats()
 {
     HeapVector<SceneFormatDescriptor> formats;
@@ -128,8 +133,9 @@ ProcessedSourceResult ImportProcessedSource(const SceneImportRequest&           
             if (request.control)
             {
                 request.control->SetStage(SceneImportStage::CookingAssets);
-                options.textureExecution.user     = request.control.Get();
-                options.textureExecution.progress = &TextureCookProgressChanged;
+                options.textureExecution.user        = request.control.Get();
+                options.textureExecution.progress    = &TextureCookProgressChanged;
+                options.textureExecution.mipProgress = &TextureMipProgressChanged;
             }
             const zenasset::Cancellation cancellation(&ProcessedOperationCancelled, request.control.Get());
             cooked = zenasset::CookScene(imported.asset, options, &cancellation);
