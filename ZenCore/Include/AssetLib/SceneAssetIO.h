@@ -13,7 +13,7 @@ struct SceneAssetFileMetadata
     std::string sourceFormat;
     uint32_t    importerVersion{0};
     uint32_t    processorVersion{SceneAssetProcessorVersion};
-    // Hash of the engine sources that shaped the asset; caches miss when it changes.
+    // Producer provenance. Source cache compatibility uses the explicit versions above.
     std::string buildFingerprint;
     // v3 package build profile. Legacy v2 files imply the reference profile.
     std::string                       profile{"reference"};
@@ -53,7 +53,7 @@ SceneAssetFileResult ReadSceneAssetFile(const std::string&                      
 // Bounded metadata inspection for cache lookup. It does not validate payloads;
 // callers must use the full reader before accepting any runtime asset.
 SceneAssetFileResult ReadSceneAssetMetadata(const std::string& path, SceneImportControl* control = nullptr);
-// Hashes schema, versions, build fingerprint, settings and input fingerprints using
+// Legacy v2 key. Hashes schema, versions, build fingerprint, settings and input fingerprints using
 // the same field encoding as the file. Diagnostics and cacheKey are excluded.
 std::string       SceneAssetCacheKey(const SceneAssetFileMetadata& metadata);
 SceneImportReport WriteSceneAssetFile(const std::string&            path,

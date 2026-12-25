@@ -8,7 +8,6 @@
 #include "AssetLib/SceneAssetIO.h"
 #include "AssetLib/AssetHash.h"
 #include "AssetLib/AssetPaths.h"
-#include "AssetLib/SceneImportFingerprint.h"
 #include "ZenFoundation/Utils/ConditionVariable.h"
 #include "Utils/Errors.h"
 #include "ZenFoundation/Utils/Mutex.h"
@@ -39,7 +38,7 @@ zenasset::SceneWriteOptions CacheWriteOptions(bool directory)
 }
 std::string CacheKey(const SceneAssetFileMetadata& metadata)
 {
-    return SceneAssetCacheKeyForVersion(metadata, zenasset::PackageSchemaVersion);
+    return zenasset::SourceSceneCacheKey(MakeProcessedMetadata(metadata));
 }
 
 std::filesystem::path CacheDirectory(const SceneImportRequest& request)
@@ -90,10 +89,71 @@ bool InputsCurrent(const HeapVector<SceneAssetFileInput>& inputs, SceneImportCon
 
 bool SameLookup(const SceneAssetFileMetadata& metadata, const SceneAssetFileMetadata& lookup)
 {
-    SceneAssetFileMetadata identity = metadata;
-    identity.inputs                 = lookup.inputs;
-    return !metadata.inputs.empty() && metadata.inputs.front().path == lookup.inputs.front().path
-        && CacheKey(identity) == CacheKey(lookup);
+    bool same = !metadata.inputs.empty() && metadata.inputs.front().path == lookup.inputs.front().path;
+    if (same)
+    {
+        SceneAssetFileMetadata identity;
+        identity.sourceFormat     = metadata.sourceFormat;
+        identity.importerVersion  = metadata.importerVersion;
+        identity.processorVersion = metadata.processorVersion;
+        identity.settings         = metadata.settings;
+        identity.profile          = metadata.profile;
+        identity.processing       = metadata.processing;
+        identity.inputs           = lookup.inputs;
+        same                      = CacheKey(identity) == CacheKey(lookup);
+    }
+    return same;
+}
+
+bool ValidCacheKey(const SceneAssetFileMetadata& metadata)
+{
+    // Old v3 records included the producer fingerprint and input timestamps.
+    // Verify those records with their own stored provenance, never the current build's.
+    return !metadata.cacheKey.empty()
+        && (metadata.cacheKey == CacheKey(metadata)
+            || (zenasset::PackageSchemaVersion == 3 && metadata.cacheKey == SceneAssetCacheKeyForVersion(metadata, 3)));
+}
+
+// Older builds used an opaque build-dependent filename. Search only on a missing
+// stable entry, inside this model's directory or the flat cache root. The normal
+// load path still verifies input hashes and the full package before accepting it.
+std::string CacheReadPath(const std::string&            destination,
+                          const SceneAssetFileMetadata& lookup,
+                          bool                          directory,
+                          SceneImportControl*           control)
+{
+    std::string                 path   = destination;
+    const std::filesystem::path target = std::filesystem::u8path(destination);
+    std::error_code             error;
+    if (!std::filesystem::exists(target, error) && !error)
+    {
+        const std::string               prefix = directory ? lookup.profile + "-" : "";
+        std::filesystem::file_time_type newest = std::filesystem::file_time_type::min();
+        for (std::filesystem::directory_iterator it(target.parent_path(), error), end;
+             !error && it != end && (!control || !control->IsCancelled()); it.increment(error))
+        {
+            const std::filesystem::path& file = it->path();
+            const std::string            stem = PathToUtf8(file.stem());
+            std::error_code              entryError;
+            if (file.extension() == ".zenasset" && stem.starts_with(prefix) && stem.size() == prefix.size() + 16
+                && stem.find_first_not_of("0123456789abcdef", prefix.size()) == std::string::npos
+                && std::filesystem::is_regular_file(it->symlink_status(entryError)))
+            {
+                const std::filesystem::file_time_type time = it->last_write_time(entryError);
+                if (!entryError && time > newest)
+                {
+                    const SceneAssetFileResult header = ReadSceneAssetMetadata(PathToUtf8(file), control);
+                    if (header.status == SceneImportStatus::Success && SameLookup(header.metadata, lookup)
+                        && ValidCacheKey(header.metadata))
+                    {
+                        newest = time;
+                        path   = PathToUtf8(file);
+                    }
+                }
+            }
+        }
+    }
+    return path;
 }
 
 struct CachePublication
@@ -239,12 +299,12 @@ private:
         written.error  = freshness.message;
         if (current)
         {
-            metadata.cacheKey = CacheKey(metadata);
             std::error_code             error;
             const std::filesystem::path path = std::filesystem::u8path(publication.path);
             std::filesystem::create_directories(path.parent_path(), error);
             zenasset::SceneWriteOptions options = CacheWriteOptions(publication.directoryLayout);
             options.metadata                    = MakeProcessedMetadata(metadata);
+            options.metadata.cacheKey           = zenasset::SourceSceneCacheKey(options.metadata);
             options.progressUser               = publication.control.Get();
             options.resourceProgress           = &TrackCacheResources;
             options.partProgress               = publication.control ? &TrackCacheTransfer : nullptr;
@@ -341,14 +401,13 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
         {
             lookup.sourceFormat    = std::string(format->id);
             lookup.importerVersion = format->importerVersion;
-            lookup.buildFingerprint =
-                std::string(ZEN_SCENE_IMPORT_FINGERPRINT) + ":" + std::string(zenasset::LibraryBuildFingerprint());
             lookup.processorVersion = zenasset::ProcessorVersion;
             lookup.settings         = request.settings;
             lookup.profile          = request.profile;
             lookup.processing       = request.processing;
             lookup.inputs.push_back({source});
             cachePath = PathToUtf8(directory / (CacheKey(lookup) + ".zenasset"));
+            std::string                              readPath = cachePath;
             std::shared_ptr<const zenasset::Package> package;
             if (request.directoryCache)
             {
@@ -362,21 +421,23 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
                 }
                 else
                 {
+                    readPath = request.forceRecook ? cachePath : CacheReadPath(cachePath, lookup, true, request.control.Get());
                     const zenasset::SceneReadLimits packageLimits = ProcessedLimits(readLimits);
                     const zenasset::Cancellation  cancellation(&ProcessedOperationCancelled, request.control.Get());
                     const zenasset::PackageResult   current =
-                        zenasset::OpenPackage(cachePath, packageLimits.package, &cancellation);
+                        zenasset::OpenPackage(readPath, packageLimits.package, &cancellation);
                     package = current.package;
                     if (!request.forceRecook && current.status.code == zenasset::StatusCode::SourceUnavailable)
                     {
-                        zenasset::PackageResult flat = zenasset::OpenPackage(flatPath, packageLimits.package, &cancellation);
+                        const std::string       flatReadPath = CacheReadPath(flatPath, lookup, false, request.control.Get());
+                        zenasset::PackageResult flat =
+                            zenasset::OpenPackage(flatReadPath, packageLimits.package, &cancellation);
                         if (flat.status.Succeeded())
                         {
                             const zenasset::SceneMetadataResult old =
                                 zenasset::ReadSceneMetadata(*flat.package, {}, &cancellation);
                             const SceneAssetFileMetadata metadata = AdaptProcessedMetadata(old.metadata);
-                            if (old.status.Succeeded() && SameLookup(metadata, lookup)
-                                && metadata.cacheKey == CacheKey(metadata)
+                            if (old.status.Succeeded() && SameLookup(metadata, lookup) && ValidCacheKey(metadata)
                                 && InputsCurrent(metadata.inputs, request.control.Get(), context.processing))
                             {
                                 zenasset::SceneWriteOptions options;
@@ -395,7 +456,8 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
                                     {
                                         LOGW("{}", cleanup.message);
                                     }
-                                    package = zenasset::OpenPackage(cachePath, packageLimits.package, &cancellation).package;
+                                    readPath = cachePath;
+                                    package  = zenasset::OpenPackage(readPath, packageLimits.package, &cancellation).package;
                                 }
                                 else
                                 {
@@ -406,26 +468,28 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
                     }
                 }
             }
+            else if (!request.forceRecook)
+            {
+                readPath = CacheReadPath(cachePath, lookup, false, request.control.Get());
+            }
             // Metadata inspection avoids allocating stale bulk data. The full
             // reader validates checksum, budgets and semantics before a cache hit.
             SceneAssetFileResult header;
             const bool           canReuseImages = package && !zenasset::HasProcessingOperations(request.processing);
             if ((!request.forceRecook || canReuseImages) && (package || !request.directoryCache))
             {
-                header = ReadScenePackage(cachePath, readLimits, request.control.Get(), true, nullptr, package);
-                if (canReuseImages && header.status == SceneImportStatus::Success
-                    && header.metadata.buildFingerprint == lookup.buildFingerprint
-                    && !zenasset::HasProcessingOperations(header.metadata.processing))
-                {
-                    previous = package;
-                }
+                header = ReadScenePackage(readPath, readLimits, request.control.Get(), true, nullptr, package);
             }
-            if (!request.forceRecook && header.status == SceneImportStatus::Success && SameLookup(header.metadata, lookup)
-                && header.metadata.cacheKey == CacheKey(header.metadata)
+            const bool compatible = header.status == SceneImportStatus::Success && SameLookup(header.metadata, lookup);
+            if (canReuseImages && compatible && !zenasset::HasProcessingOperations(header.metadata.processing))
+            {
+                previous = package;
+            }
+            if (!request.forceRecook && compatible && ValidCacheKey(header.metadata)
                 && InputsCurrent(header.metadata.inputs, request.control.Get(), context.processing))
             {
                 SceneAssetFileResult cached =
-                    ReadScenePackage(cachePath, readLimits, request.control.Get(), false, runtimeOwner, package);
+                    ReadScenePackage(readPath, readLimits, request.control.Get(), false, runtimeOwner, package);
                 if (cached.asset && cached.metadata.cacheKey == header.metadata.cacheKey)
                 {
                     result                 = std::move(static_cast<SceneImportResult&>(cached));
@@ -435,7 +499,7 @@ SceneImportResult ImportSceneWithCache(const SceneImportRequest&                
                     LOGI("Scene source cache hit: {}", request.path);
                     // Eviction removes the least recently used files first.
                     std::error_code touchError;
-                    std::filesystem::last_write_time(std::filesystem::u8path(cachePath),
+                    std::filesystem::last_write_time(std::filesystem::u8path(readPath),
                                                      std::filesystem::file_time_type::clock::now(), touchError);
                 }
             }
