@@ -27,9 +27,9 @@
 #include "Graphics/RenderCore/SceneRendering.h"
 #include "ZenRender/Runtime/ShaderProgram.h"
 #include "ZenRender/Features/GI/HybridGIRenderer.h"
-#include "ZenRender/Features/GI/VoxelGIRenderer.h"
+#include "ZenRender/Features/GI/GIRenderer.h"
 #include "ZenRender/Features/Shared/LightingCapture.h"
-#include "ZenRender/Features/Shared/VoxelGI.h"
+#include "ZenRender/Features/Shared/GI.h"
 #include "Platform/NativeWindow.h"
 #include "ZenApp/RuntimeWindow.h"
 #include <fstream>
@@ -56,10 +56,10 @@ const char* GatherName(const rc::HybridGIRenderer* hybrid)
     return name;
 }
 
-const char* GetRayProviderName(const rc::VoxelGIRenderer* gi, rc::VoxelGISettings::RayProvider requested)
+const char* GetRayProviderName(const rc::GIRenderer* gi, rc::GISettings::RayProvider requested)
 {
-    const rc::VoxelGISettings::RayProvider provider = gi ? gi->GetSettings().rayProvider : requested;
-    return provider == rc::VoxelGISettings::RayProvider::Hardware ? "hardware" : "auto";
+    const rc::GISettings::RayProvider provider = gi ? gi->GetSettings().rayProvider : requested;
+    return provider == rc::GISettings::RayProvider::Hardware ? "hardware" : "auto";
 }
 
 class RuntimeApplication final
@@ -652,9 +652,9 @@ private:
             const HeapVector<RuntimeLogEntry> logs     = m_log->Snapshot();
             const std::string&                source   = m_setup.sourcePath.empty() ? m_setup.packagePath : m_setup.sourcePath;
             const uint64_t                    dropped  = m_log->GetDropped();
-            rc::VoxelGIRuntimeSettings        editedGI = m_setup.rendering.gi;
+            rc::GIRuntimeSettings             editedGI = m_setup.rendering.gi;
             if (m_overlay.Draw(*m_session, logs, source, m_options.logPath, false, dropped,
-                               m_setup.rendering.algorithm == rc::RenderAlgorithm::eVoxelGI ? &editedGI : nullptr))
+                               m_setup.rendering.algorithm == rc::RenderAlgorithm::eRayTracedGI ? &editedGI : nullptr))
             {
                 m_log->Clear();
             }
@@ -713,15 +713,15 @@ private:
         if (valid)
         {
             asset::SceneImportRequest request{m_setup.packagePath};
-            request.readWorkers               = static_cast<uint32_t>(m_options.readWorkers);
-            request.retainCanonicalAsset      = false;
-            request.geometryPageDirectory     = m_options.geometryPageDirectory;
-            request.world.radiusMeters        = double(m_options.worldRadiusMeters);
-            request.world.preloadMeters       = double(m_options.worldPreloadMeters);
-            request.world.hysteresisMeters    = double(m_options.worldHysteresisMeters);
-            request.world.rebaseMeters        = double(m_options.worldRebaseMeters);
-            request.world.center              = m_setup.rendering.normalizationCenter;
-            request.world.scale               = m_setup.rendering.normalizationScale;
+            request.readWorkers            = static_cast<uint32_t>(m_options.readWorkers);
+            request.retainCanonicalAsset   = false;
+            request.geometryPageDirectory  = m_options.geometryPageDirectory;
+            request.world.radiusMeters     = double(m_options.worldRadiusMeters);
+            request.world.preloadMeters    = double(m_options.worldPreloadMeters);
+            request.world.hysteresisMeters = double(m_options.worldHysteresisMeters);
+            request.world.rebaseMeters     = double(m_options.worldRebaseMeters);
+            request.world.center           = m_setup.rendering.normalizationCenter;
+            request.world.scale            = m_setup.rendering.normalizationScale;
             request.world.eye = m_options.cameraKeys.empty() ? m_setup.camera.eye
                                                              : CameraPathState(m_options.cameraKeys, 1, m_setup.camera).eye;
             request.deferIndexedPayloads =
@@ -983,9 +983,9 @@ private:
             const rc::DrawIndexedIndirectCommand* draws =
                 reinterpret_cast<const rc::DrawIndexedIndirectCommand*>(mapped + offset);
             offset              += m_drawCounts[frame] * sizeof(rc::DrawIndexedIndirectCommand);
-            uint64_t candidates = 0;
-            uint64_t submitted  = 0;
-            uint32_t visible    = 0;
+            uint64_t candidates  = 0;
+            uint64_t submitted   = 0;
+            uint32_t visible     = 0;
             for (uint32_t i = 0; valid && i < m_drawCounts[frame]; ++i)
             {
                 const rc::DrawIndexedIndirectCommand& draw = draws[i];
@@ -1087,7 +1087,7 @@ private:
             const rc::RenderView        view     = m_target->GetView();
             const rc::RendererServer&   server   = *m_server;
             const rc::HybridGIRenderer* hybrid   = server.RequestDeferredLightingRenderer()->GetHybridGI();
-            const bool                  activeGI = server.GetRenderOption() == rc::RenderOption::eVoxelGI && hybrid != nullptr;
+            const bool activeGI = server.GetRenderOption() == rc::RenderOption::eRayTracedGI && hybrid != nullptr;
             const glm::uvec2            giExtent = activeGI ? hybrid->GetGIExtent() : glm::uvec2(0);
             if (!m_options.profile.empty())
             {
@@ -1145,11 +1145,11 @@ private:
             if (GetSceneFrame() == 1 || extents != m_reportedExtents)
             {
                 m_reportedExtents             = extents;
-                const rc::VoxelGIRenderer* gi = server.RequestVoxelGI();
+                const rc::GIRenderer* gi      = server.RequestGI();
                 LOGI("ZenApp render: {}x{}, async-compute={}, RHI={}, ray-provider={}, ray-query={}, diagnostics={}",
                      view.width, view.height, rc::GetAsyncComputeStatusReason(m_device->GetAsyncComputeStatus()),
                      m_setup.run.rhiMode == RHIExecutionMode::eThreaded ? "threaded" : "inline",
-                     GetRayProviderName(gi, m_setup.rendering.gi.cone.rayProvider),
+                     GetRayProviderName(gi, m_setup.rendering.gi.lighting.rayProvider),
                      m_device->GetGPUInfo().rayQuery.IsUsable() ? "available" : "unavailable", overlay != nullptr);
                 LOGI("ZenApp GI: gather={}, hardware-mask={}", GatherName(activeGI ? hybrid : nullptr),
                      gi != nullptr ? gi->GetHardwareFeatureMask() : 0u);
@@ -1210,18 +1210,18 @@ private:
         const platform::WindowExtent  framebuffer =
             window != nullptr ? window->GetFramebufferExtent() : platform::WindowExtent{};
         // UI-only or paused submissions must not replace the last scene frame's path.
-        const rc::SceneCullingResult& culling  = m_lastSceneCulling;
-        const rc::RendererServer&     server   = *m_server;
-        const rc::HybridGIRenderer*   hybrid   = server.RequestDeferredLightingRenderer()->GetHybridGI();
-        const rc::VoxelGIRenderer*    gi       = server.RequestVoxelGI();
-        const glm::uvec2              giExtent = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
-        const bool                    activeGI         = hybrid != nullptr && hybrid->IsHistoryValid();
-        const rc::VoxelGISettings&     recordedSettings = activeGI ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.cone;
+        const rc::SceneCullingResult&  culling          = m_lastSceneCulling;
+        const rc::RendererServer&      server           = *m_server;
+        const rc::HybridGIRenderer*    hybrid           = server.RequestDeferredLightingRenderer()->GetHybridGI();
+        const rc::GIRenderer*          gi               = server.RequestGI();
+        const glm::uvec2               giExtent         = hybrid != nullptr ? hybrid->GetGIExtent() : glm::uvec2(0);
+        const bool                     activeGI         = hybrid != nullptr && hybrid->IsHistoryValid();
+        const rc::GISettings& recordedSettings = activeGI ? hybrid->GetRecordedSettings() : m_setup.rendering.gi.lighting;
         const rc::MaterialMipSkipStats mipSkip          = m_rendering && m_rendering->GetScene()
                                                             ? m_rendering->GetScene()->GetMaterialMipSkipStats()
                                                             : rc::MaterialMipSkipStats{};
-        std::ofstream summary(std::filesystem::u8path(path));
-        const Mat4    projectionView = m_camera.GetCamera().GetProjectionMatrix() * m_camera.GetCamera().GetViewMatrix();
+        std::ofstream                  summary(std::filesystem::u8path(path));
+        const Mat4 projectionView = m_camera.GetCamera().GetProjectionMatrix() * m_camera.GetCamera().GetViewMatrix();
         summary << "{\"projectionViewBits\":[";
         for (uint32_t column = 0; column < 4; ++column)
         {
@@ -1235,7 +1235,7 @@ private:
                 << ",\"width\":" << view.width << ",\"height\":" << view.height << ",\"framebufferWidth\":" << framebuffer.width
                 << ",\"framebufferHeight\":" << framebuffer.height
                 << ",\"fullscreen\":" << (window != nullptr && window->IsFullscreen() ? "true" : "false")
-                << ",\"backend\":" << std::quoted(GetRayProviderName(gi, m_setup.rendering.gi.cone.rayProvider))
+                << ",\"backend\":" << std::quoted(GetRayProviderName(gi, m_setup.rendering.gi.lighting.rayProvider))
                 << ",\"giMethod\":"
                 << std::quoted(gi != nullptr ? rc::GetGIMethodName(rc::GetGIMethod(recordedSettings)) : "inactive")
                 << ",\"gather\":" << std::quoted(GatherName(hybrid))
@@ -1297,8 +1297,37 @@ private:
                 << ",\"gpuCullingFallbackReason\":" << std::quoted(rc::SceneCullingFallbackReason(culling.status))
                 << ",\"gpuCullingCandidates\":" << culling.candidateCount
                 << ",\"gpuCullingUploadedBytes\":" << culling.uploadedBytes;
+        const rc::RadianceCacheStats cacheStats =
+            hybrid != nullptr ? hybrid->GetRadianceCacheStats() : rc::RadianceCacheStats{};
+        const rc::RadianceCacheMode requestedCacheMode =
+            m_setup.rendering.algorithm == rc::RenderAlgorithm::eRayTracedGI && m_setup.rendering.gi.lighting.diffuseCache
+                ? rc::RadianceCacheMode::eHashGrid
+                : rc::RadianceCacheMode::eNone;
+        const rc::RadianceCacheMode actualCacheMode =
+            activeGI && cacheStats.active ? cacheStats.mode : rc::RadianceCacheMode::eNone;
+        const bool                 activeCache  = actualCacheMode != rc::RadianceCacheMode::eNone;
+        const rc::RenderingStatus& renderStatus = server.GetRenderingStatus();
+        const char*                cacheFallbackReason =
+            requestedCacheMode != actualCacheMode
+                ? (!renderStatus.fallbackReason.empty()
+                       ? renderStatus.fallbackReason.c_str()
+                       : (hybrid != nullptr && hybrid->GetFailureReason() != nullptr ? hybrid->GetFailureReason()
+                          : !activeGI                                                ? "hybrid_gi_inactive"
+                                                                                     : "radiance_cache_inactive"))
+                : "";
+        summary << ",\"renderingTier\":"
+                << std::quoted(renderStatus.effective == rc::RenderAlgorithm::eRayTracedGI ? "ray-traced-gi" : "pbr");
         summary << ",\"perPixelSamples\":" << (activeGI ? recordedSettings.perPixelSamples : 0.0f);
-        summary << ",\"diffuseCache\":" << (activeGI && recordedSettings.diffuseCache ? "true" : "false");
+        summary << ",\"diffuseCache\":" << (activeCache ? "true" : "false")
+                << ",\"radianceCacheBackend\":" << std::quoted(rc::GetRadianceCacheModeName(actualCacheMode))
+                << ",\"radianceCacheRequested\":" << std::quoted(rc::GetRadianceCacheModeName(requestedCacheMode))
+                << ",\"radianceCacheFallbackReason\":" << std::quoted(cacheFallbackReason) << ",\"radianceCacheResetReason\":"
+                << std::quoted(rc::GetRadianceCacheResetReasonName(cacheStats.lastResetReason))
+                << ",\"radianceCacheEpoch\":" << cacheStats.epoch << ",\"radianceCacheAge\":" << cacheStats.framesSinceChange
+                << ",\"radianceCacheStride\":" << (activeCache ? cacheStats.stride : 0u)
+                << ",\"radianceCacheLogicalBytes\":" << (activeCache ? cacheStats.logicalBytes : 0u)
+                << ",\"radianceCacheAllocatedBytes\":" << cacheStats.allocatedBytes
+                << ",\"radianceCachePeakReplacementBytes\":" << cacheStats.peakReplacementBytes;
         if (activeGI && recordedSettings.reblur)
         {
             const ReblurSettings& reblur = recordedSettings.reblurSettings;
@@ -1340,36 +1369,36 @@ private:
             && WriteRuntimeLaunchSettings(std::filesystem::u8path(m_options.profile + ".setup.zenrender"), m_setup, m_error);
     }
 
-    RHIBuffer*                       m_luminanceReadback{nullptr};
-    const LightPathKey*              m_appliedPose{nullptr};
-    RuntimeLaunchSettings            m_setup;
-    PipelineCacheFile                m_pipelineCache;
-    const RuntimeOptions&            m_options;
-    UniquePtr<rc::RenderDevice>      m_device;
-    UniquePtr<rc::RendererServer>    m_server;
-    UniquePtr<asset::LoadedScene>    m_loaded;
-    UniquePtr<rc::SceneRendering>    m_rendering;
-    UniquePtr<rc::SceneRenderTarget> m_target;
-    UniquePtr<RuntimeWindow>         m_session;
-    NavigationCamera                 m_camera;
-    std::string                      m_error;
-    RHIWorkerTimes                   m_previousWorkerTimes{};
-    std::ofstream                    m_profile;
+    RHIBuffer*                            m_luminanceReadback{nullptr};
+    const LightPathKey*                   m_appliedPose{nullptr};
+    RuntimeLaunchSettings                 m_setup;
+    PipelineCacheFile                     m_pipelineCache;
+    const RuntimeOptions&                 m_options;
+    UniquePtr<rc::RenderDevice>           m_device;
+    UniquePtr<rc::RendererServer>         m_server;
+    UniquePtr<asset::LoadedScene>         m_loaded;
+    UniquePtr<rc::SceneRendering>         m_rendering;
+    UniquePtr<rc::SceneRenderTarget>      m_target;
+    UniquePtr<RuntimeWindow>              m_session;
+    NavigationCamera                      m_camera;
+    std::string                           m_error;
+    RHIWorkerTimes                        m_previousWorkerTimes{};
+    std::ofstream                         m_profile;
     std::chrono::steady_clock::time_point m_shutdownStart{};
-    std::shared_ptr<RuntimeLog>      m_log;
-    bool                             m_logReady{false};
-    bool                             m_cullingReported{false};
-    glm::uvec4                       m_reportedExtents{0};
-    rc::SceneCullingResult           m_lastSceneCulling;
-    RHIBuffer*                       m_captureBuffers[4]{};
+    std::shared_ptr<RuntimeLog>           m_log;
+    bool                                  m_logReady{false};
+    bool                                  m_cullingReported{false};
+    glm::uvec4                            m_reportedExtents{0};
+    rc::SceneCullingResult                m_lastSceneCulling;
+    RHIBuffer*                            m_captureBuffers[4]{};
     RHIBuffer*                            m_drawReadback{nullptr};
     uint64_t                              m_drawCapacity{0}, m_drawOffset{0};
     HeapVector<uint32_t>                  m_drawCounts;
     HeapVector<Vec4>                      m_previousLighting;
-    size_t                           m_batchIndex{0};
-    uint64_t                         m_batchStart{0};
-    uint64_t                         m_batchBegin{0};
-    bool                             m_batchDone{false};
+    size_t                                m_batchIndex{0};
+    uint64_t                              m_batchStart{0};
+    uint64_t                              m_batchBegin{0};
+    bool                                  m_batchDone{false};
 #if defined(ZEN_RUNTIME_DIAGNOSTICS_UI)
     RuntimeOverlay m_overlay;
 #endif

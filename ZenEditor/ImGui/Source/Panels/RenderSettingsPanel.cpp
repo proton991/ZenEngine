@@ -557,7 +557,7 @@ private:
     // Writes the panel's GI options into Data/engine.cfg, which the editor reads at startup.
     void SaveGIDefaults(const rc::RenderingSettings& draft)
     {
-        const bool        enabled = draft.algorithm == rc::RenderAlgorithm::eVoxelGI;
+        const bool        enabled = draft.algorithm == rc::RenderAlgorithm::eRayTracedGI;
         std::string       text;
         std::ifstream     input(std::filesystem::u8path(ZEN_CONFIG_PATH), std::ios::binary);
         std::stringstream contents;
@@ -571,12 +571,12 @@ private:
 
     void DrawGIExport(const rc::RenderingSettings& draft)
     {
-        const bool enabled = draft.algorithm == rc::RenderAlgorithm::eVoxelGI;
+        const bool enabled = draft.algorithm == rc::RenderAlgorithm::eRayTracedGI;
         if (ImGui::SmallButton("Copy engine.cfg lines"))
         {
             ImGui::SetClipboardText(rc::FormatGIConfig(draft.gi, enabled).c_str());
         }
-        ImGui::SetItemTooltip("The voxel_gi_* lines for Data/engine.cfg or a file for ZenApp --gi-config.");
+        ImGui::SetItemTooltip("The gi_* lines for Data/engine.cfg or a file for ZenApp --gi-config.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Copy ZenApp arguments"))
         {
@@ -600,12 +600,12 @@ private:
         if (ImGui::CollapsingHeader("GI settings", ImGuiTreeNodeFlags_DefaultOpen))
         {
             rc::RenderingSettings       draft    = editor.GetRenderingState().GetDraft();
-            rc::VoxelGIRuntimeSettings& settings = draft.gi;
-            bool                        enabled  = draft.algorithm == rc::RenderAlgorithm::eVoxelGI;
+            rc::GIRuntimeSettings&      settings = draft.gi;
+            bool                        enabled  = draft.algorithm == rc::RenderAlgorithm::eRayTracedGI;
             bool                        changed  = ImGui::Checkbox("Enable GI", &enabled);
             if (changed)
             {
-                draft.algorithm    = enabled ? rc::RenderAlgorithm::eVoxelGI : rc::RenderAlgorithm::ePBR;
+                draft.algorithm    = enabled ? rc::RenderAlgorithm::eRayTracedGI : rc::RenderAlgorithm::ePBR;
                 draft.debug.output = rc::DebugOutput::eFinal;
             }
 
@@ -628,14 +628,13 @@ private:
             context.rayQueries           = snapshot.rayQueriesSupported;
             context.rayTracingPipeline   = snapshot.rayTracingPipelineSupported;
             changed                     |= ui::DrawGIControls(settings, context);
-            const rc::VoxelGIRuntimeSettings& shown =
-                rc::IsOptimalVoxelGIConfiguration(settings) ? snapshot.effectiveSettings : settings;
-            if (settings.cone.shadows && !shown.cone.UsesRayShadows(snapshot.hardwareQueries))
+            const rc::GIRuntimeSettings& shown = rc::IsOptimalGIConfiguration(settings) ? snapshot.effectiveSettings : settings;
+            if (settings.lighting.shadows && !shown.lighting.UsesRayShadows(snapshot.hardwareQueries))
             {
                 int size = static_cast<int>(settings.shadowMapResolution);
                 if (ImGui::SliderInt("Shadow map size", &size, 128, 2048))
                 {
-                    if (rc::IsOptimalVoxelGIConfiguration(settings))
+                    if (rc::IsOptimalGIConfiguration(settings))
                     {
                         // A custom configuration starts from the resolved one, like the other controls.
                         settings         = ui::GetEditableGISettings(settings, snapshot.effectiveSettings);

@@ -166,6 +166,14 @@ bool RuntimeWindow::ResizeSceneTarget(const platform::WindowExtent& extent)
     return ready;
 }
 
+rc::RenderView RuntimeWindow::BuildSceneView() const
+{
+    // The target may also belong to an independently clocked preview.
+    rc::RenderView view  = m_target.GetView();
+    view.frameIntervalMs = m_settings.fixedStep ? SceneClock::kFixedStepSeconds * 1000.0f : 0.0f;
+    return view;
+}
+
 bool RuntimeWindow::PrepareFirstView()
 {
     bool ready = m_window && m_present && m_state == runtime::RuntimeState::Starting;
@@ -175,7 +183,7 @@ bool RuntimeWindow::PrepareFirstView()
         if (extent.width != 0 && extent.height != 0 && !m_window->IsMinimized())
         {
             rc::RendererServer& renderer = *m_device.GetRendererServer();
-            ready = ResizeSceneTarget(extent) && renderer.PrecacheSceneView(m_target.GetView(), this, m_present);
+            ready = ResizeSceneTarget(extent) && renderer.PrecacheSceneView(BuildSceneView(), this, m_present);
         }
     }
     return ready;
@@ -295,7 +303,7 @@ bool RuntimeWindow::Render(rc::RenderOverlay* overlay, rc::RDGDebugSnapshot* cap
                 m_overlay                          = overlay;
                 m_hideScene                        = warmingUp;
                 const rc::RenderFrameResult result = m_device.GetRendererServer()->DispatchRenderWorkloads(
-                    m_target.GetView(), this, drawScene, m_present, capture);
+                    BuildSceneView(), this, drawScene, m_present, capture);
                 m_overlay   = nullptr;
                 m_hideScene = false;
                 valid       = result != rc::RenderFrameResult::eBlocked && result != rc::RenderFrameResult::eFailed

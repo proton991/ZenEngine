@@ -36,7 +36,7 @@ set(ZEN_CORE_HEADERS
     Include/Graphics/RenderCore/StreamingView.h
     Include/Graphics/RenderCore/TextureDemand.h
     Include/Graphics/RenderCore/TransparencySettings.h
-    Include/Graphics/RenderCore/VoxelGISettings.h
+    Include/Graphics/RenderCore/GISettings.h
 
     Include/SceneGraph/AABB.h
     Include/SceneGraph/Node.h
@@ -108,7 +108,7 @@ set(ZEN_CORE_SOURCES
     Source/Graphics/RenderCore/TextureManager.cpp
     Source/Graphics/RenderCore/TextureStreaming.cpp
     Source/Graphics/RenderCore/TextureDemand.cpp
-    Source/Graphics/RenderCore/VoxelGISettings.cpp
+    Source/Graphics/RenderCore/GISettings.cpp
 
     Source/SceneGraph/Scene.cpp
     Source/SceneGraph/SceneAnimation.cpp
@@ -160,7 +160,7 @@ target_sources(ZenRenderCoreTestSources INTERFACE
     Source/Graphics/RenderCore/TextureManager.cpp
     Source/Graphics/RenderCore/SceneLighting.cpp
     Source/Graphics/RenderCore/RenderingSettings.cpp
-    Source/Graphics/RenderCore/VoxelGISettings.cpp
+    Source/Graphics/RenderCore/GISettings.cpp
     Source/Graphics/RenderCore/RenderSceneResources.cpp
     Source/Graphics/RenderCore/RenderSceneTextures.cpp
     Source/Graphics/RenderCore/GeometryPagePool.cpp

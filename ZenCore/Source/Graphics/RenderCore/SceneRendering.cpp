@@ -137,14 +137,14 @@ bool SceneRendering::PrepareScene(asset::LoadedScene&        candidate,
         data.ownedIndices        = &candidate.indices;
         data.geometryPages       = candidate.geometryPages;
         data.geometryPoolBytes   = geometryPoolBytes;
-        data.deferVoxelTriangles = true;
+        data.deferTriangleRecords = true;
         data.worldSource         = candidate.world ? &candidate : nullptr;
 
         m_pendingScene           = MakeUnique<rc::RenderScene>(&m_device, data);
 
-        valid                    = m_pendingScene->Init(visitTexture, materialMipSkip, streamIndexed)
-                                && m_pendingScene->SetEnvironmentLighting(environment.intensity, environment.rotationDegrees, environment.lighting,
-                                                                          environment.skybox);
+        valid                     = m_pendingScene->Init(visitTexture, materialMipSkip, streamIndexed)
+                                 && m_pendingScene->SetEnvironmentLighting(environment.intensity, environment.rotationDegrees, environment.lighting,
+                                                                           environment.skybox);
     }
 
     // Finish candidate uploads without resetting the active scene's bindings. The
@@ -212,8 +212,8 @@ bool SceneRendering::CommitScene(std::string& error)
 
         debug.lightId              = m_runtimeLightIds.empty() ? 0 : m_runtimeLightIds.front();
 
-        server.SetRenderingSelection(server.GetRequestedRenderOption() == rc::RenderOption::eVoxelGI
-                                         ? rc::RenderAlgorithm::eVoxelGI
+        server.SetRenderingSelection(server.GetRequestedRenderOption() == rc::RenderOption::eRayTracedGI
+                                         ? rc::RenderAlgorithm::eRayTracedGI
                                          : rc::RenderAlgorithm::ePBR,
                                      debug);
 
@@ -307,7 +307,7 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
         valid = false;
     }
 
-    if (valid && server.ValidateVoxelGIResources(settings.gi) != rc::GIResourceStatus::eSuccess)
+    if (valid && server.ValidateGIResources(settings.gi) != rc::GIResourceStatus::eSuccess)
     {
         error = "GI resource preflight rejected the settings. Check the reflectance budget and device limits.";
 
@@ -316,9 +316,9 @@ bool SceneRendering::ApplyRenderingSettings(const rc::RenderingSettings& setting
 
     // Light, environment and output edits arrive every frame during a drag. They skip the GI
     // apply unless its values change or Apply explicitly retries resources.
-    if (valid && (retryResources || settings.gi != server.GetRequestedVoxelGISettings()))
+    if (valid && (retryResources || settings.gi != server.GetRequestedGISettings()))
     {
-        valid = server.ApplyVoxelGISettings(settings.gi, retryResources);
+        valid = server.ApplyGISettings(settings.gi, retryResources);
 
         if (!valid)
         {

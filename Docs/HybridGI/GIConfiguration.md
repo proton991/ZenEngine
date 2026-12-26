@@ -8,8 +8,12 @@ is checked independently.
 Use **Rendering → GI settings** in ZenEditor. **Save as startup defaults** updates
 the GI keys in `Data/engine.cfg`. ZenApp loads its `.zenrender` setup and accepts
 `--gi-config=Data/engine.cfg` and individual overrides. `ZenApp --help` lists the
-supported options. Convert `voxel_gi_<name>` to `--gi-<name>` with hyphens for
-underscores. Select `--gi-preset=optimal` for the defaults or `--gi-preset=custom`
+supported options. Convert `gi_<name>` to `--gi-<name>` with hyphens for
+underscores. Older `voxel_gi_*` keys still load. The last definition of a key wins
+across both spellings. Saving GI defaults writes `gi_*` keys. Existing `.zenrender`
+files retain the `cone` object for compatibility. The reader ignores the retired
+`normalBiasVoxels` field. ZenApp reports `ray-traced-gi` or `pbr` as the effective tier.
+Select `--gi-preset=optimal` for the defaults or `--gi-preset=custom`
 for explicit configuration. Lighting content is independent of the preset.
 
 - `--gi-enabled=false` selects PBR.
@@ -27,47 +31,102 @@ the hardware RT pipeline. **Ray sampling → Samples per pixel** controls the pr
 budget for each enabled lobe. A sampled pixel gets one diffuse draw and
 one independent reflection draw when eligible. Visibility and secondary rays are extra.
 
-**Ray sampling → Diffuse cache** is on by default. It reuses indirect light at
-opaque ray hits, including diffuse responses seen in reflections. Disable it with
-`--gi-diffuse-cache=false` or `voxel_gi_diffuse_cache=false` in engine.cfg to
-isolate first-hit lighting. Setups and frame metadata use `diffuseCache`.
+**Ray sampling → Diffuse cache** is on by default (`hash-grid`). It is owned
+per view by `RadianceCache` (`ZenRender::RenderCore`) and reuses cached world-space
+radiance at opaque ray hits, including diffuse responses seen in reflections. In
+ZenEditor open **Rendering → GI settings**, change the checkbox and click **Apply**.
+In ZenApp press **F1** and open **GI settings**. To isolate first-hit lighting at
+startup, use `--gi-diffuse-cache=false` (or the input alias `--gi-cache-backend=none`)
+or `gi_diffuse_cache=false` (`gi_cache_backend=none`) in `engine.cfg`.
+Setups and `engine.cfg` continue writing the canonical `diffuseCache` /
+`gi_diffuse_cache` boolean; specifying conflicting values for both spellings
+in the same override layer is rejected. Frame metadata reports `diffuseCache`,
+`radianceCacheBackend`, `radianceCacheRequested`, `radianceCacheFallbackReason`,
+`radianceCacheResetReason`, `radianceCacheEpoch`, `radianceCacheAge`,
+`radianceCacheStride`, `radianceCacheLogicalBytes` and `radianceCacheAllocatedBytes`.
 
-The renderer traces one diffuse ray per sampled receiver. A separate pass picks
-at most one update ray per 4×4 block of sampled receivers and increases the block
-size to stay within 32,768 updates per frame. At full rate this gives 8×8 blocks at
-1920×1080 and 16×16 at 3840×2160. Update hits may need a light visibility query.
-Cache rays and receivers share the same limit of four interface continuations
-for partially covered surfaces, glass and participating media. Only an opaque
-endpoint can seed a later update.
-The two buffers use 9.5 MiB before allocation alignment.
+The renderer traces one diffuse ray per sampled receiver. A separate HashGrid
+update pass (`GI/RadianceCache/HashGrid/hash_grid_update.comp`) picks one
+rotating receiver root per `stride × stride` block (minimum stride 4) and
+increases the block size to stay within `131,072` update invocations per frame.
+At full rate this gives 4×4 blocks at 1920×1080 and 8×8 at 3840×2160. Each update
+reuses the already-traced bounce-1 hit and gathers bounce 2 with cache resampling
+and bounded bounce-3 refreshes on misses. Update hits may need a light visibility
+query. Cache rays and receivers share the same limit of four interface
+continuations for partially covered surfaces, glass and participating media. Only
+an opaque endpoint can seed a cache cell. The 1,048,576-slot 16-way SoA table uses
+56 MiB logical storage before allocation alignment (24 MiB `DiffuseCache` + 32 MiB
+`DiffuseUpdates`).
 
-Each update starts from a receiver hit or follows the preceding frame's update
-to reach hidden surfaces. At half and quarter rate, each block spends one
-additional frame per sweep on a receiver. This shifts the next sweep by one
-raster phase so every pixel can seed the cache within the same per-frame budget.
-Pure metal receivers have no diffuse ray, so the
-cache uses their recorded reflection hits within the same update budget.
-Mirror hits filter the cache in the hit surface's tangent plane with one
-stratified lookup per trial. The block, frame and cell determine the update ray's
-sample direction before the GPU combines contributions to a cell. This keeps
-the ray independent of the order in which threads reach the cell.
-A world-space grid groups hits by position and surface
-orientation. It averages incoming light from finite hits before applying the
-receiving material. Emission, direct lighting and sky are evaluated at the actual
-hit. A miss on an update ray adds zero because sky is already sampled separately.
+Each update starts from a rotating G-buffer receiver root, propagates bounce-1
+lighting back into the root cell, and deposits bounce-2 misses into off-screen
+cells. Pure metal receivers have no diffuse ray, so the cache uses their recorded
+reflection hits within the same update budget. Mirror hits filter the indirect
+signal in the hit surface's tangent plane with one stratified lookup per trial.
+The block, frame and cell determine the update ray's sample direction before the
+GPU combines contributions to a cell. This keeps the ray independent of the order
+in which threads reach the cell. When many samples hit the same fixture, the cache
+uses native FP32 buffer atomic adds on devices that support them. Other devices
+accumulate the same samples with compare-and-swap. Both paths store FP32 sums for
+resolve (`GI/RadianceCache/HashGrid/hash_grid_resolve.comp`).
+
+Visible diffuse rays sample the cosine lobe, the strongest bounded emitter
+and the residual sky. They can also sample concentrated reflected light
+from a point or spot light inside a dimmer emissive guide's bounds. A lamp
+in empty space gets no share of the diffuse sampling budget.
+
+When lighting or geometry changes, the renderer estimates how much light
+the fixture intercepts. It sums the solid angles of opaque triangles facing
+the lamp and evaluates the range and spot falloff at each triangle's center.
+The estimate assumes a white diffuse reflector and ignores occlusion between
+triangles. It only sets sampling probabilities. The actual ray hit determines
+the material, visibility and lighting. This works with the diffuse cache on
+or off and adds no rays.
+
+Rough reflections with further bounces and finite-hit diffuse cache updates
+can also sample around point and spot lights using inverse-square falloff.
+A known enclosure or a sufficiently bright enclosing emitter already provides
+a cone guide. The strongest cone and the remaining lamps share the compact
+source probability in proportion to projected power.
+
+At least half the probability stays with the material response. Narrow glossy
+lobes retain more of it. Each ray uses the combined density of all proposals
+that could have drawn its direction. Mirror rays remain deterministic. At a
+silhouette, the G-buffer and forward shading apply the same smooth mirror
+normal correction regardless of the direct shadow mode.
+
+A world-space 16-way SoA HashGrid (`GI/RadianceCache/query.glsl`) groups hits by
+level, cell position and six cardinal normal faces (`±X, ±Y, ±Z`). Each slot stores
+two signals: finite bounce-2+ incident irradiance divided by π (for short segments
+and mirror exact hits) and reflected outgoing radiance excluding emission (for
+early termination on sufficiently broad opaque hits). Emission is always added once
+from the actual hit; ineligible, cold or missed hits fall through to exact direct
+lighting, sky, visibility and glossy continuation. A miss on an update ray adds
+zero with `counts[slot]++` so valid zero trials remain in the denominator.
+A 31-bit total counts every deposit, including zero results. The high bit marks
+any directional contribution. A mixed cell cannot supply outgoing radiance.
+The next diffuse update starts fresh outgoing history while keeping compatible
+indirect irradiance. Outgoing lookups check the actual metallic-roughness texel
+at the ray hit. Metals above 0.5, roughness below 0.4, clearcoat and specular-glossiness
+hits use local shading. The same hit check applies at deeper cache resampling steps.
+
 Diffuse hits approximate rough specular energy under broad illumination with
 directional albedo from the BRDF lookup table. For punctual lights they evaluate
 the GGX response along the light direction so the reflection stays directional.
-Mirrors use the separate glossy path. The original hit
-still supplies the ReSTIR connection and NRD distance.
+Mirrors use the separate glossy path. The original hit still supplies the ReSTIR
+connection and NRD distance.
 
-New cells need several frames to accumulate indirect light. A cache miss leaves
-first-hit lighting intact. The cache and REBLUR restart when the active set
-of lights changes or the view loses GI history. Moving a lamp preserves
-the estimate and reduces its weight to at most one previous batch on the
-next cell update. ReSTIR still rejects older samples on any light revision.
-Cells expire after 32 frames without updates. Small occluders and
-sharp lighting changes within one cell can lose detail.
+New cells ramp their effective temporal window gradually over four updates per
+effective frame up to 16 frames when static (4 frames during the 16-frame
+responsive window). A cache miss leaves first-hit lighting intact. `RadianceCache`
+resets both buffers when the scene, view grid, parent GI history or active light
+set changes, or on a discrete lighting discontinuity (>25% relative flux step,
+>0.5 m teleport, >15° rotation or >0.1 spot-cone change). Smooth lighting motion
+advances a 24-bit lighting epoch without clearing storage, drops outgoing
+confidence on unvisited stale-epoch cells, and evicts them after 6 idle frames
+(static current-epoch cells expire after 32 idle frames). ReSTIR still rejects
+older samples on any light revision. Small occluders and sharp lighting changes
+within one cell can lose detail.
 
 The primary diffuse sampler projects a cosine-weighted hemisphere onto a disk. It maps
 each chord to the portion above the geometric surface, so steep normal maps waste fewer
@@ -97,9 +156,16 @@ the receiver identity, normals and plane, and tests visibility of a reconnected 
 **History samples** limits the weight of earlier trials. **Spatial reuse** optionally
 considers up to four neighbors and starts off in Optimal. Spatial winners stay out of
 temporal feedback. **Pairwise visibility** also tests the reverse connection.
-Only diffuse reflection and emission enter a diffuse reservoir. Directional
-highlights keep the original ray's weight and stay at the receiver through
-both passes. Both contributions use the same light selection and visibility test.
+Reconnection uses the same geometry mask and alpha acceptance as a fresh GI ray.
+Light fixtures, glass and partially covered blend layers block a connection to
+a surface behind them. The fresh ray owns the full layered path, which still
+counts as a zero trial for reusable lighting. A blocked winner also retains its trial count.
+
+Only emission and view-independent diffuse lighting enter a diffuse reservoir.
+Environment setup reduces the BRDF table to a conservative pair of coefficients
+per roughness row. These bound the punctual diffuse energy available at all
+view angles. Directional highlights and the remaining diffuse energy keep the
+fresh ray's weight through both passes. Both terms share the light draw and visibility test.
 The reservoir and NRD have independent histories. Check `perPixelReSTIR`, `perPixelSamples`
 and `reblur` in the ZenApp frame metadata.
 
@@ -128,7 +194,7 @@ costs additional visibility tests and memory traffic.
 | `--gi-diffuse-temporal-m` | History sample limit from 1 to 120 |
 | `--gi-restir-spatial` | Enable spatial resampling |
 | `--gi-restir-spatial-samples` | Candidate neighbors from 1 to 4 |
-| `--gi-restir-spatial-visibility` | Test visibility in both directions |
+| `--gi-restir-spatial-visibility` | Test both directions for spatial reuse. Disabling the reverse test is a biased approximation that can darken occlusion boundaries. Temporal reuse always tests both directions when needed. |
 | `--gi-reservoir-weight-limit` | Reservoir weight limit from 0 to 65504 |
 
 ## NRD REBLUR
@@ -142,8 +208,8 @@ costs additional visibility tests and memory traffic.
 | Specular pre-pass | `--gi-reblur-specular-prepass-radius` | 50 | 0–128 pixels |
 | Anti-firefly | `--gi-reblur-anti-firefly` | true | true or false |
 
-Use the corresponding `voxel_gi_reblur_` keys with underscores in engine.cfg. For example,
-`voxel_gi_reblur_blur_radius=15` sets the main radius. Radii are in render pixels. The pre-passes
+Use the corresponding `gi_reblur_` keys with underscores in engine.cfg. For example,
+`gi_reblur_blur_radius=15` sets the main radius. Radii are in render pixels. The pre-passes
 operate before accumulation. Setting the main radius to zero leaves the pre-passes and history
 repair available. Anti-firefly suppresses isolated bright samples. REBLUR also limits outliers
 during accumulation and history repair, so disabling this checkbox can still leave bright reflections dimmer.

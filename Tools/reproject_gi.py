@@ -28,6 +28,53 @@ class Frame:
         self.clip_w = self.data[..., 13, :3] @ vp[3, :3] + vp[3, 3]
         self.ids = self.data[..., 13, 3].view("<u4")
 
+    def view_cosines(self, valid):
+        camera = np.linalg.solve(self.projection[:, :3], -self.projection[:, 3])
+        view = camera - self.data[..., 13, :3][valid]
+        distance = np.linalg.norm(view, axis=1)
+        if np.any(distance <= 0):
+            raise ValueError("Receiver at camera position")
+        nv = dot(self.data[..., 11, :3][valid], view) / distance
+        if not np.isfinite(nv).all():
+            raise ValueError("Non-finite receiver position or normal")
+        return nv
+
+
+def check_receivers(reference, candidate):
+    """Validate one frame across two runs, including the exact jittered receiver geometry."""
+    for key in ("width", "height", "framebufferWidth", "framebufferHeight", "giCaptureRegion",
+                "projectionViewBits", "sceneFrames", "giSamplingFrame", "backend", "giWidth", "giHeight",
+                "giMethod", "perPixelSamples", "samplingPhase", "temporalAAResolved", "reblur",
+                "restirHistory", "historyResetReason", "scenePathKeyFrame", "materialMipSkip"):
+        if reference.meta.get(key) != candidate.meta.get(key):
+            raise ValueError(f"Capture mismatch in {key}")
+    # Slot 13 contains a uint identity whose bits can represent a floating-point NaN.
+    if not np.array_equal(reference.data[..., 11:15, :].view("<u4"),
+                          candidate.data[..., 11:15, :].view("<u4")):
+        raise ValueError("Receiver geometry, motion or material guides changed")
+
+
+def paired_frames(reference, candidate):
+    """Read matching filenames in scene order, including unpadded frame numbers."""
+    files = {}
+    paths = sorted(reference.glob("*.ppm.gi.f32"))
+    if not paths or [p.name for p in paths] != sorted(p.name for p in candidate.glob("*.ppm.gi.f32")):
+        raise ValueError("Expected the same nonempty set of GI frame names")
+    for path in paths:
+        name = path.name.removesuffix(".gi.f32")
+        frame = json.loads((reference / (name + ".json")).read_text(encoding="utf-8"))["sceneFrames"]
+        if frame in files:
+            raise ValueError(f"Duplicate scene frame {frame}")
+        files[frame] = name
+    layout = None
+    for frame, name in sorted(files.items()):
+        a, b = Frame(reference / name), Frame(candidate / name)
+        if layout is None:
+            layout = a.extent, a.region
+        elif layout != (a.extent, a.region):
+            raise ValueError("Capture extent or region changed during the sequence")
+        yield a, b
+
 
 def taps(previous, xy):
     """Bilinear footprint in the previous raster, independent of the current crop's origin."""

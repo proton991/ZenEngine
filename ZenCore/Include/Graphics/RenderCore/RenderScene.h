@@ -8,7 +8,7 @@
 #include "SceneLighting.h"
 #include "TransparencySettings.h"
 #include "AssetLib/Types.h"
-#include "ZenRender/Features/Shared/VoxelGI.h"
+#include "ZenRender/Features/Shared/GI.h"
 
 namespace zen::sg
 {
@@ -58,8 +58,8 @@ struct SceneData
     HeapVector<uint32_t>*                                          ownedIndices{nullptr};
     SharedPtr<const asset::SceneGeometryPages, MultiThreadCounter> geometryPages;
     uint64_t                                                       geometryPoolBytes{0};
-    // The stock renderer requests voxel records only when Compute GI needs them.
-    bool                      deferVoxelTriangles{false};
+    // Defer the triangle records until a distance-field build needs them.
+    bool                      deferTriangleRecords{false};
     const asset::LoadedScene* worldSource{nullptr};
 };
 
@@ -231,7 +231,7 @@ public:
     float GetInstanceOrientation(uint32_t instance) const override;
 
     // Call from the render/main thread between frame recordings. Setters stage one
-    // generation; Update commits it before any raster, shadow, or voxel passes.
+    // generation; Update commits it before raster, shadow and ray tracing passes.
     // IDs are renderable slots assigned at load; disabling/promoting never compacts them.
     bool SetInstanceClass(uint32_t instance, uint32_t objectClass);
 
@@ -245,12 +245,12 @@ public:
     bool UpdateMaterial(uint32_t material, const sg::MaterialData& data);
     bool SetTransparencySettings(const TransparencySettings& settings);
 
-    // Explicit renderer-world bounds; voxelizers make this box cubic and add one cell of padding.
-    bool SetVoxelBounds(const sg::AABB& bounds);
+    // Explicit bounds in renderer world space, also used for streaming scale.
+    bool SetSceneBounds(const sg::AABB& bounds);
 
-    const sg::AABB& GetVoxelSceneBounds() const override
+    const sg::AABB& GetSceneBounds() const override
     {
-        return m_voxelBounds;
+        return m_sceneBounds;
     }
 
     // Use for discontinuous transforms/deformation; ordinary animation keeps GI history.
@@ -269,7 +269,7 @@ public:
     // transforms/deformation cannot change these until geometry uploads commit.
     sg::AABB GetSubMeshWorldBounds(uint32_t instance, uint32_t subMeshIndex) const override;
 
-    // Committed ranges in GetVoxelTriangleBuffer(), indexed by renderable slot.
+    // Committed ranges in GetTriangleRecordBuffer(), indexed by renderable slot.
     // Disabled instances retain their records with mask zero; non-triangle/empty
     // instances have zero count. Material alpha remains a GPU coverage decision.
     const HeapVector<InstanceTriangleRange>& GetInstanceTriangleRanges() const override
@@ -389,19 +389,19 @@ public:
     }
     RHIBuffer* GetIndexBuffer() const override;
 
-    // Full-scene triangle records shared by voxelization and software ray queries.
+    // Full-scene triangle records for distance-field construction.
     HeapVector<glm::uvec4> BuildTriangleRecords() const;
 
-    bool PrepareVoxelTriangles() override;
+    bool PrepareTriangleRecords() override;
 
-    RHIBuffer* GetVoxelTriangleBuffer() const override
+    RHIBuffer* GetTriangleRecordBuffer() const override
     {
-        return m_pVoxelTriangleBuffer;
+        return m_pTriangleRecordBuffer;
     }
 
-    uint32_t GetVoxelTriangleCount() const override
+    uint32_t GetTriangleRecordCount() const override
     {
-        return m_voxelTriangleCount;
+        return m_triangleRecordCount;
     }
 
     RHIBuffer* GetNodesDataSSBO() const override;
@@ -653,7 +653,7 @@ private:
     uint64_t       m_surfaceRevision{1};
     uint64_t       m_staticSurfaceRevision{1};
     uint64_t       m_dynamicSurfaceRevision{1};
-    sg::AABB       m_voxelBounds;
+    sg::AABB       m_sceneBounds;
     RenderDevice*  m_pRenderDevice{nullptr};
     TextureManager m_textures;
     sg::Scene*     m_pScene{nullptr};
@@ -678,9 +678,9 @@ private:
     float               m_environmentIntensity{1.0f};
     float               m_sceneUnitScale{1.0f};
 
-    bool       m_deferVoxelTriangles{false};
-    RHIBuffer* m_pVoxelTriangleBuffer{nullptr};
-    uint32_t   m_voxelTriangleCount{0};
+    bool       m_deferTriangleRecords{false};
+    RHIBuffer* m_pTriangleRecordBuffer{nullptr};
+    uint32_t   m_triangleRecordCount{0};
 
     // Borrowed views; scene destruction retires each unique base image once.
     HeapVector<RHITextureView*>                                     m_sceneTextures;

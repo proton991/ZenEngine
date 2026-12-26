@@ -30,10 +30,16 @@ estimators. Reflections below roughness 0.3 retain the original fresh-ray estima
 
 ## Estimator and storage
 
-`restir_reservoir.glsl` defines the six scalar words of a 24-byte record: secondary position,
-12+12-bit octahedral normal, seven-bit candidate count and validity flag, RGB9E5 radiance, and
-FP32 contribution weight. The CPU layout has a matching size assertion in `Graphics/Shared/ReSTIRGI.h`.
-RGB9E5 quantization and the count cap are tested on the GPU.
+[`restir_reservoir.glsl`](../../ZenRender/Shaders/GI/restir_reservoir.glsl) stores six words in 24 bytes.
+Three hold the secondary position. The fourth packs a 12+12-bit octahedral normal, seven-bit candidate
+count and the radiance format bit. The fifth holds RGB and the last holds the FP32 contribution weight.
+Positive count and zero weight still represent a valid black trial.
+
+RGB9E5 retains its precision for ordinary colors. When its exponent would overflow or a positive
+channel would have fewer significant bits, the encoder uses independent unsigned exponents
+with six exponent bits and 5/5/4 fraction bits. This extends the range at the expense of mantissa
+precision on bright channels. Values below the smallest nonzero code can still round to zero.
+The GPU regression covers repeated packing, weak channels, the previous saturation limit and the count cap.
 
 HybridTrace streams its existing diffuse proposals using their existing mixture-PDF weights.
 Completed misses and zero-contribution proposals count toward M; unavailable traces do not.
@@ -56,8 +62,9 @@ It uses the same surface tests plus relative roughness agreement for reflections
 The implementation uses a pairwise balance heuristic instead. Each neighbor is paired with the
 center, the center's confidence is divided between its pairs, and the pair weights are averaged.
 Both target densities are expressed in the center's
-solid-angle measure. Reverse visibility is checked when evaluating the center sample at a
-neighbor. The selected shifted sample is checked before resolve. The weight sum is normalized
+solid-angle measure. Temporal reuse always checks reverse visibility when the connection needs it.
+Spatial reuse does the same by default. Disabling `--gi-restir-spatial-visibility` keeps the forward
+test and introduces a known bias across occluders. The selected shifted sample is checked before resolve. The weight sum is normalized
 by the selected target; M remains a bounded reuse-confidence count.
 
 The partition follows the generalized pairwise MIS family in the
@@ -81,8 +88,10 @@ initialization are published only after a successful submission.
 
 ## Lighting changes and filtering
 
-Geometry, surface, lighting and provider revisions reset the appropriate histories. Lighting
-resets restart fresh reservoirs instead of retaining stale secondary radiance. The implementation
+Geometry, surface, lighting and provider revisions reset the appropriate histories. A pure local-light
+translation can keep reservoirs, the world cache epoch and denoiser history if every moved light's
+finite range misses the complete geometry bounds at both endpoints. A lamp that can reach even
+off-screen geometry can affect other receivers indirectly. Such revisions start fresh reservoirs. The implementation
 uses this reset policy rather than adding another hit-shading evaluation for every selected
 sample. A refresh would also need to recover the secondary material/UV data, which is not stored
 in the 24-byte record. The dynamic-light measurement below evaluates the resulting recovery;

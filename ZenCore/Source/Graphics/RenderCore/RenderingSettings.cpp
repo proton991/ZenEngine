@@ -8,10 +8,10 @@ namespace zen::rc
 RendererSettings LoadRendererSettings(const platform::ConfigLoader& config)
 {
     RendererSettings settings;
-    if (!LoadVoxelGIRuntimeSettings(config, settings.gi))
+    if (!LoadGIRuntimeSettings(config, settings.gi))
     {
         LOGW("Using GI defaults after rejected configuration");
-        ApplyVoxelGIPreset(VoxelGIPreset::Optimal, settings.gi);
+        ApplyGIPreset(GIPreset::Optimal, settings.gi);
     }
 
     if (!config.ReadBool("light_markers.enabled", settings.lightMarkers)

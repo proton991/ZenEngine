@@ -320,7 +320,7 @@ void GeometryStreaming::Gather(RenderScene& scene)
 {
     m_changes.clear();
     const uint64_t storage    = scene.m_pRenderDevice->GetGPUInfo().maxStorageBufferRange;
-    const uint64_t baseline   = uint64_t(scene.GetVoxelTriangleCount()) * sizeof(glm::uvec4) - m_stats.triangleBytes;
+    const uint64_t baseline   = uint64_t(scene.GetTriangleRecordCount()) * sizeof(glm::uvec4) - m_stats.triangleBytes;
     const uint64_t limit      = std::min(m_capacity.triangleBytes, storage - std::min(storage, baseline));
     uint64_t       additional = m_stats.triangleBytes;
     // Apply demotions first so their placement records can pay for promotions
@@ -490,7 +490,7 @@ void GeometryStreaming::Tick(RenderScene& scene, const StreamingView& view, Vec3
 {
     RenderDevice&       device = *scene.m_pRenderDevice;
     const uint32_t      stride = scene.GetUVSetCount();
-    const bool          cut = view.IsCameraCut(eye - m_previousEye, m_previousForward, scene.GetVoxelSceneBounds().GetScale());
+    const bool          cut    = view.IsCameraCut(eye - m_previousEye, m_previousForward, scene.GetSceneBounds().GetScale());
     const StreamingView future = cut ? view : view.Predict(eye, 4.0f * (eye - m_previousEye), m_previousForward);
     m_previousEye              = eye;
     m_previousForward          = view.forward;

@@ -12,7 +12,7 @@ namespace zen::editor
 struct EditorRenderSnapshot
 {
     RHIGPUMemoryStats              memory;
-    rc::VoxelGIRuntimeSettings     settings; // As requested (RendererServer::GetRequestedVoxelGISettings).
+    rc::GIRuntimeSettings          settings; // As requested (RendererServer::GetRequestedGISettings).
     rc::RenderOption               requestedMode{rc::RenderOption::ePBR};
     rc::RenderOption               renderedMode{rc::RenderOption::ePBR};
     rc::RenderingStatus            status;
@@ -27,7 +27,7 @@ struct EditorRenderSnapshot
     bool                           temporalAAResolved{false};
     bool                           gpuTimingsEnabled{false};
     HeapVector<rc::RDGNodeMetrics> giPassTimings;
-    rc::VoxelGIRuntimeSettings     effectiveSettings; // With the optimal configuration and provider resolved.
+    rc::GIRuntimeSettings          effectiveSettings; // With the optimal configuration and provider resolved.
 };
 
 // A completed GPU surface pick. The stamp is the one supplied with the request; the

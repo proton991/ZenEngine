@@ -35,7 +35,7 @@ bool WorldStreaming::Rebase(RenderScene& scene, const asset::WorldFrame& next)
         Mat4 normal;
         valid = RenderScene::ValidateInstanceTransform(matrix, normal);
     }
-    if (valid && scene.SetVoxelBounds(bounds))
+    if (valid && scene.SetSceneBounds(bounds))
     {
         for (uint32_t i = 0; i < m_positions.size(); ++i)
         {

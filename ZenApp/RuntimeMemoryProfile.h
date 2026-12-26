@@ -12,7 +12,7 @@ namespace rc
 {
 class RenderDevice;
 class RenderScene;
-class VoxelGIRenderer;
+class GIRenderer;
 } // namespace rc
 
 namespace runtime
@@ -25,6 +25,6 @@ void WriteMemoryFrame(std::ostream&            output,
                       const RHIThreadMetrics&  threadMetrics);
 void WriteGeometryStreamingJson(std::ostream& output, const rc::RenderScene* scene);
 void WriteTextureStreamingJson(std::ostream& output, const rc::RenderDevice& device, const rc::RenderScene* scene);
-void WriteProfileMemorySummaryJson(std::ostream& output, const rc::RenderScene* scene, const rc::VoxelGIRenderer* gi);
+void WriteProfileMemorySummaryJson(std::ostream& output, const rc::RenderScene* scene, const rc::GIRenderer* gi);
 } // namespace runtime
 } // namespace zen

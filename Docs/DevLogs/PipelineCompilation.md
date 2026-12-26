@@ -1,15 +1,16 @@
 # Pipeline preparation and persistence
 
-ZenEditor opens the workspace and requests the scene immediately after initialization.
-The viewport shows loading status until the active view's pipelines are ready.
-Play and scripted captures wait for the view. Without a scene the editor defers
-the stock GI list. Deferred work contributes no ready keys.
+ZenEditor starts preparing hardware GI pipelines as the workspace opens, even
+without a scene. It admits the first jobs before a command-line scene request.
+The viewport shows how many view pipelines are ready and how long the oldest
+required job has been pending. The view, Play and scripted captures can proceed
+while unrelated background pipelines finish.
 
 ## Controls
 
 | Editor option | Behavior |
 | --- | --- |
-| `--pipeline-full` | Force GI and require the original 27 distinct stock keys before a successful exit. Requires the corresponding hardware GI features and settings. |
+| `--pipeline-full` | Force GI and require all distinct stock keys selected for the device and current settings before a successful exit. An empty or unsupported list fails. |
 | `--pipeline-serial` | Use the blocking stock warmup control and the ordered RHI path. |
 | `--pipeline-workers=N` | Request 1–16 workers, default 8, capped at half the reported hardware threads with a minimum of one. Inline execution, unsupported backends and pipeline statistics use the ordered path. |
 | `--pipeline-original-order` | Preserve insertion order within the required and background groups for comparisons. |
@@ -26,14 +27,18 @@ A successful driver seed load alone says nothing about individual pipeline hits.
 
 ## Scheduling and ownership
 
-* RenderCore builds the view list from the live pass declarations, effective
-  settings, material modes, attachments and graphics variants. Scene, applied
-  settings, render target, shader and surface revisions invalidate the batch.
-  Glossy queries and world-cache shading enter first within each priority.
+* RenderCore starts the radiance cache updates first. The stock list includes
+  both individual and grouped geometry programs when grouping is enabled,
+  the acceleration structure budget is unrestricted and the alternate exists.
+  Once a view is available its live pass declarations determine required work.
+  Scene, applied settings, target, shader and surface revisions refresh the list.
+  Matching pending jobs keep their tickets and elapsed times. A background job
+  needed by the view moves up the queue. Obsolete jobs are cancelled.
 * ZenRender owns the canonical keys, 32 pending tickets and 256 resident entries.
   Only the render owner polls and publishes. A demand lookup promotes and joins a
   pending ticket. Unpredicted draws retain their synchronous creation path.
-  Optional learned work uses at most four slots in normal use. A full portable
+  Startup can use the worker pool before a scene opens. With a view, ordinary
+  background admissions use at most four slots. A full portable
   database leaves room for UI, upload and capture pipelines.
 * ZenRHI retains immutable inputs and bounds running plus queued work to 32.
   Ordered ray tracing, binding tables and shader overrides stay on the RHI

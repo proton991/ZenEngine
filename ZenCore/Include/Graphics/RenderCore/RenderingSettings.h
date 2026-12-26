@@ -2,7 +2,7 @@
 #include "ZenRender/Renderer/RendererSettings.h"
 #include "ZenRender/Scene/Math.h"
 #include "Graphics/RenderCore/SceneLighting.h"
-#include "Graphics/RenderCore/VoxelGISettings.h"
+#include "Graphics/RenderCore/GISettings.h"
 #include "Graphics/RenderCore/TransparencySettings.h"
 #include <string>
 

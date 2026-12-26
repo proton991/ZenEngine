@@ -190,10 +190,13 @@ private:
         const std::string usage =
             memory.available ? fmt::format("GPU {:.0f} MiB", memory.deviceLocalBytes / (1024.0 * 1024.0)) : "GPU memory n/a";
 
-        const char* giStatus = nullptr;
-        if (!frozen && context.editor.GetViewport().HasScene() && snapshot.requestedMode == rc::RenderOption::eVoxelGI)
+        const bool  hasScene  = context.editor.GetViewport().HasScene();
+        const bool  preparing = context.preparingView && hasScene;
+        const bool  showGI    = !frozen && hasScene && snapshot.requestedMode == rc::RenderOption::eRayTracedGI;
+        const char* giStatus  = nullptr;
+        if (showGI && !preparing)
         {
-            const ui::GILightingState lighting = snapshot.renderedMode != rc::RenderOption::eVoxelGI
+            const ui::GILightingState lighting = snapshot.renderedMode != rc::RenderOption::eRayTracedGI
                                                    ? ui::GILightingState::Unavailable
                                                    : ui::GILightingState::Ready;
             giStatus                           = ui::GetGILightingStatus(lighting);
@@ -202,13 +205,20 @@ private:
 
         // The extent of the image actually rendered, once the target exists.
         const rc::RenderView& target    = context.editor.GetViewport().GetRenderView();
-        const bool            showsSize = !frozen && context.editor.GetViewport().HasScene() && target.width > 0;
+        const bool            showsSize = !frozen && hasScene && target.width > 0;
         const std::string     size      = showsSize ? fmt::format("{}x{}  |  ", target.width, target.height) : "";
 
-        const std::string profile =
-            frozen ? fmt::format("Scene detached  |  {}  |  Vulkan", usage)
-                   : fmt::format("{}{:.1f} FPS  |  {:.2f} ms{}  |  {}  |  Vulkan", size,
-                                 context.frameMs > 0 ? 1000.0f / context.frameMs : 0, context.frameMs, lighting, usage);
+        std::string profile;
+        if (frozen || preparing)
+        {
+            const char* status = context.pipelineError.empty() ? "Preparing view" : "Pipeline error";
+            profile            = fmt::format("{}  |  {}  |  Vulkan", frozen ? "Scene detached" : status, usage);
+        }
+        else
+        {
+            profile = fmt::format("{}{:.1f} FPS  |  {:.2f} ms{}  |  {}  |  Vulkan", size,
+                                  context.frameMs > 0 ? 1000.0f / context.frameMs : 0, context.frameMs, lighting, usage);
+        }
 
         // Reserve a stable field: changing digit counts must never reflow the toolbar
         // and move the scene image under the cursor.
@@ -218,7 +228,7 @@ private:
         {
             profileWidth += ImGui::CalcTextSize("0000x0000  |  ").x;
         }
-        if (giStatus != nullptr)
+        if (showGI)
         {
             // Reserve the longest status so GI availability cannot reflow the toolbar.
             profileWidth += ImGui::CalcTextSize("  |  ").x
@@ -255,7 +265,7 @@ private:
             m_navigation = 0;
             m_sphere.Cancel();
         }
-        else if (context.preparingView && context.editor.GetViewport().HasScene())
+        else if (preparing)
         {
             const ImVec2 available = ImGui::GetContentRegionAvail();
             if (available.x > 1 && available.y > 1)
@@ -263,6 +273,10 @@ private:
                 context.editor.ResizeViewport(SceneRenderWidth, SceneRenderHeight);
             }
             DrawHint(context.pipelineStatus.c_str());
+            if (!context.pipelineError.empty())
+            {
+                DrawHint("Pipeline preparation failed. Use Retry pipelines below.");
+            }
             m_navigation = 0;
             m_sphere.Cancel();
         }

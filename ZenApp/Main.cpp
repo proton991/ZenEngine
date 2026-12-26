@@ -26,10 +26,13 @@ struct LaunchOverrides
     std::optional<bool>                             validation;
     std::optional<bool>                             asyncCompute;
     std::optional<bool>                             gpuCulling;
+    std::optional<bool>                             staticBlasGrouping;
     std::optional<bool>                             temporalAA;
     std::optional<uint32_t>                         width;
     std::optional<uint32_t>                         height;
-    std::optional<rc::VoxelGISettings::RayProvider> backend;
+    std::optional<rc::GISettings::RayProvider>      backend;
+    std::optional<bool>                             diffuseCacheOption;
+    std::optional<bool>                             cacheBackendOption;
 };
 
 bool ParseUnsigned(std::string_view argument, uint64_t& value, uint64_t maximum, std::string& error, uint64_t minimum = 1)
@@ -129,6 +132,43 @@ void ParseGIOverride(std::string_view argument, LaunchOverrides& overrides, std:
     {
         error = "Unknown or invalid GI override: " + std::string(argument);
     }
+    else if (name == "diffuse-cache")
+    {
+        if (value != "true" && value != "false")
+        {
+            error = "Invalid --gi-diffuse-cache value: " + std::string(value) + " (expected true or false)";
+        }
+        else
+        {
+            const bool flag = value == "true";
+            if (overrides.cacheBackendOption.has_value() && *overrides.cacheBackendOption != flag)
+            {
+                error = "Conflicting GI cache options: --gi-diffuse-cache and --gi-cache-backend";
+            }
+            else
+            {
+                overrides.diffuseCacheOption  = flag;
+                overrides.giConfiguration    += std::string(option->key) + "=" + std::string(value) + "\n";
+            }
+        }
+    }
+    else if (name == "cache-backend")
+    {
+        bool flag = false;
+        if (!rc::ParseRadianceCacheBackendName(value, flag))
+        {
+            error = "Invalid --gi-cache-backend value: " + std::string(value) + " (expected none or hash-grid)";
+        }
+        else if (overrides.diffuseCacheOption.has_value() && *overrides.diffuseCacheOption != flag)
+        {
+            error = "Conflicting GI cache options: --gi-cache-backend and --gi-diffuse-cache";
+        }
+        else
+        {
+            overrides.cacheBackendOption  = flag;
+            overrides.giConfiguration    += std::string(option->key) + "=" + std::string(value) + "\n";
+        }
+    }
     else
     {
         overrides.giConfiguration += std::string(option->key) + "=" + std::string(value) + "\n";
@@ -139,6 +179,13 @@ std::string GetGIOptionHelp()
 {
     std::string help;
     for (const rc::GIConfigOption& option : rc::GetGIConfigOptions())
+    {
+        if (option.values[0] != '\0')
+        {
+            help += "       [--gi-" + rc::GetGIConfigArgumentName(option) + "=" + option.values + "]\n";
+        }
+    }
+    for (const rc::GIConfigOption& option : rc::GetGIConfigAliasOptions())
     {
         if (option.values[0] != '\0')
         {
@@ -161,9 +208,9 @@ bool ApplyOverrides(const LaunchOverrides& overrides, RuntimeLaunchSettings& set
         else
         {
             platform::ConfigLoader config(input);
-            if (config.ReadBool("voxel_gi_enabled", giEnabled) && rc::LoadVoxelGIRuntimeSettings(config, setup.rendering.gi))
+            if (config.ReadBool("gi_enabled", giEnabled) && rc::LoadGIRuntimeSettings(config, setup.rendering.gi))
             {
-                setup.rendering.algorithm = giEnabled ? rc::RenderAlgorithm::eVoxelGI : rc::RenderAlgorithm::ePBR;
+                setup.rendering.algorithm = giEnabled ? rc::RenderAlgorithm::eRayTracedGI : rc::RenderAlgorithm::ePBR;
             }
             else
             {
@@ -175,10 +222,10 @@ bool ApplyOverrides(const LaunchOverrides& overrides, RuntimeLaunchSettings& set
     {
         std::istringstream     input(overrides.giConfiguration);
         platform::ConfigLoader config(input);
-        if (config.ReadBool("voxel_gi_enabled", giEnabled)
-            && rc::LoadVoxelGIRuntimeSettings(config, setup.rendering.gi, &setup.rendering.gi))
+        if (config.ReadBool("gi_enabled", giEnabled)
+            && rc::LoadGIRuntimeSettings(config, setup.rendering.gi, &setup.rendering.gi))
         {
-            setup.rendering.algorithm = giEnabled ? rc::RenderAlgorithm::eVoxelGI : rc::RenderAlgorithm::ePBR;
+            setup.rendering.algorithm = giEnabled ? rc::RenderAlgorithm::eRayTracedGI : rc::RenderAlgorithm::ePBR;
         }
         else
         {
@@ -202,6 +249,10 @@ bool ApplyOverrides(const LaunchOverrides& overrides, RuntimeLaunchSettings& set
     {
         setup.run.validation = *overrides.validation;
     }
+    if (overrides.staticBlasGrouping.has_value())
+    {
+        setup.rendering.gi.lighting.staticBlasGrouping = *overrides.staticBlasGrouping;
+    }
     if (overrides.asyncCompute.has_value())
     {
         setup.rendering.gi.asyncCompute =
@@ -221,8 +272,8 @@ bool ApplyOverrides(const LaunchOverrides& overrides, RuntimeLaunchSettings& set
     }
     if (overrides.backend.has_value())
     {
-        setup.rendering.algorithm           = giEnabled ? rc::RenderAlgorithm::eVoxelGI : rc::RenderAlgorithm::ePBR;
-        setup.rendering.gi.cone.rayProvider = *overrides.backend;
+        setup.rendering.algorithm               = giEnabled ? rc::RenderAlgorithm::eRayTracedGI : rc::RenderAlgorithm::ePBR;
+        setup.rendering.gi.lighting.rayProvider = *overrides.backend;
     }
     return error.empty();
 }
@@ -408,6 +459,10 @@ bool ParseOptions(int              argc,
         {
             ParseToggle(argument, overrides.temporalAA, error);
         }
+        else if (argument.starts_with("--static-blas-grouping="))
+        {
+            ParseToggle(argument, overrides.staticBlasGrouping, error);
+        }
         else if (argument.starts_with("--gpu-culling="))
         {
             ParseToggle(argument, overrides.gpuCulling, error);
@@ -430,8 +485,8 @@ bool ParseOptions(int              argc,
         }
         else if (argument == "--backend=auto" || argument == "--backend=hardware")
         {
-            overrides.backend = argument == "--backend=auto" ? rc::VoxelGISettings::RayProvider::Auto
-                                                             : rc::VoxelGISettings::RayProvider::Hardware;
+            overrides.backend =
+                argument == "--backend=auto" ? rc::GISettings::RayProvider::Auto : rc::GISettings::RayProvider::Hardware;
         }
         else if (argument == "--no-ui")
         {
@@ -592,7 +647,7 @@ bool ParseOptions(int              argc,
             for (const GroundTruthFrame& frame : options.batch)
             {
                 options.frames =
-                    std::max(options.frames, uint64_t(frame.setup.rendering.gi.cone.reblurSettings.historyFrames) + 32);
+                    std::max(options.frames, uint64_t(frame.setup.rendering.gi.lighting.reblurSettings.historyFrames) + 32);
             }
             options.fixedStep = true;
             options.noUI      = true;
@@ -666,7 +721,7 @@ bool ParseOptions(int              argc,
     {
         error = "--trace-residency requires --profile";
     }
-    if (error.empty() && options.disableRT && overrides.backend == rc::VoxelGISettings::RayProvider::Hardware)
+    if (error.empty() && options.disableRT && overrides.backend == rc::GISettings::RayProvider::Hardware)
     {
         error = "--backend=hardware cannot be combined with --disable-rt";
     }
@@ -704,6 +759,7 @@ int RuntimeMain(int argc, char** argv)
                "       [--trace-residency (diagnostic: write <profile>.residency.jsonl texture sharing audit; requires --profile)]\n"
                "       [--pipeline-cache=file (load a compatible seed and save on clean shutdown)]\n"
                "       [--pipeline-statistics (compiler diagnostics; exclude from timing runs)]\n"
+               "       [--static-blas-grouping=0|1 (default 1, group compatible static meshes)]\n"
                "       [--hybrid-hit-stream (optional compact secondary-hit buffers)]\n"
                "       [--fixed-step] [--start-paused] [--camera-path=<keys.json> (with --fixed-step)]\n"
                "       [--scene-path=<keys.json> or --light-path=<keys.json> (with --fixed-step)]\n"
@@ -712,7 +768,7 @@ int RuntimeMain(int argc, char** argv)
                "       [--capture-linear (writes .luma.f32 and .age.f32 beside each capture)]\n"
                "       [--capture-linear-rgb (writes interleaved linear HDR .rgb.f32 beside each capture)]\n"
                "       [--capture-gi=x,y,width,height (writes cropped GI signals to .gi.f32 for --capture-frames)]\n"
-               "GI options, the engine.cfg keys voxel_gi_<name> and the editor's GI settings (Copy as ZenApp arguments):\n"
+               "GI options, the engine.cfg keys gi_<name> and the editor's GI settings (Copy as ZenApp arguments):\n"
             << GetGIOptionHelp()
             << "ZenApp --ground-truth=<dataset-directory> --output=<new-run-directory> [--frames=128]\n"
                "Fullscreen defaults on and uses the display's native mode; width/height set the render size.\n"
@@ -737,7 +793,7 @@ int RuntimeMain(int argc, char** argv)
             options.temporalAA  = overrides.temporalAA.value_or(false);
             valid               = valid && ValidateRuntimeLaunchSettings(setup, error);
             if (valid && options.giEntryFrame
-                && (setup.rendering.algorithm != zen::rc::RenderAlgorithm::eVoxelGI || !options.groundTruth.empty()
+                && (setup.rendering.algorithm != zen::rc::RenderAlgorithm::eRayTracedGI || !options.groundTruth.empty()
                     || (options.frames && options.giEntryFrame > options.frames)))
             {
                 error = "--gi-entry-frame requires a GI setup and a scene frame within the run";

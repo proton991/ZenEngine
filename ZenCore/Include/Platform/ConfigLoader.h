@@ -2,6 +2,7 @@
 #include <fstream>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <charconv>
 #include <cmath>
 #include <sstream>
@@ -101,15 +102,10 @@ public:
 
     ConfigLoader& operator=(const ConfigLoader&) = delete;
 
-    uint32_t GetVoxelResolution() const
+    // Old and current names share one slot, including last-definition-wins ordering.
+    static std::string_view CanonicalKey(std::string_view key)
     {
-        uint32_t resolution = 256;
-        if (!ReadNumber("voxel_resolution", resolution) || (resolution != 64 && resolution != 128 && resolution != 256))
-        {
-            LOGW("Invalid voxel_resolution; expected 64, 128 or 256. Using 256.");
-            resolution = 256;
-        }
-        return resolution;
+        return key.starts_with("voxel_gi_") ? key.substr(6) : key;
     }
 
     bool HasKey(const std::string& key) const
@@ -297,7 +293,7 @@ private:
             const std::string value = Trim(line.substr(separator + 1));
             if (!key.empty())
             {
-                m_configData[key] = value;
+                m_configData[std::string(CanonicalKey(key))] = value;
                 LOGI("Loaded config: {}={}", key, value);
             }
         }

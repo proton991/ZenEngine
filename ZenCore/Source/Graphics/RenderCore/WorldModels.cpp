@@ -1,6 +1,6 @@
 #include "Graphics/RenderCore/WorldStreaming.h"
 #include "AssetLib/SceneRuntimeBuilderInternal.h"
-#include "ZenRender/Features/GI/VoxelResourcePlanning.h"
+#include "ZenRender/Features/GI/GIResourcePlanning.h"
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "Utils/Errors.h"
 #include <algorithm>
@@ -180,7 +180,7 @@ void WorldStreaming::UpdateMaterials(RenderScene& scene)
     scene.m_materialsDirty        = true;
     scene.m_restingDecalsDirty    = true;
     scene.m_transparencyDirty     = true;
-    scene.m_triangleRecordsDirty  = true;
+    scene.m_triangleRecordsDirty   = true;
     scene.m_dirtySurfaceClasses  |= GI_STATIC;
 }
 

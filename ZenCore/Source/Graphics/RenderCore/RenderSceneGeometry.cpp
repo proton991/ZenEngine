@@ -3,7 +3,7 @@
 #include "Graphics/RenderCore/RenderScene.h"
 #include "ZenRender/Features/Shared/MaterialSampling.h"
 #include "Graphics/RenderCore/WorldStreaming.h"
-#include "ZenRender/Features/GI/VoxelResourcePlanning.h"
+#include "ZenRender/Features/GI/GIResourcePlanning.h"
 #include "ZenFoundation/Templates/FlatHashMap.h"
 #include <algorithm>
 #include <cmath>
@@ -507,7 +507,7 @@ bool RenderScene::SetInstanceClass(uint32_t instance, uint32_t objectClass)
 
         m_dirtyShadowInstances[instance]  = ShadowVisibilityDirty;
 
-        m_triangleRecordsDirty            = true;
+        m_triangleRecordsDirty             = true;
     }
 
     return valid;
@@ -517,7 +517,7 @@ void RenderScene::MarkVisibilityDirty(uint32_t instance)
 {
     m_dirtyClasses                   |= m_instanceClasses[instance];
     m_dirtyShadowInstances[instance]  = ShadowVisibilityDirty;
-    m_triangleRecordsDirty            = true;
+    m_triangleRecordsDirty             = true;
 }
 
 bool RenderScene::SetInstanceEnabled(uint32_t instance, bool enabled)
@@ -837,7 +837,7 @@ bool RenderScene::UpdateMaterial(uint32_t material, const sg::MaterialData& sour
     return valid;
 }
 
-bool RenderScene::SetVoxelBounds(const sg::AABB& bounds)
+bool RenderScene::SetSceneBounds(const sg::AABB& bounds)
 {
     const Vec3 center = bounds.GetCenter();
 
@@ -851,9 +851,9 @@ bool RenderScene::SetVoxelBounds(const sg::AABB& bounds)
              && std::isfinite(center[axis] + side);
     }
 
-    if (valid && bounds != m_voxelBounds)
+    if (valid && bounds != m_sceneBounds)
     {
-        m_voxelBounds   = bounds;
+        m_sceneBounds   = bounds;
 
         m_dirtyClasses |= GI_ALL;
     }
@@ -893,7 +893,7 @@ bool RenderScene::ComputeGeometryBounds(sg::AABB&                 bounds,
 {
     bool valid    = true;
 
-    bounds        = m_voxelBounds;
+    bounds        = m_sceneBounds;
 
     shadowCasters = m_shadowCasters;
     shadowCasters.resize(m_nodesData.size());
@@ -1143,7 +1143,7 @@ bool RenderScene::CommitGeometryUpdates(bool pagesOnly)
         }
         const bool rebuildRecords  = m_triangleRecordsDirty || decalsChanged;
         const bool geometryChanged = m_dirtyClasses != 0 || m_verticesDirty || rebuildRecords;
-        uint32_t   triangleCount   = m_voxelTriangleCount;
+        uint32_t   triangleCount   = m_triangleRecordCount;
         if (valid && rebuildRecords)
         {
             valid = BuildTriangleLayout(ranges, materialTriangles, triangleCount, pagesOnly);
@@ -1160,16 +1160,16 @@ bool RenderScene::CommitGeometryUpdates(bool pagesOnly)
              && ValidateGIStorageBuffer(m_uvCoordinates.size(), sizeof(Vec2), gpu, uvBytes) == GIResourceStatus::eSuccess;
         if (valid)
         {
-            RHIBuffer* records = m_pVoxelTriangleBuffer;
+            RHIBuffer* records = m_pTriangleRecordBuffer;
             if (rebuildRecords)
             {
-                records = m_deferVoxelTriangles
+                records = m_deferTriangleRecords
                             ? nullptr
                             : UploadTriangleRecords(decalsChanged ? decals : m_restingDecals, triangleCount);
             }
             const sg::NodeData  emptyNode{};
             const asset::Vertex emptyVertex{};
-            valid = (m_deferVoxelTriangles || triangleCount == 0 || records != nullptr)
+            valid = (m_deferTriangleRecords || triangleCount == 0 || records != nullptr)
                  && m_nodeBuffers.Update(*m_pRenderDevice, m_nodesData.empty() ? &emptyNode : m_nodesData.data(),
                                          static_cast<uint32_t>(nodeBytes), "scene_nodes")
                  && m_vertexBuffers.Update(*m_pRenderDevice, m_vertices.empty() ? &emptyVertex : m_vertices.data(),
@@ -1189,12 +1189,12 @@ bool RenderScene::CommitGeometryUpdates(bool pagesOnly)
                 }
                 if (rebuildRecords)
                 {
-                    m_pRenderDevice->DestroyBuffer(m_pVoxelTriangleBuffer);
+                    m_pRenderDevice->DestroyBuffer(m_pTriangleRecordBuffer);
                     m_instanceTriangleRanges = std::move(ranges);
                     m_materialTriangleCounts = std::move(materialTriangles);
                 }
-                m_pVoxelTriangleBuffer = records;
-                m_voxelTriangleCount   = triangleCount;
+                m_pTriangleRecordBuffer = records;
+                m_triangleRecordCount   = triangleCount;
                 if (pagesOnly)
                 {
                     for (size_t i = 0; i < m_shadowCasters.size(); ++i)

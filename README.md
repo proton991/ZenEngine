@@ -22,12 +22,12 @@ targets cover engine, renderer and editor behavior.
 A personal real-time rendering engine written from scratch in C++20 on Vulkan, built
 while learning the API and modern renderer architecture. It is organized around a
 **render graph** that schedules work across **graphics, async-compute and transfer
-queues**, a dedicated **RHI thread**, **voxel cone-traced global illumination**, and a
+queues**, a dedicated **RHI thread**, **per-pixel hardware ray-traced global illumination**, and a
 **glTF 2.0** importer covering most of the Khronos material extensions.
 
 ![Sponza rendered with voxel cone-traced global illumination](Docs/Imgs/Showcase/sponza_voxel_gi.jpg)
 
-<sub>Sponza, Voxel GI view: deferred PBR + IBL, shadowed point lights and one diffuse bounce
+<sub>Historical Sponza render with the former voxel GI path, deferred PBR + IBL, shadowed point lights and one diffuse bounce
 from a 256³ voxel grid. Release build on an AMD Radeon RX 7900 XT, 1600×900.</sub>
 
 ## Highlights
@@ -38,11 +38,9 @@ from a 256³ voxel grid. Release build on an AMD Radeon RX 7900 XT, 1600×900.</
   cross-queue waits.
 - **Multi-queue, multi-thread execution**: RenderCore records backend-independent RHI
   command lists on the main thread, and a dedicated RHI thread translates and submits them.
-  Eligible voxel GI passes run on the async-compute queue and uploads on the transfer queue.
-- **Voxel cone-traced GI**: scene voxelization (geometry-shader or compute path, 64/128/256³),
-  radiance injection with shadow visibility, mip filtering on async compute, six-cone diffuse
-  tracing with environment, emissive and analytic-light contributions, all reconfigurable at
-  runtime.
+  Eligible GI passes run on the async-compute queue and uploads on the transfer queue.
+- **Per-pixel ray-traced GI** uses hardware rays for diffuse and glossy hits, with
+  optional world-space radiance caching, ReSTIR GI reuse and NRD REBLUR denoising.
 - **glTF 2.0**: transactional import of `.gltf`/`.glb`, Draco and meshopt compression, GPU
   instancing, skins, morph targets, `KHR_animation_pointer`, punctual and image-based lights,
   cameras, variants, and the clearcoat, sheen, transmission, volume, iridescence, anisotropy,
@@ -55,6 +53,9 @@ from a 256³ voxel grid. Release build on an AMD Radeon RX 7900 XT, 1600×900.</
   and Python image/corpus verification scripts.
 
 ## Gallery
+
+The following Sponza examples document the earlier voxel renderer. For the current
+hardware RT path see [GI configuration](Docs/HybridGI/GIConfiguration.md).
 
 ### Dynamic lighting with voxel GI
 
@@ -95,9 +96,8 @@ snapshot.</sub>
 is enabled by default. Standalone **ZenApp** loads a prepared `.zenrender`
 setup and provides session diagnostics through its optional overlay.
 
-The editor defaults to hardware ray tracing for GI when the device supports ray
-queries, with Compute GI as the fallback. Explicit rendering choices and saved
-ZenApp setups retain their selected providers.
+The editor defaults to per-pixel hardware RT. GI requires both ray queries and a
+ray tracing pipeline. The renderer falls back to PBR when either is unavailable.
 
 Prepared scenes may be individual `.zenasset` packages or native `.zenscene`
 assemblies. Assemblies load referenced model packages sequentially, preserve their
@@ -176,63 +176,32 @@ pass inspection and the integration checks.
 | **ZenUI** | `ZenUI/` | Dear ImGui adapter, neutral RDG UI renderer, and ZenApp session diagnostics. The standalone overlay is optional via `ZEN_BUILD_RUNTIME_UI`. |
 | **Samples & tools** | `ZenSample/`, `ZenTest/`, `Tools/` | Sample clients, unit and integration suites, ZenApp Nsight profiling and offline analysis of archived captures. |
 
-### Anatomy of a Voxel GI frame
+### Anatomy of a ray-traced GI frame
 
-Each frame builds one render graph. Voxel GI work is **incremental**: voxelization and
-opacity mips rebuild only when geometry changes, sky irradiance only when the environment
-changes, and radiance injection only when lighting changes, such as a moving light.
+[ScenePipeline](ZenRender/Source/Renderer/ScenePipeline.cpp) declares the frame.
+[GIRadianceSetupFeature](ZenRender/Source/Features/GI/GIRadianceSetupFeature.cpp)
+prepares the lighting uniforms, light occluders and environment sampling data.
+[PerPixelGIFeature](ZenRender/Source/Features/GI/PerPixelGIFeature.cpp) traces from
+GBuffer receivers and shades hits against the scene acceleration structure.
 
 ```mermaid
 flowchart TB
-    subgraph GFX["Graphics queue"]
-        direction TB
-        SKY["Skybox<br/>(IBL precompute once)"]
-        GB["G-buffer"]
-        VOX["Voxelization<br/>(on geometry change)"]
-        SH["Shadow faces<br/>point · spot · directional"]
-        LIT["SceneLighting<br/>deferred PBR + IBL + cone-traced GI"]
-        FWD["Forward HDR + tone map<br/>(advanced or translucent materials)"]
-        OVL["UI overlay"]
-        PRES(["Present"])
-    end
-    subgraph ACE["Async compute queue"]
-        direction TB
-        OPM["Opacity mips<br/>(on geometry change)"]
-        SKI["Sky irradiance<br/>(on environment change)"]
-        INJ["Radiance injection + radiance mips<br/>(on lighting change)"]
-    end
-    VOX --> OPM --> INJ
-    SKI --> INJ
-    SH --> INJ
-    SH --> LIT
-    GB --> LIT
-    SKY --> LIT
-    INJ --> LIT
-    LIT --> FWD --> OVL --> PRES
+    RT["Visibility and acceleration structures"] --> SET["GI radiance setup"]
+    GB["GBuffer receivers"] --> TRACE["Diffuse and specular ray tracing"]
+    SET --> TRACE
+    TRACE --> SHADE["Hit lighting and optional ReSTIR GI"]
+    PREV["Previous world radiance cache"] --> SHADE
+    SHADE --> FILTER["Optional REBLUR and reconstruction"]
+    TRACE --> UPDATE["Cache update and resolve"]
+    PREV --> UPDATE
+    UPDATE --> NEXT["Cache for the next submitted frame"]
+    FILTER --> LIGHT["Deferred and forward lighting"]
+    LIGHT --> POST["TAA, tone mapping and presentation"]
 ```
 
-`voxelizer=auto` selects the geometry-shader voxelizer when the GPU supports geometry
-shaders. With the compute voxelizer (`voxelizer=comp`), voxelization also runs on async compute.
-
-The [voxel radiance feature](ZenRender/Source/Features/GI/VoxelRadianceFeature.cpp)
-declares a compute pass for each level of the radiance and opacity mip chains.
-
-```cpp
-RDGComputePassDesc pass;
-pass.SetShaderProgramName(program);
-pass.SetPassTag(NameID(fmt::format("{}_{}", tag, mip)));
-pass.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-pass.BindStorageImage("sourceVolume", views[mip - 1]);
-pass.BindStorageImage("targetVolume", views[mip], RDGContentGuarantee::eFullWrite);
-graph.AddComputePass(std::move(pass))
-    .RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
-        encoder.Dispatch(groups.x, groups.y, groups.z);
-    });
-```
-
-The graph resolves the bindings through shader reflection, orders the read of mip *n − 1*
-after the write that produced it, places the pass on the compute queue when the device has
-one, and inserts the barriers and semaphore waits for the graphics passes that consume it.
+The optional hash grid reuses lighting at world-space hits. The renderer keeps its
+history per view. See [GI frame architecture](Docs/HybridGI/GIFrameArchitecture.md)
+for resource lifetimes, queue dependencies and signal ownership.
 
 ### Threading and queues
 
@@ -334,7 +303,7 @@ to the editor when stopped.
 | `--setup=scene.zenrender` | Required prepared scene, camera and renderer configuration |
 | `--fullscreen[=0\|1]`, `--windowed` | Override fullscreen startup; fullscreen is the default |
 | `--width=N --height=N` | Fixed render size and initial windowed size; fullscreen uses the native display mode |
-| `--backend=compute\|hardware` | GI mode and all feature providers, including direct shadows |
+| `--backend=auto\|hardware` | Hardware RT provider selection |
 | `--rhi=inline\|threaded`, `--async-compute=0\|1` | Submission and async-compute policy |
 | `--vsync=0\|1`, `--validation=0\|1` | Presentation and validation overrides |
 | `--frames=N --fixed-step` | Finite run with deterministic animation steps |
@@ -431,23 +400,17 @@ Use $skill-installer to install https://github.com/proton991/ZenEngine/tree/main
 | ZenRender | [Architecture](Docs/ZenRenderPlan.md) · [Integration and verification](Docs/ZenRenderVerification.md) · [Using the graph](https://github.com/proton991/ZenRender/blob/main/Docs/RDG.md) |
 | RenderCore | [Render graph design](Docs/DevLogs/RenderGraphDesign.md) · [RDG/RenderCore analysis](Docs/RDGRenderCoreAnalysisAndPlan.md) · [RDG metrics](Docs/RDGMetrics.md) |
 | Threading and queues | [RenderCore/RHI threading](Docs/RenderCoreRHIThreadingPlan.md) · [Async compute](Docs/AsyncComputeImplementationPlan.md) · [Synchronization simplification](Docs/SynchronizationSimplificationPlan.md) |
-| Global illumination | [Voxel GI plan](Docs/VoxelGIImplementationPlan.md) · [Verification](Docs/VoxelGIVerification.md) · [Performance](Docs/VoxelGIPerformance.md) · [Voxelization calibration](Docs/VoxelizationCalibration.md) |
+| Global illumination | [Configuration](Docs/HybridGI/GIConfiguration.md) · [Architecture](Docs/HybridGI/GIFrameArchitecture.md) · [Verification](Docs/HybridGI/GIVerificationRoadmap.md) |
 | Assets and tools | [glTF scene import](Docs/GLTFSceneImport.md) · [Engine profiling](Docs/EngineProfiling.md) · [UI integration review](Docs/UIIntegrationReview.md) |
 
 ## Current limitations and next steps
 
-- GI is diffuse-only with a single bounce. Specular reflections come from the prefiltered
-  environment, not from the voxel scene.
-- Environment (sky) visibility uses one binary voxel ray per cone, so a narrow occluder can
-  remove a whole cone's sky light and leave dark strips, e.g. on Sponza's floor.
-- The Deferred PBR view has no shadow maps; mesh shadows are part of the Voxel GI view.
+- The radiance cache approximates lighting over spatial cells. Thin blockers,
+  motion and glossy reflections remain important verification cases.
 - Up to 32 punctual lights; fixed bindless heaps of 2048 2D textures, 64 cube textures and
   128 samplers.
 - Refraction uses a single opaque-scene snapshot. See the
   [glTF practical limits](Docs/GLTFSceneImport.md#practical-limits).
-- Next: hybrid voxel GI ([plan](Docs/HardwareRayQueryEnvironmentLightingPlan.md)). Sampled,
-  temporally filtered sky light removes those strips first. Hardware ray queries then add
-  triangle-accurate visibility, bounce and reflections, with voxel rays as the fallback.
 
 ## Development history
 

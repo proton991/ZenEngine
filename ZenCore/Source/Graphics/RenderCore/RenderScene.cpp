@@ -5,6 +5,7 @@
 #include "Graphics/RenderCore/WorldStreaming.h"
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "ZenRender/Features/RendererUtils.h"
+#include "ZenRender/Features/Shared/MaterialSampling.h"
 #include "SceneGraph/Texture.h"
 #include "SceneGraph/Camera.h"
 #include "SceneGraph/Light.h"
@@ -133,7 +134,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
     m_envTextureName(sceneData.envTextureName.empty() ? "papermill.ktx" : sceneData.envTextureName),
     m_environmentOverride(sceneData.environmentOverride)
 {
-    m_deferVoxelTriangles = sceneData.deferVoxelTriangles;
+    m_deferTriangleRecords = sceneData.deferTriangleRecords;
     static std::atomic<uint64_t> nextIdentity{1};
     m_identity = nextIdentity.fetch_add(1, std::memory_order_relaxed);
 
@@ -277,7 +278,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
         m_nodesData.emplace_back(pNode->GetData());
     }
 
-    m_voxelBounds = m_pScene->GetAABB();
+    m_sceneBounds = m_pScene->GetAABB();
 
     sg::AABB bounds;
 
@@ -398,8 +399,14 @@ Vec4 RenderScene::MaterialTextureSampling(const sg::MaterialData& material) cons
             mask |= 1u << slot;
         }
     }
-    Vec4 sampling = m_textures.GetTextureSamplingParameters();
-    sampling.w    = static_cast<float>(mask + 1u);
+    // Recheck the actual coefficients on edits. RayHitReflectance substitutes the default dielectric only for this class.
+    static_assert(ZEN_MATERIAL_STANDARD_HIT > ZEN_MATERIAL_AREA_MASK
+                  && ZEN_MATERIAL_STANDARD_HIT < (1u << std::numeric_limits<float>::digits));
+    const bool standard = mask == 0u && material.surfaceProperties.w == 0.0f && !material.HasExtensionLobeFactors()
+                       && material.specularColorIor == Vec4(1.0f, 1.0f, 1.0f, 1.5f)
+                       && material.clearcoatSheenSpecular.w == 1.0f;
+    Vec4       sampling = m_textures.GetTextureSamplingParameters();
+    sampling.w          = static_cast<float>((mask + 1u) | (standard ? ZEN_MATERIAL_STANDARD_HIT : 0u));
     return sampling;
 }
 
@@ -614,12 +621,12 @@ void RenderScene::PrepareBuffers()
 {
     HeapVector<InstanceTriangleRange> ranges;
     HeapVector<uint32_t>              materialTriangles;
-    m_pRenderDevice->DestroyBuffer(m_pVoxelTriangleBuffer);
-    m_pVoxelTriangleBuffer = nullptr;
-    m_triangleRecordsDirty = !BuildTriangleLayout(ranges, materialTriangles, m_voxelTriangleCount);
-    if (!m_triangleRecordsDirty && !m_deferVoxelTriangles)
+    m_pRenderDevice->DestroyBuffer(m_pTriangleRecordBuffer);
+    m_pTriangleRecordBuffer = nullptr;
+    m_triangleRecordsDirty  = !BuildTriangleLayout(ranges, materialTriangles, m_triangleRecordCount);
+    if (!m_triangleRecordsDirty && !m_deferTriangleRecords)
     {
-        m_triangleRecordsDirty = !PrepareVoxelTriangles();
+        m_triangleRecordsDirty = !PrepareTriangleRecords();
     }
 
     const sg::NodeData emptyNode{};
@@ -856,7 +863,7 @@ bool RenderScene::BuildTriangleLayout(HeapVector<InstanceTriangleRange>& ranges,
 
 HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords() const
 {
-    return BuildTriangleRecords(m_restingDecals, m_voxelTriangleCount);
+    return BuildTriangleRecords(m_restingDecals, m_triangleRecordCount);
 }
 
 HeapVector<glm::uvec4> RenderScene::BuildTriangleRecords(const HeapVector<glm::uvec2>& decals, uint32_t count) const
@@ -898,20 +905,20 @@ RHIBuffer* RenderScene::UploadTriangleRecords(const HeapVector<glm::uvec2>& deca
         if (records.size() == count)
         {
             buffer = m_pRenderDevice->CreateStorageBuffer(static_cast<uint32_t>(sizeof(glm::uvec4) * count),
-                                                          reinterpret_cast<const uint8_t*>(records.data()), "voxel_triangles",
+                                                          reinterpret_cast<const uint8_t*>(records.data()), "scene_triangle_records",
                                                           RHIGPUMemoryCategory::eGeometry);
         }
     }
     return buffer;
 }
 
-bool RenderScene::PrepareVoxelTriangles()
+bool RenderScene::PrepareTriangleRecords()
 {
-    if (!m_triangleRecordsDirty && !m_pVoxelTriangleBuffer && m_voxelTriangleCount)
+    if (!m_triangleRecordsDirty && !m_pTriangleRecordBuffer && m_triangleRecordCount)
     {
-        m_pVoxelTriangleBuffer = UploadTriangleRecords(m_restingDecals, m_voxelTriangleCount);
+        m_pTriangleRecordBuffer = UploadTriangleRecords(m_restingDecals, m_triangleRecordCount);
     }
-    return !m_triangleRecordsDirty && (m_voxelTriangleCount == 0 || m_pVoxelTriangleBuffer != nullptr);
+    return !m_triangleRecordsDirty && (m_triangleRecordCount == 0 || m_pTriangleRecordBuffer != nullptr);
 }
 
 bool RenderScene::StartTextureStreaming()
@@ -1118,7 +1125,7 @@ bool RenderScene::AdvanceAnimation(float elapsedSeconds)
 
                     m_dirtyShadowInstances[index]  = ShadowVisibilityDirty;
 
-                    m_triangleRecordsDirty         = true;
+                    m_triangleRecordsDirty          = true;
 
                     m_dirtyClasses                |= m_instanceClasses[index];
                 }

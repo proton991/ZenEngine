@@ -138,7 +138,7 @@ bool IsCompatibleBatchSetup(const RuntimeLaunchSettings& setup, const RuntimeLau
         && setup.rendering.normalizationCenter == first.rendering.normalizationCenter
         && setup.rendering.normalizationScale == first.rendering.normalizationScale && !setup.animationEnabled
         && !setup.rendering.normalMaps && !setup.run.followWindow && !setup.run.fullscreen
-        && setup.rendering.algorithm == rc::RenderAlgorithm::eVoxelGI;
+        && setup.rendering.algorithm == rc::RenderAlgorithm::eRayTracedGI;
 }
 } // namespace
 

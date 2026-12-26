@@ -219,22 +219,22 @@ void RenderGraphWindow::SynchronizeCapture(EditorController& editor, bool sceneV
 void RenderGraphWindow::CompleteCapture(bool submitted)
 {
     const rc::RenderingStatus& status = m_device.GetRendererServer()->GetRenderingStatus();
-    const std::string algorithm = fmt::format("{} -> {}", status.requested == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR",
-                                              status.effective == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR");
+    const std::string algorithm = fmt::format("{} -> {}", status.requested == rc::RenderAlgorithm::eRayTracedGI ? "GI" : "PBR",
+                                              status.effective == rc::RenderAlgorithm::eRayTracedGI ? "GI" : "PBR");
     m_capture.CompleteCapture(submitted, m_device.GetCurrentFrameRDG()->GetResult().message, algorithm, status.fallbackReason);
     if (submitted && m_capture.GetError().empty())
     {
         const rc::RendererServer&  server   = *m_device.GetRendererServer();
-        rc::VoxelGIRuntimeSettings settings = server.GetEffectiveVoxelGISettings();
+        rc::GIRuntimeSettings      settings = server.GetEffectiveGISettings();
         m_captureSettings =
             m_camera
             + fmt::format("debug {} method {} tracing {} preset {}\n", uint32_t(server.GetDebugSelection().output),
-                          rc::GetGIMethodName(rc::GetGIMethod(settings.cone)),
-                          rc::GetGITracingName(rc::GetGITracing(settings.cone)),
-                          rc::GetVoxelGIPresetName(rc::GetVoxelGIPreset(settings)));
+                          rc::GetGIMethodName(rc::GetGIMethod(settings.lighting)),
+                          rc::GetGITracingName(rc::GetGITracing(settings.lighting)),
+                          rc::GetGIPresetName(rc::GetGIPreset(settings)));
         // Always emit the resolved configuration, even for the automatic preset.
         settings.optimal   = false;
-        m_captureSettings += rc::FormatGIConfig(settings, status.effective == rc::RenderAlgorithm::eVoxelGI);
+        m_captureSettings += rc::FormatGIConfig(settings, status.effective == rc::RenderAlgorithm::eRayTracedGI);
     }
 }
 

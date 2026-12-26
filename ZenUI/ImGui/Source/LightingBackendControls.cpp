@@ -21,13 +21,13 @@ struct GIChanges
     bool configuration{false};
     bool content{false};
 };
-void DrawSelector(rc::VoxelGIRuntimeSettings& settings, const rc::VoxelGIRuntimeSettings& shown, bool& changed)
+void DrawSelector(rc::GIRuntimeSettings& settings, const rc::GIRuntimeSettings& shown, bool& changed)
 {
     ImGui::SeparatorText("Configuration");
-    const bool optimal = rc::IsOptimalVoxelGIConfiguration(settings);
+    const bool optimal = rc::IsOptimalGIConfiguration(settings);
     if (ImGui::RadioButton("Optimal", optimal) && !optimal)
     {
-        rc::ApplyVoxelGIPreset(rc::VoxelGIPreset::Optimal, settings);
+        rc::ApplyGIPreset(rc::GIPreset::Optimal, settings);
         changed = true;
     }
     ImGui::SameLine();
@@ -46,9 +46,9 @@ bool DrawCount(const char* label, uint32_t& value, uint32_t minimum, uint32_t ma
 }
 
 #if ZEN_ENABLE_REBLUR
-void DrawReblurSettings(rc::VoxelGISettings& cone, GIChanges& changes)
+void DrawReblurSettings(rc::GISettings& lighting, GIChanges& changes)
 {
-    ReblurSettings& settings  = cone.reblurSettings;
+    ReblurSettings& settings  = lighting.reblurSettings;
     changes.configuration    |= DrawCount("History frames##REBLUR", settings.historyFrames, 1, ReblurSettings::kMaxFrames);
     ImGui::SetItemTooltip("Maximum frames in REBLUR's main history. Changing settings restarts accumulation.");
     changes.configuration |= DrawCount("Stabilization", settings.stabilizationFrames, 0, ReblurSettings::kMaxFrames);
@@ -58,7 +58,7 @@ void DrawReblurSettings(rc::VoxelGISettings& cone, GIChanges& changes)
     ImGui::SetItemTooltip("Maximum spatial radius after temporal accumulation. The pre-pass radii are independent.");
     changes.configuration |= ImGui::SliderFloat("Diffuse pre-pass", &settings.diffusePrepassRadius, 0.0f,
                                                 ReblurSettings::kMaxRadius, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::BeginDisabled(!cone.specularOcclusion);
+    ImGui::BeginDisabled(!lighting.specularOcclusion);
     changes.configuration |= ImGui::SliderFloat("Specular pre-pass", &settings.specularPrepassRadius, 0.0f,
                                                 ReblurSettings::kMaxRadius, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
     ImGui::SetItemTooltip("Pre-filter radius for reflection lighting and hit-distance tracking.");
@@ -73,58 +73,62 @@ void DrawReblurSettings(rc::VoxelGISettings& cone, GIChanges& changes)
 }
 #endif
 
-void DrawPerPixelLighting(rc::VoxelGISettings& cone, GIChanges& changes)
+void DrawPerPixelLighting(rc::GISettings& lighting, GIChanges& changes)
 {
     ImGui::PushItemWidth(-ImGui::CalcTextSize("Samples per pixel").x - ImGui::GetStyle().ItemInnerSpacing.x);
     ImGui::SeparatorText("Ray sampling");
     constexpr const char* rates[]   = {"0.25 (Quarter)", "0.5 (Half)", "1 (Full)"};
     constexpr float       samples[] = {0.25f, 0.5f, 1.0f};
-    int                   rate      = cone.perPixelSamples == samples[0] ? 0 : cone.perPixelSamples == samples[1] ? 1 : 2;
+    int                   rate      = lighting.perPixelSamples == samples[0] ? 0 : lighting.perPixelSamples == samples[1] ? 1 : 2;
     if (ImGui::Combo("Samples per pixel", &rate, rates, IM_ARRAYSIZE(rates)))
     {
-        cone.perPixelSamples  = samples[rate];
+        lighting.perPixelSamples  = samples[rate];
         changes.configuration = true;
     }
     ImGui::SetItemTooltip("Per enabled lobe. Quarter rotates over 2x2 blocks. Half alternates checkerboard pixels.");
-    changes.configuration |= ImGui::Checkbox("Diffuse cache", &cone.diffuseCache);
+    changes.configuration |= ImGui::Checkbox("Diffuse cache", &lighting.diffuseCache);
     ImGui::SetItemTooltip("Reuse indirect lighting at ray hits. Adds sparse update rays and two history buffers.");
-    changes.configuration |= DrawCount("Sampling phase", cone.samplingPhase, 0, 63);
+    changes.configuration |= DrawCount("Sampling phase", lighting.samplingPhase, 0, 63);
     ImGui::SetItemTooltip("Select the starting point in the ray sequence. Changing it resets history.");
-    changes.configuration |= ImGui::Checkbox("Freeze diffuse sampling", &cone.freezeDiffuseSampling);
+    changes.configuration |= ImGui::Checkbox("Freeze diffuse sampling", &lighting.freezeDiffuseSampling);
     ImGui::SetItemTooltip("Repeat the same diffuse directions for diagnostics. Reflection samples keep advancing.");
 
     ImGui::SeparatorText("ReSTIR GI");
-    if (ImGui::Checkbox("Enable sample reuse", &cone.restirGI))
+    if (ImGui::Checkbox("Enable sample reuse", &lighting.restirGI))
     {
-        if (cone.restirGI && !cone.restirHistory && !cone.restirSpatial)
+        if (lighting.restirGI && !lighting.restirHistory && !lighting.restirSpatial)
         {
-            cone.restirHistory = true;
+            lighting.restirHistory = true;
         }
         changes.configuration = true;
     }
     ImGui::SetItemTooltip("Reuse indirect diffuse hits before denoising. Reflections and the sky are sampled separately.");
-    if (cone.restirGI)
+    if (lighting.restirGI)
     {
-        const bool temporalChanged = ImGui::Checkbox("Temporal reuse", &cone.restirHistory);
-        if (cone.restirHistory)
+        const bool temporalChanged = ImGui::Checkbox("Temporal reuse", &lighting.restirHistory);
+        if (lighting.restirHistory)
         {
-            changes.configuration |= DrawCount("History samples", cone.diffuseTemporalM, 1, 120);
+            changes.configuration |= DrawCount("History samples", lighting.diffuseTemporalM, 1, 120);
         }
-        const bool spatialChanged = ImGui::Checkbox("Spatial reuse", &cone.restirSpatial);
-        if (cone.restirSpatial)
+        const bool spatialChanged = ImGui::Checkbox("Spatial reuse", &lighting.restirSpatial);
+        if (lighting.restirSpatial)
         {
-            changes.configuration |= DrawCount("Reuse neighbors", cone.restirSpatialSamples, 1, 4);
+            changes.configuration |= DrawCount("Reuse neighbors", lighting.restirSpatialSamples, 1, 4);
+            changes.configuration |= ImGui::Checkbox("Spatial reverse visibility", &lighting.restirSpatialVisibility);
+            if (!lighting.restirSpatialVisibility)
+            {
+                ImGui::TextDisabled("Forward-only reuse can darken occlusion boundaries.");
+            }
         }
-        changes.configuration |= ImGui::Checkbox("Pairwise visibility", &cone.restirSpatialVisibility);
         if (temporalChanged || spatialChanged)
         {
-            cone.restirGI         = cone.restirHistory || cone.restirSpatial;
+            lighting.restirGI     = lighting.restirHistory || lighting.restirSpatial;
             changes.configuration = true;
         }
     }
 
     ImGui::SeparatorText("Per-pixel denoiser");
-    const GIDenoiser current  = rc::GetGIDenoiser(cone);
+    const GIDenoiser current  = rc::GetGIDenoiser(lighting);
     GIDenoiser       selected = GIDenoiser::Count;
     if (ImGui::RadioButton("Off##perPixel", current == GIDenoiser::Off))
     {
@@ -138,56 +142,56 @@ void DrawPerPixelLighting(rc::VoxelGISettings& cone, GIChanges& changes)
     ImGui::SetItemTooltip("Diffuse and specular reconstruction. Uses NRD's own history and spatial filtering.");
     if (current == GIDenoiser::Reblur)
     {
-        DrawReblurSettings(cone, changes);
+        DrawReblurSettings(lighting, changes);
     }
 #else
     ImGui::TextDisabled("NRD REBLUR unavailable in this build");
 #endif
     if (selected != GIDenoiser::Count)
     {
-        rc::SetGIDenoiser(cone, selected);
+        rc::SetGIDenoiser(lighting, selected);
         changes.configuration = true;
     }
     ImGui::PopItemWidth();
 }
-void DrawIndirect(rc::VoxelGISettings& cone, GIChanges& changes)
+void DrawIndirect(rc::GISettings& lighting, GIChanges& changes)
 {
     ImGui::SeparatorText("Indirect lighting");
-    changes.content |= ImGui::Checkbox("Diffuse GI", &cone.indirectDiffuse);
-    if (cone.indirectDiffuse)
+    changes.content |= ImGui::Checkbox("Diffuse GI", &lighting.indirectDiffuse);
+    if (lighting.indirectDiffuse)
     {
-        changes.content |= ImGui::SliderFloat("Indirect intensity", &cone.indirectIntensity, 0.0f, 10.0f);
+        changes.content |= ImGui::SliderFloat("Indirect intensity", &lighting.indirectIntensity, 0.0f, 10.0f);
         if (ImGui::TreeNode("Diffuse light sources"))
         {
-            changes.content |= ImGui::Checkbox("Analytic lights", &cone.analyticLighting);
-            changes.content |= ImGui::Checkbox("Environment", &cone.environmentLighting);
-            changes.content |= ImGui::Checkbox("Emissive surfaces", &cone.emissiveLighting);
+            changes.content |= ImGui::Checkbox("Analytic lights", &lighting.analyticLighting);
+            changes.content |= ImGui::Checkbox("Environment", &lighting.environmentLighting);
+            changes.content |= ImGui::Checkbox("Emissive surfaces", &lighting.emissiveLighting);
             ImGui::TreePop();
         }
     }
-    changes.content |= ImGui::Checkbox("Specular GI", &cone.specularOcclusion);
-    if (cone.specularOcclusion)
+    changes.content |= ImGui::Checkbox("Specular GI", &lighting.specularOcclusion);
+    if (lighting.specularOcclusion)
     {
-        bool reflections = cone.reflections != rc::VoxelGISettings::Reflections::Off;
+        bool reflections = lighting.reflections != rc::GISettings::Reflections::Off;
         if (ImGui::Checkbox("Trace reflections", &reflections))
         {
-            cone.reflections = reflections ? rc::VoxelGISettings::Reflections::On : rc::VoxelGISettings::Reflections::Off;
+            lighting.reflections = reflections ? rc::GISettings::Reflections::On : rc::GISettings::Reflections::Off;
             changes.content  = true;
         }
     }
-    if (!cone.indirectDiffuse || !cone.specularOcclusion)
+    if (!lighting.indirectDiffuse || !lighting.specularOcclusion)
     {
         ImGui::TextWrapped("Disabled terms use the unoccluded environment.");
     }
 }
 
-void DrawShadows(rc::VoxelGISettings& cone, GIChanges& changes)
+void DrawShadows(rc::GISettings& lighting, GIChanges& changes)
 {
     ImGui::SeparatorText("Direct shadows");
-    changes.content |= ImGui::Checkbox("Cast shadows", &cone.shadows);
-    if (cone.shadows)
+    changes.content |= ImGui::Checkbox("Cast shadows", &lighting.shadows);
+    if (lighting.shadows)
     {
-        const GIShadows shadows = rc::GetGIShadows(cone);
+        const GIShadows shadows = rc::GetGIShadows(lighting);
         if (ImGui::BeginCombo("Shadow method", GetGIShadowsLabel(shadows)))
         {
             for (uint32_t index = 0; index < static_cast<uint32_t>(GIShadows::Count); ++index)
@@ -195,7 +199,7 @@ void DrawShadows(rc::VoxelGISettings& cone, GIChanges& changes)
                 const GIShadows candidate = static_cast<GIShadows>(index);
                 if (ImGui::Selectable(GetGIShadowsLabel(candidate), candidate == shadows))
                 {
-                    rc::SetGIShadows(cone, candidate);
+                    rc::SetGIShadows(lighting, candidate);
                     changes.configuration = true;
                 }
             }
@@ -205,34 +209,33 @@ void DrawShadows(rc::VoxelGISettings& cone, GIChanges& changes)
 }
 } // namespace
 
-rc::VoxelGIRuntimeSettings GetEditableGISettings(const rc::VoxelGIRuntimeSettings& settings,
-                                                 const rc::VoxelGIRuntimeSettings& effective)
+rc::GIRuntimeSettings GetEditableGISettings(const rc::GIRuntimeSettings& settings, const rc::GIRuntimeSettings& effective)
 {
-    rc::VoxelGIRuntimeSettings shown = settings;
-    if (rc::IsOptimalVoxelGIConfiguration(settings))
+    rc::GIRuntimeSettings shown = settings;
+    if (rc::IsOptimalGIConfiguration(settings))
     {
         shown = effective;
-        rc::CopyVoxelGIContent(settings, shown);
-        shown.cone.sampleLocalLights = settings.cone.sampleLocalLights;
+        rc::CopyGIContent(settings, shown);
+        shown.lighting.sampleLocalLights = settings.lighting.sampleLocalLights;
         shown.optimal                = true;
     }
     return shown;
 }
 
-bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContext& context)
+bool DrawGIControls(rc::GIRuntimeSettings& settings, const GIControlsContext& context)
 {
-    const rc::VoxelGIRuntimeSettings& effective = context.effective != nullptr ? *context.effective : settings;
-    const rc::VoxelGIRuntimeSettings  shown     = GetEditableGISettings(settings, effective);
+    const rc::GIRuntimeSettings&      effective = context.effective != nullptr ? *context.effective : settings;
+    const rc::GIRuntimeSettings       shown     = GetEditableGISettings(settings, effective);
     bool                              changed   = false;
     DrawSelector(settings, shown, changed);
     if (!changed)
     {
         GIChanges                  changes;
-        rc::VoxelGIRuntimeSettings working = shown;
-        DrawPerPixelLighting(working.cone, changes);
-        changes.content |= ImGui::Checkbox("Sample local lights", &working.cone.sampleLocalLights);
-        DrawIndirect(working.cone, changes);
-        DrawShadows(working.cone, changes);
+        rc::GIRuntimeSettings      working = shown;
+        DrawPerPixelLighting(working.lighting, changes);
+        changes.content |= ImGui::Checkbox("Sample local lights", &working.lighting.sampleLocalLights);
+        DrawIndirect(working.lighting, changes);
+        DrawShadows(working.lighting, changes);
         if (changes.configuration)
         {
             settings         = working;
@@ -240,7 +243,7 @@ bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContex
         }
         else if (changes.content)
         {
-            rc::CopyVoxelGIContent(working, settings);
+            rc::CopyGIContent(working, settings);
         }
         changed = changes.configuration || changes.content;
     }

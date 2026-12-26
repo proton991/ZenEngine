@@ -112,8 +112,14 @@ def measure(folder):
     if meta['interaction']:
         if not responses or 'interaction' not in times or (meta['scene'] and 'scene_complete' not in times):
             sys.exit('Expected a completed interaction and any requested scene')
-    elif 'full_ready' not in times or len(result['keys']) != 27:
-        sys.exit('Expected 27 distinct ready pipelines')
+        startup = data.partition('Editor timeline scene_request')[0]
+        if not re.search(r'Pipeline admission .* outcome=0 ', startup):
+            sys.exit('Expected pipeline admission before the first scene request')
+    else:
+        ready = re.search(r'Editor startup pipelines ready: (\d+)/(\d+)', data)
+        if ('full_ready' not in times or not ready or not result['keys']
+                or int(ready[1]) != int(ready[2]) or int(ready[2]) != len(result['keys'])):
+            sys.exit('Expected a distinct ready pipeline for every selected startup key')
     if not result['verified_pair'] or (expected and observed != expected):
         sys.exit('Could not verify driver cache state')
     if meta['seed'] and not re.search(r'Pipeline seed payload=[1-9]\d* result=0', data):

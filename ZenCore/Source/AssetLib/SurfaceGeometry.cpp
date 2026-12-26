@@ -28,7 +28,7 @@ Vec2 TransformTangentUV(const Vec2& uv, const TangentUVTransform& transform)
 void GenerateFlatNormals(HeapVector<Vertex>& vertices, HeapVector<uint32_t>& indices, HeapVector<uint32_t>& sourceVertices)
 {
     // Indexed vertices can belong to faces with different normals. Split them so both
-    // the raster path and voxel attribute resolve receive the same flat-shaded surface.
+    // raster and ray hit shading receive the same flat-shaded surface.
     HeapVector<Vertex> flatVertices(indices.size());
 
     HeapVector<uint32_t> flatSourceVertices(indices.size());

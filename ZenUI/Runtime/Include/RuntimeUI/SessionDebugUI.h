@@ -51,6 +51,6 @@ SessionDebugCommand DrawSessionDebugUI(const SessionDebugSnapshot&              
                                        VectorView<const runtime::RuntimeLogEntry> logs,
                                        bool&                                      visible,
                                        SessionDebugUIState&                       state,
-                                       rc::VoxelGIRuntimeSettings*                editableGI,
+                                       rc::GIRuntimeSettings*                     editableGI,
                                        const GIControlsContext&                   giContext);
 } // namespace zen::ui

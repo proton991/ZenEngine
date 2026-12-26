@@ -43,7 +43,7 @@ bool RuntimeOverlay::Draw(RuntimeWindow&                    session,
                           const std::string&                logPath,
                           bool                              sharedScene,
                           uint64_t                          droppedLogs,
-                          rc::VoxelGIRuntimeSettings*       editableGI)
+                          rc::GIRuntimeSettings*            editableGI)
 {
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     const float seconds = std::clamp(std::chrono::duration<float>(now - m_lastPresentation).count(), 0.001f, 0.1f);
@@ -70,12 +70,12 @@ bool RuntimeOverlay::Draw(RuntimeWindow&                    session,
     snapshot.status                             = status.fallbackReason;
     snapshot.source                             = source;
     snapshot.logPath                            = logPath;
-    const rc::VoxelGIRuntimeSettings giSettings = server.GetEffectiveVoxelGISettings();
-    const rc::VoxelGISettings&       gi         = giSettings.cone;
-    const bool                       temporalAA = server.RequestDeferredLightingRenderer()->WasTemporalAAResolved();
+    const rc::GIRuntimeSettings giSettings      = server.GetEffectiveGISettings();
+    const rc::GISettings&       gi              = giSettings.lighting;
+    const bool                  temporalAA      = server.RequestDeferredLightingRenderer()->WasTemporalAAResolved();
     snapshot.configuration                      = fmt::format(
-        "{} -> {} | {}{}: {}, {}, {}{}{}", status.requested == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR",
-        status.effective == rc::RenderAlgorithm::eVoxelGI ? "GI" : "PBR", giSettings.optimal ? "optimal " : "", "GI",
+        "{} -> {} | {}{}: {}, {}, {}{}{}", status.requested == rc::RenderAlgorithm::eRayTracedGI ? "GI" : "PBR",
+        status.effective == rc::RenderAlgorithm::eRayTracedGI ? "GI" : "PBR", giSettings.optimal ? "optimal " : "", "GI",
         ui::GetGIMethodLabel(rc::GetGIMethod(gi)), ui::GetGITracingLabel(rc::GetGITracing(gi)),
         ui::GetGIDenoiserLabel(rc::GetGIDenoiser(gi)), temporalAA ? " | TAA" : "", sharedScene ? " | shared editor scene" : "");
     snapshot.graphCPUUs = metrics.compileCPUUs + metrics.executeCPUUs;
@@ -86,10 +86,10 @@ bool RuntimeOverlay::Draw(RuntimeWindow&                    session,
     giContext.effective          = &giSettings;
     giContext.rayQueries         = device.GetGPUInfo().rayQuery.IsUsable();
     giContext.rayTracingPipeline = rc::SupportsHybridRayTracingPipeline(device.GetGPUInfo());
-    if (server.RequestVoxelGI() != nullptr)
+    if (server.RequestGI() != nullptr)
     {
-        giContext.hardwareReady = server.RequestVoxelGI()->UsesHardwareQueries();
-        giContext.reason        = server.RequestVoxelGI()->GetProviderReason();
+        giContext.hardwareReady = server.RequestGI()->UsesHardwareQueries();
+        giContext.reason        = server.RequestGI()->GetProviderReason();
     }
     const ui::SessionDebugCommand command =
         ui::DrawSessionDebugUI(snapshot, logs, session.ShowDiagnostics(), m_state, editableGI, giContext);

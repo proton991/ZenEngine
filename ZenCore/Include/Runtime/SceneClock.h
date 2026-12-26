@@ -9,7 +9,8 @@ namespace zen::runtime
 class SceneClock
 {
 public:
-    using TimePoint = std::chrono::steady_clock::time_point;
+    using TimePoint                          = std::chrono::steady_clock::time_point;
+    static constexpr float kFixedStepSeconds = 1.0f / 60.0f;
 
     void ResetWallTime(TimePoint now)
     {
@@ -31,7 +32,8 @@ public:
         float seconds = 0.0f;
         if (m_initialized && !m_paused)
         {
-            seconds = fixedStep ? 1.0f / 60.0f : std::clamp(std::chrono::duration<float>(now - m_previous).count(), 0.0f, 0.1f);
+            seconds =
+                fixedStep ? kFixedStepSeconds : std::clamp(std::chrono::duration<float>(now - m_previous).count(), 0.0f, 0.1f);
             m_elapsed += seconds;
         }
         ResetWallTime(now);

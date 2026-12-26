@@ -368,6 +368,9 @@ bool RayDenoiser::State::Update(const DenoiserFrame& frame)
     lightingRevision        = frame.lightingRevision;
     common.accumulationMode = reset ? nrd::AccumulationMode::CLEAR_AND_RESTART : nrd::AccumulationMode::CONTINUE;
     common.frameIndex       = frameIndex;
+    // REBLUR compensates virtual motion for frame rate. Capture readbacks
+    // must not change that motion on a fixed-step replay.
+    common.timeDeltaBetweenFrames       = frame.frameIntervalMs;
     common.isHistoryConfidenceAvailable = specular;
     const uint16_t extent[] = {static_cast<uint16_t>(width), static_cast<uint16_t>(height)};
     for (uint32_t i = 0; i < 2; ++i)
@@ -568,7 +571,8 @@ RayDenoiser::~RayDenoiser() = default;
 bool RayDenoiser::Prepare(rc::RenderDevice& device, const DenoiserFrame& frame)
 {
     bool ok = frame.width && frame.height && frame.width <= UINT16_MAX && frame.height <= UINT16_MAX
-           && frame.worldUnitsPerMeter > 0 && std::isfinite(frame.worldUnitsPerMeter) && std::abs(frame.rasterJitter[0]) <= 0.5f
+           && frame.frameIntervalMs >= 0.0f && std::isfinite(frame.frameIntervalMs) && frame.worldUnitsPerMeter > 0
+           && std::isfinite(frame.worldUnitsPerMeter) && std::abs(frame.rasterJitter[0]) <= 0.5f
            && std::abs(frame.rasterJitter[1]) <= 0.5f && device.GetGPUInfo().supportStorageImageWithoutFormat
            && frame.settings.IsValid() && (!frame.separateSpecularGuide || frame.specular);
     if (ok
@@ -639,7 +643,8 @@ DenoiserOutputs RayDenoiser::Record(rc::RenderGraph& graph, const DenoiserInputs
         }
     }
     state.recorded = true;
-    return {images[Resource::OUT_DIFF_RADIANCE_HITDIST], images[Resource::OUT_SPEC_RADIANCE_HITDIST], images.footprint};
+    return {images[Resource::OUT_DIFF_RADIANCE_HITDIST], images[Resource::OUT_SPEC_RADIANCE_HITDIST], images.footprint,
+            images[Resource::IN_SPEC_RADIANCE_HITDIST], images[Resource::IN_SPEC_CONFIDENCE]};
 }
 
 void RayDenoiser::FinishFrame(bool submitted)

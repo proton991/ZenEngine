@@ -95,7 +95,8 @@ public:
     }
 
 private:
-    bool ResizeSceneTarget(const platform::WindowExtent& extent);
+    bool           ResizeSceneTarget(const platform::WindowExtent& extent);
+    rc::RenderView BuildSceneView() const;
     friend struct RuntimeWindowTestAccess;
     void OnInput(const platform::InputEvent& event);
     void ApplyInput(float seconds);

@@ -1,6 +1,6 @@
 #include "RuntimeMemoryProfile.h"
 #include "Graphics/RenderCore/RenderScene.h"
-#include "ZenRender/Features/GI/VoxelGIRenderer.h"
+#include "ZenRender/Features/GI/GIRenderer.h"
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "ZenRender/Runtime/StagingUploadQueue.h"
 #include "ZenRender/Scene/SceneRayQuery.h"
@@ -131,7 +131,7 @@ void WriteGeometryStreamingJson(std::ostream& output, const rc::RenderScene* sce
     const rc::GeometryStreamingStats* active = scene ? scene->GetGeometryStreamingStats() : nullptr;
     const rc::GeometryStreamingStats  stats  = active ? *active : rc::GeometryStreamingStats{};
     output << "{\"active\":" << (active ? "true" : "false")
-           << ",\"placedTriangles\":" << (scene ? scene->GetVoxelTriangleCount() : 0)
+           << ",\"placedTriangles\":" << (scene ? scene->GetTriangleRecordCount() : 0)
            << ",\"streamCapacityBytes\":" << stats.streamCapacityBytes << ",\"residentBytes\":" << stats.residentBytes
            << ",\"retiringBytes\":" << stats.retiringBytes << ",\"triangleBytes\":" << stats.triangleBytes
            << ",\"readBytes\":" << stats.readBytes << ",\"uploadedBytes\":" << stats.uploadedBytes
@@ -170,7 +170,7 @@ void WriteTextureStreamingJson(std::ostream& output, const rc::RenderDevice& dev
            << ",\"stagingWaits\":" << staging.waitCalls << ",\"stagingWaitTimeNS\":" << staging.waitCPUTimeNS << '}';
 }
 
-void WriteProfileMemorySummaryJson(std::ostream& output, const rc::RenderScene* scene, const rc::VoxelGIRenderer* gi)
+void WriteProfileMemorySummaryJson(std::ostream& output, const rc::RenderScene* scene, const rc::GIRenderer* gi)
 {
     const RHIBuffer* vertexBuffer    = scene != nullptr ? scene->GetVertexBuffer() : nullptr;
     const RHIBuffer* indexBuffer     = scene != nullptr ? scene->GetIndexBuffer() : nullptr;

@@ -350,17 +350,16 @@ EditorRenderSnapshot EditorViewport::GetSnapshot() const
 
     const rc::DeferredLightingRenderer& lighting = *server.RequestDeferredLightingRenderer();
     EditorRenderSnapshot snapshot{m_device.GetGPUMemoryStats(),
-                                  server.GetRequestedVoxelGISettings(),
+                                  server.GetRequestedGISettings(),
                                   server.GetRequestedRenderOption(),
                                   server.GetRenderOption(),
                                   server.GetRenderingStatus(),
                                   server.GetDebugOutputDescription(),
                                   lighting.GetLightMarkersEnabled(),
                                   lighting.GetLightMarkerSize(),
-                                  server.RequestVoxelGI() != nullptr && server.RequestVoxelGI()->UsesHardwareQueries(),
-                                  server.RequestVoxelGI() != nullptr ? server.RequestVoxelGI()->GetProviderReason()
-                                                                     : "GI inactive"};
-    snapshot.effectiveSettings   = server.GetEffectiveVoxelGISettings();
+                                  server.RequestGI() != nullptr && server.RequestGI()->UsesHardwareQueries(),
+                                  server.RequestGI() != nullptr ? server.RequestGI()->GetProviderReason() : "GI inactive"};
+    snapshot.effectiveSettings   = server.GetEffectiveGISettings();
     snapshot.rayQueriesSupported = m_device.GetGPUInfo().rayQuery.IsUsable();
     snapshot.rayTracingPipelineSupported =
         rc::GetGITracingUnavailableReason(rc::GITracing::RayTracingPipeline, m_device.GetGPUInfo()) == nullptr;

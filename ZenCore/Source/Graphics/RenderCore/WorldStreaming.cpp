@@ -1,7 +1,7 @@
 #include "Graphics/RenderCore/WorldStreaming.h"
 #include "Utils/Errors.h"
 #include "Graphics/RenderCore/GeometryStreaming.h"
-#include "ZenRender/Features/GI/VoxelResourcePlanning.h"
+#include "ZenRender/Features/GI/GIResourcePlanning.h"
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "SceneGraph/Camera.h"
 
@@ -22,7 +22,7 @@ WorldStreaming::WorldStreaming(const asset::LoadedScene& source,
     const glm::dvec3            reference = asset::WorldOrigin(directory) + glm::dvec3(m_view.center);
     m_frame                               = {reference, reference, m_view.scale};
     m_stats.renderOriginMeters            = reference;
-    m_baseBounds                          = scene.GetVoxelSceneBounds();
+    m_baseBounds                          = scene.GetSceneBounds();
     m_positions.resize(m_initialCount);
     struct Owner
     {
@@ -147,7 +147,7 @@ bool WorldStreaming::Bind(RenderScene& scene, const asset::WorldSnapshot& snapsh
 {
     const zenasset::WorldIndex& world = *m_stream->Directory();
     HeapVector<Placement>       placements;
-    uint64_t                    triangles = scene.GetVoxelTriangleCount();
+    uint64_t                            triangles = scene.GetTriangleRecordCount();
     uint64_t                    nodes     = scene.GetInstanceCount();
     HashMap<const Part*, size_t>        reserved;
     bool                        valid = true;

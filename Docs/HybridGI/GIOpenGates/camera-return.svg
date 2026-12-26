@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="498" viewBox="0 0 1000 498" role="img" aria-labelledby="title desc">
+<title id="title">Camera return residuals for four held-out paths</title>
+<desc id="desc">Cyberpunk remains highest at 15.27 levels after 24 frames. Harbor Ward New reaches 6.86, Bistro 5.21 and New Sponza 4.64.</desc>
+<rect width="1000" height="498" fill="#f3f6f8"/>
+<g font-family="Segoe UI, Arial, sans-serif" font-size="17" fill="#193146">
+<text x="30" y="40" font-size="24" font-weight="700">Return to the original camera pose</text>
+<text x="30" y="68" fill="#425e73">99th percentile of absolute luminance change from F8, in 8-bit levels. Build 16 at 1920 × 1080.</text>
+<line x1="75" y1="410" x2="699" y2="410" stroke="#cbd5dc" />
+<text x="58" y="416" text-anchor="end" fill="#425e73">0</text>
+<line x1="75" y1="344" x2="699" y2="344" stroke="#cbd5dc" />
+<text x="58" y="350" text-anchor="end" fill="#425e73">10</text>
+<line x1="75" y1="278" x2="699" y2="278" stroke="#cbd5dc" />
+<text x="58" y="284" text-anchor="end" fill="#425e73">20</text>
+<line x1="75" y1="212" x2="699" y2="212" stroke="#cbd5dc" />
+<text x="58" y="218" text-anchor="end" fill="#425e73">30</text>
+<line x1="75" y1="146" x2="699" y2="146" stroke="#cbd5dc" />
+<text x="58" y="152" text-anchor="end" fill="#425e73">40</text>
+<text x="75" y="438" text-anchor="middle" fill="#425e73">F81</text>
+<text x="127" y="438" text-anchor="middle" fill="#425e73">F83</text>
+<text x="179" y="438" text-anchor="middle" fill="#425e73">F85</text>
+<text x="283" y="438" text-anchor="middle" fill="#425e73">F89</text>
+<text x="491" y="438" text-anchor="middle" fill="#425e73">F97</text>
+<text x="699" y="438" text-anchor="middle" fill="#425e73">F105</text>
+<polyline fill="none" stroke="#174fb0" stroke-width="3.3" points="75,245 101,289.4 127,314.7 179,332.6 283,348.8 491,361 699,364.7"/>
+<circle cx="75" cy="245" r="4.2" stroke="#fff" fill="#174fb0"/>
+<circle cx="101" cy="289.4" r="4.2" stroke="#fff" fill="#174fb0"/>
+<circle cx="127" cy="314.7" r="4.2" stroke="#fff" fill="#174fb0"/>
+<circle cx="179" cy="332.6" r="4.2" stroke="#fff" fill="#174fb0"/>
+<circle cx="283" cy="348.8" r="4.2" stroke="#fff" fill="#174fb0"/>
+<circle cx="491" cy="361" r="4.2" stroke="#fff" fill="#174fb0"/>
+<circle cx="699" cy="364.7" r="4.2" stroke="#fff" fill="#174fb0"/>
+<polyline fill="none" stroke="#174fb0" stroke-width="1.6" points="699,364.7 731,317 742,317"/>
+<text x="750" y="323" font-size="16" font-weight="600" fill="#174fb0">Harbor Ward New</text>
+<text x="975" y="343" text-anchor="end" font-weight="700" fill="#174fb0">6.86</text>
+<polyline fill="none" stroke="#00766d" stroke-width="3.3" points="75,242.2 101,289.3 127,314.7 179,338.4 283,356.8 491,370.9 699,375.6"/>
+<circle cx="75" cy="242.2" r="4.2" stroke="#fff" fill="#00766d"/>
+<circle cx="101" cy="289.3" r="4.2" stroke="#fff" fill="#00766d"/>
+<circle cx="127" cy="314.7" r="4.2" stroke="#fff" fill="#00766d"/>
+<circle cx="179" cy="338.4" r="4.2" stroke="#fff" fill="#00766d"/>
+<circle cx="283" cy="356.8" r="4.2" stroke="#fff" fill="#00766d"/>
+<circle cx="491" cy="370.9" r="4.2" stroke="#fff" fill="#00766d"/>
+<circle cx="699" cy="375.6" r="4.2" stroke="#fff" fill="#00766d"/>
+<polyline fill="none" stroke="#00766d" stroke-width="1.6" points="699,375.6 731,351 742,351"/>
+<text x="750" y="357" font-size="16" font-weight="600" fill="#00766d">Bistro</text>
+<text x="975" y="377" text-anchor="end" font-weight="700" fill="#00766d">5.21</text>
+<polyline fill="none" stroke="#66469a" stroke-width="3.3" points="75,338.4 101,353.4 127,359.6 179,366.6 283,372.8 491,378 699,379.4"/>
+<circle cx="75" cy="338.4" r="4.2" stroke="#fff" fill="#66469a"/>
+<circle cx="101" cy="353.4" r="4.2" stroke="#fff" fill="#66469a"/>
+<circle cx="127" cy="359.6" r="4.2" stroke="#fff" fill="#66469a"/>
+<circle cx="179" cy="366.6" r="4.2" stroke="#fff" fill="#66469a"/>
+<circle cx="283" cy="372.8" r="4.2" stroke="#fff" fill="#66469a"/>
+<circle cx="491" cy="378" r="4.2" stroke="#fff" fill="#66469a"/>
+<circle cx="699" cy="379.4" r="4.2" stroke="#fff" fill="#66469a"/>
+<polyline fill="none" stroke="#66469a" stroke-width="1.6" points="699,379.4 731,385 742,385"/>
+<text x="750" y="391" font-size="16" font-weight="600" fill="#66469a">New Sponza</text>
+<text x="975" y="411" text-anchor="end" font-weight="700" fill="#66469a">4.64</text>
+<polyline fill="none" stroke="#b4411a" stroke-width="3.3" points="75,132.5 101,198.5 127,236.3 179,263.4 283,284.7 491,299.9 699,309.2"/>
+<circle cx="75" cy="132.5" r="4.2" stroke="#fff" fill="#b4411a"/>
+<circle cx="101" cy="198.5" r="4.2" stroke="#fff" fill="#b4411a"/>
+<circle cx="127" cy="236.3" r="4.2" stroke="#fff" fill="#b4411a"/>
+<circle cx="179" cy="263.4" r="4.2" stroke="#fff" fill="#b4411a"/>
+<circle cx="283" cy="284.7" r="4.2" stroke="#fff" fill="#b4411a"/>
+<circle cx="491" cy="299.9" r="4.2" stroke="#fff" fill="#b4411a"/>
+<circle cx="699" cy="309.2" r="4.2" stroke="#fff" fill="#b4411a"/>
+<polyline fill="none" stroke="#b4411a" stroke-width="1.6" points="699,309.2 731,275 742,275"/>
+<text x="750" y="281" font-size="16" font-weight="600" fill="#b4411a">Harbor Ward Cyberpunk</text>
+<text x="975" y="301" text-anchor="end" font-weight="700" fill="#b4411a">15.27</text>
+<text x="30" y="476" fill="#425e73" font-size="16">F81 is the first return frame. Points mark sampled frames. The curves show residuals without a pass limit.</text>
+</g>
+</svg>

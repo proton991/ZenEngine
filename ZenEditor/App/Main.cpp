@@ -81,7 +81,7 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         }
         else if (argument == "--mode=pbr" || argument == "--mode=gi")
         {
-            options.mode = argument == "--mode=pbr" ? zen::rc::RenderOption::ePBR : zen::rc::RenderOption::eVoxelGI;
+            options.mode = argument == "--mode=pbr" ? zen::rc::RenderOption::ePBR : zen::rc::RenderOption::eRayTracedGI;
         }
         else if (argument == "--enable-validation" || argument == "--disable-validation")
         {
@@ -141,7 +141,7 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
 
     if (options.fullPipelines && !options.mode)
     {
-        options.mode = zen::rc::RenderOption::eVoxelGI;
+        options.mode = zen::rc::RenderOption::eRayTracedGI;
     }
 #if !defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
     valid = valid && !options.fullPipelines;
@@ -155,12 +155,12 @@ bool ParseOptions(int argc, char** argv, zen::editor::EditorOptions& options)
         options.frames = 40;
     }
 
-    valid =
-        valid
-        && ((options.capture.empty() && options.sceneCapture.empty() && options.graphCapture.empty()) || options.frames != 0)
-        && (!options.fullPipelines || options.mode.value_or(zen::rc::RenderOption::eVoxelGI) == zen::rc::RenderOption::eVoxelGI)
-        && (!options.interactionTest || (!options.hidden && options.frames >= 3))
-        && (options.environment.empty() || !options.scene.empty());
+    valid = valid
+         && ((options.capture.empty() && options.sceneCapture.empty() && options.graphCapture.empty()) || options.frames != 0)
+         && (!options.fullPipelines
+             || options.mode.value_or(zen::rc::RenderOption::eRayTracedGI) == zen::rc::RenderOption::eRayTracedGI)
+         && (!options.interactionTest || (!options.hidden && options.frames >= 3))
+         && (options.environment.empty() || !options.scene.empty());
 
     return valid;
 }

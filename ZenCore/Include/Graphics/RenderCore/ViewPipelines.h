@@ -42,7 +42,7 @@ public:
     }
 
 private:
-    void                  ResolveRecords(RenderDevice& device, RendererServer& server);
+    void                  ResolveRecords(RenderDevice& device, RendererServer& server, PipelineBatch& batch);
     PipelineBatch         m_batch;
     std::filesystem::path m_records;
     uint64_t              m_configuration{};
@@ -50,6 +50,7 @@ private:
     Generation            m_generation;
     uint32_t              m_workers{};
     bool                  m_active{};
+    bool                  m_hasView{};
     bool                  m_full{};
     bool                  m_originalOrder{};
     bool                  m_fullReady{};

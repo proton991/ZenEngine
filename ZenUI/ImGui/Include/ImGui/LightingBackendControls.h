@@ -1,5 +1,5 @@
 #pragma once
-#include "Graphics/RenderCore/VoxelGISettings.h"
+#include "Graphics/RenderCore/GISettings.h"
 #include "imgui.h"
 
 namespace zen::ui
@@ -8,7 +8,7 @@ namespace zen::ui
 struct GIControlsContext
 {
     // Settings in use, with the optimal configuration and automatic tracing resolved. Null uses the input.
-    const rc::VoxelGIRuntimeSettings* effective{nullptr};
+    const rc::GIRuntimeSettings*      effective{nullptr};
     bool                              hardwareReady{false};      // Hardware RT is active.
     const char*                       reason{""};                // Why hardware RT is not active.
     bool                              rayQueries{false};         // The device supports ray queries.
@@ -17,10 +17,9 @@ struct GIControlsContext
 };
 
 // Resolve the Optimal display from the last renderer frame while retaining the latest editable settings.
-rc::VoxelGIRuntimeSettings GetEditableGISettings(const rc::VoxelGIRuntimeSettings& settings,
-                                                 const rc::VoxelGIRuntimeSettings& effective);
+rc::GIRuntimeSettings GetEditableGISettings(const rc::GIRuntimeSettings& settings, const rc::GIRuntimeSettings& effective);
 // Shared editor and runtime GI controls. Returns true on a settings edit.
-bool DrawGIControls(rc::VoxelGIRuntimeSettings& settings, const GIControlsContext& context);
+bool DrawGIControls(rc::GIRuntimeSettings& settings, const GIControlsContext& context);
 
 const char* GetGIMethodLabel(rc::GIMethod method);
 const char* GetGITracingLabel(rc::GITracing tracing);

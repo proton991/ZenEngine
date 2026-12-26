@@ -89,19 +89,19 @@ Before opening a scene, ZenEditor loads the native Vulkan pipeline cache from
 directory is `%LOCALAPPDATA%\ZenEngine\ZenEditor`. The `--settings-dir` option
 also isolates this file. A missing, oversized or incompatible snapshot leaves
 the device free to create the pipelines. A clean shutdown atomically replaces
-the snapshot, subject to a 64 MiB limit. ZenApp keeps its explicit
+the snapshot, subject to a 128 MiB limit. ZenApp keeps its explicit
 `--pipeline-cache` option.
 
-For hardware GI with screen probes, the editor shows **Compiling shaders...**
-and counts completed pipelines before requesting an asset. RenderCore selects
-the costly world-cache, screen-probe, glossy and transparent forward pipelines
-for binary, thin and volume materials using the device capabilities. The first
-launch can therefore take longer than opening a single scene. The default
-threaded path pumps window events while each pipeline is pending. Inline mode
-can process events between pipeline creations. Other modes, unusual material
-layouts and settings changed after startup may still create pipelines on demand.
+For hardware GI, startup queues radiance cache, per-pixel lighting, reflection
+and transparent forward pipelines for binary, thin and volume materials.
+Threaded preparation runs in the background while the workspace opens.
+Opening a scene reuses matching jobs, including grouped geometry variants.
+The viewport shows required pipeline progress until the scene can render.
+Inline mode can process events between pipeline creations. Other modes,
+unusual material layouts and settings changes can still require new pipelines.
 
-See [ScenePipelineWarmup](../ZenRender/Source/Renderer/ScenePipelineWarmup.cpp),
+See [pipeline scheduling and recovery](DevLogs/PipelineCompilation.md),
+[ScenePipelineWarmup](../ZenRender/Source/Renderer/ScenePipelineWarmup.cpp),
 [EditorApplication](../ZenEditor/App/EditorApplication.cpp) and the
 [cache recovery test](../ZenTest/AppEditor/Editor/PipelineCache.cmake).
 

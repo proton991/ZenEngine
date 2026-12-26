@@ -3,7 +3,7 @@
 #    include "ZenRender/Renderer/RendererServer.h"
 #    include "ZenRender/Renderer/ScenePipelineWarmup.h"
 #    include "ZenRender/Runtime/RenderDevice.h"
-#    include "ZenRender/Features/GI/VoxelGIRenderer.h"
+#    include "ZenRender/Features/GI/GIRenderer.h"
 #    include "Utils/Errors.h"
 #    include "Runtime/RuntimeLaunchSettings.h"
 #    include <fstream>
@@ -12,10 +12,15 @@ namespace zen::rc
 {
 namespace
 {
-// Start the active per-pixel shaders before the optional forward variants.
+// The full material cache update has the longest cold compile. Start it
+// alongside the other cache variants before per-pixel and forward shading.
 uint32_t CompileRank(std::string_view name)
 {
-    return name.starts_with("PerPixel") ? 0 : name.starts_with("ForwardHardwareShadows") ? 1 : 2;
+    return name.starts_with("DiffuseCacheUpdateSP")   ? 0
+         : name.starts_with("DiffuseCacheUpdate")     ? 1
+         : name.starts_with("PerPixel")               ? 2
+         : name.starts_with("ForwardHardwareShadows") ? 3
+                                                      : 4;
 }
 
 void Timeline(const char* event)
@@ -38,10 +43,10 @@ void ViewPipelines::Start(RenderDevice&                device,
     LOGI("Pipeline workers={} full={} original_order={}", m_workers, m_full, m_originalOrder);
 }
 
-void ViewPipelines::ResolveRecords(RenderDevice& device, RendererServer& server)
+void ViewPipelines::ResolveRecords(RenderDevice& device, RendererServer& server, PipelineBatch& batch)
 {
     const RHIGPUInfo&     gpu           = device.GetGPUInfo();
-    const VoxelGISettings settings      = server.GetEffectiveVoxelGISettings().cone;
+    const GISettings      settings      = server.GetEffectiveGISettings().lighting;
     size_t                configuration = 1;
     util::HashCombine(configuration, gpu.vendorID);
     util::HashCombine(configuration, gpu.deviceID);
@@ -70,7 +75,7 @@ void ViewPipelines::ResolveRecords(RenderDevice& device, RendererServer& server)
                 shaders.push_back(entry.second->GetShader());
             }
             const PipelineWarmupResult result = context.ImportPipelineWarmup(
-                {bytes.data(), bytes.size()}, {shaders.data(), shaders.size()}, configuration, &m_batch);
+                {bytes.data(), bytes.size()}, {shaders.data(), shaders.size()}, configuration, &batch);
             LOGI("Pipeline records status={} resolved={} missing={} unsupported={}", int(result.status), result.resolved,
                  result.missingShaders, result.unsupported);
         }
@@ -97,7 +102,7 @@ void ViewPipelines::Cancel(RenderDevice& device)
              m_progress.total - m_progress.ready - m_progress.failed - cancelled, m_progress.failed, cancelled,
              m_progress.stockReady, m_progress.stock);
         m_progress = {};
-        m_active = m_failed = m_readyReported = false;
+        m_active = m_failed = m_readyReported = m_fullReady = false;
     }
 }
 
@@ -107,49 +112,57 @@ void ViewPipelines::Update(RenderDevice&     device,
                            const RenderView* view,
                            bool              rebuilding)
 {
-    if (!m_active || generation != m_generation)
+    if (!m_active || generation != m_generation || m_hasView != (view != nullptr))
     {
-        Cancel(device);
-        m_fullReady  = false;
-        m_active     = true;
-        m_generation = generation;
+        PipelineBatch next;
+        m_progress      = {};
+        m_fullReady     = false;
+        m_readyReported = false;
+        m_failed        = false;
+        m_active        = true;
+        m_hasView       = view != nullptr;
+        m_generation    = generation;
         if (view)
         {
             Timeline("view_prepare");
-            m_failed = !server.PrecacheSceneView(*view, nullptr, nullptr, &m_batch);
+            m_failed = !server.PrecacheSceneView(*view, nullptr, nullptr, &next);
         }
         if (!m_records.empty() && m_workers > 1 && !rebuilding)
         {
-            ResolveRecords(device, server);
+            ResolveRecords(device, server, next);
         }
-        const bool gi = server.GetRequestedRenderOption() == RenderOption::eVoxelGI;
-        if (gi && (m_full || (rebuilding && !view)))
+        const bool gi = server.GetRequestedRenderOption() == RenderOption::eRayTracedGI;
+        if (gi)
         {
             const HeapVector<ScenePipelineWarmup> stock =
-                GetScenePipelineWarmups(device, server.GetEffectiveVoxelGISettings().cone);
-            m_batch.MarkStock();
+                GetScenePipelineWarmups(device, server.GetEffectiveGISettings().lighting);
+            next.MarkStock();
             for (const ScenePipelineWarmup& request : stock)
             {
-                const PipelinePreparationResult result  = request.TryPrepare(device, &m_batch);
+                const PipelinePreparationResult result  = request.TryPrepare(device, &next);
                 m_failed                               |= m_full && result.status == PipelinePreparationStatus::eFailed;
             }
         }
-        else if (gi)
-        {
-            LOGI("Pipeline stock list deferred, active view keys tracked separately");
-        }
-        m_batch.Prioritize(m_originalOrder ? nullptr : CompileRank);
-        if (m_full || view || rebuilding || !m_records.empty())
+        next.Prioritize(m_originalOrder ? nullptr : CompileRank);
+        m_batch.Replace(device.GetRDGContext(), std::move(next));
+        if (gi || view || !m_records.empty())
         {
             Timeline("admission");
         }
     }
     if (!m_failed && (!m_readyReported || m_progress.ready + m_progress.failed < m_progress.total))
     {
-        // During normal use leave worker capacity for an open or changed view.
-        const size_t background = m_full || rebuilding ? 32 : std::min(4u, m_workers / 2);
+        // Fill the workers during startup. Once a view exists, give its
+        // required requests priority. The ordered path admits one at a time.
+        const size_t background = m_full ? 32u : std::max(1u, view ? std::min(4u, m_workers / 2) : m_workers);
         m_progress              = m_batch.Poll(device.GetRDGContext(), background, m_workers ? 32 : 1);
-        m_failed                = m_full && m_progress.stock != 27;
+        m_failed                = m_full && m_progress.stock == 0;
+        // A failed background variant must not abort a scripted scene load.
+        // Report it for retry once the required view is ready.
+        if (!m_full && !m_progress.requiredFailed && !m_progress.RequiredReady())
+        {
+            m_progress.error.clear();
+        }
         if (!m_failed && !m_readyReported && m_progress.RequiredReady())
         {
             m_readyReported = true;
@@ -158,11 +171,11 @@ void ViewPipelines::Update(RenderDevice&     device,
                 Timeline("required_ready");
             }
         }
-        if (!m_fullReady && m_progress.stockReady == 27)
+        if (!m_fullReady && m_progress.stock > 0 && m_progress.stockReady == m_progress.stock)
         {
             m_fullReady = true;
             Timeline("full_ready");
-            LOGI("Editor startup pipelines ready: 27/27");
+            LOGI("Editor startup pipelines ready: {}/{}", m_progress.stockReady, m_progress.stock);
         }
     }
     if (m_failed)

@@ -235,7 +235,7 @@ const HeapVector<TextureMipDemand>& TextureDemand::Evaluate(const Mat4& view,
     std::fill(m_demand.begin(), m_demand.end(), TextureMipDemand{});
     const StreamingView volume(view, projection, width, height);
     const Vec3          velocity  = eye - m_previousEye;
-    const float         scale     = m_scene.GetVoxelSceneBounds().GetScale();
+    const float         scale     = m_scene.GetSceneBounds().GetScale();
     const bool          cut       = !m_haveEye || volume.IsCameraCut(velocity, m_previousForward, scale);
     const Vec3          lookAhead = cut ? Vec3(0) : velocity * 4.0f;
     const StreamingView future    = cut ? volume : volume.Predict(eye, lookAhead, m_previousForward);

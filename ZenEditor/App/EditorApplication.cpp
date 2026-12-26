@@ -161,8 +161,9 @@ public:
         rhi.SetPipelineTracing(m_options.fullPipelines || m_options.interactionTest || m_options.serialPipelines);
         const platform::ConfigLoader& settings  = platform::ConfigLoader::GetInstance();
         bool                          giEnabled = true;
-        settings.ReadBool("voxel_gi_enabled", giEnabled);
-        const rc::RenderOption mode = m_options.mode.value_or(giEnabled ? rc::RenderOption::eVoxelGI : rc::RenderOption::ePBR);
+        settings.ReadBool("gi_enabled", giEnabled);
+        const rc::RenderOption mode =
+            m_options.mode.value_or(giEnabled ? rc::RenderOption::eRayTracedGI : rc::RenderOption::ePBR);
         Mark("seed_read");
         m_pipelineCache.Load(cachePath, rhi, uint64_t(mode));
 
@@ -579,7 +580,7 @@ public:
         using Clock  = std::chrono::steady_clock;
         using Status = rc::PipelinePreparationStatus;
         const HeapVector<rc::ScenePipelineWarmup> requests =
-            rc::GetScenePipelineWarmups(*m_device, m_server->GetEffectiveVoxelGISettings().cone);
+            rc::GetScenePipelineWarmups(*m_device, m_server->GetEffectiveGISettings().lighting);
         bool              valid = true;
         size_t            ready = 0;
         Clock::time_point redraw{};
@@ -622,12 +623,13 @@ public:
                 }
             }
         }
-        if (ready == 27)
+        const bool complete = !requests.empty() && ready == requests.size();
+        if (complete)
         {
             Mark("full_ready");
         }
         LOGI("Editor startup pipelines ready: {}/{}", ready, requests.size());
-        return valid && (!m_options.fullPipelines || ready == 27);
+        return valid && (!m_options.fullPipelines || complete);
     }
 #endif
 
@@ -640,8 +642,10 @@ public:
         {
             m_pipelines.Start(*m_device, m_options.pipelineWorkers, m_options.fullPipelines, m_options.originalOrder,
                               m_options.learnPipelines ? m_settings / "pipeline-records.bin" : std::filesystem::path{});
+            // Admit startup work before even a command-line scene can start loading.
+            UpdatePipelines();
         }
-        else if (valid && m_server->GetRenderOption() == rc::RenderOption::eVoxelGI)
+        else if (valid && m_server->GetRenderOption() == rc::RenderOption::eRayTracedGI)
         {
             valid       = PrepareScenePipelines();
             m_fullReady = valid && m_options.fullPipelines;
@@ -788,29 +792,37 @@ public:
             // collecting the view, which also prepares the environment and TLAS.
             const bool loading       = m_controller->GetLoadState().IsActive();
             const bool closingDialog = std::exchange(m_sceneLoading, loading) && !loading;
-            if (std::exchange(m_context->retryPipelines, false) || loading)
+            if (std::exchange(m_context->retryPipelines, false))
             {
                 m_pipelines.Cancel(*m_device);
             }
-            if (!loading && !closingDialog && (!scene || (view.color && view.depth)))
-            {
-                const rc::ViewPipelines::Generation generation{
-                    m_controller->GetScene().GetGeneration(), m_controller->GetRenderingState().GetAppliedRevision(),
-                    viewport.GetTargetRevision(), m_device->GetPipelineCacheMetrics().invalidations,
-                    scene ? scene->GetSurfaceRevision() : 0};
-                m_pipelines.Update(*m_device, *m_server, generation, scene ? &view : nullptr, m_pipelineCache.Rebuilding());
-                m_fullReady = m_pipelines.FullReady();
-            }
+            const bool                          collectView = scene && !loading && !closingDialog && view.color && view.depth;
+            const rc::ViewPipelines::Generation generation{
+                collectView ? m_controller->GetScene().GetGeneration() : 0,
+                m_controller->GetRenderingState().GetAppliedRevision(), collectView ? viewport.GetTargetRevision() : 0,
+                m_device->GetPipelineCacheMetrics().invalidations, collectView ? scene->GetSurfaceRevision() : 0};
+            m_pipelines.Update(*m_device, *m_server, generation, collectView ? &view : nullptr, m_pipelineCache.Rebuilding());
+            m_fullReady                          = m_pipelines.FullReady();
             const rc::PipelineProgress& progress = m_pipelines.Progress();
-            m_context->preparingView             = scene && !m_pipelines.Ready();
+            m_context->preparingView             = scene && (!collectView || !m_pipelines.Ready());
             m_controller->SetViewPipelinesReady(!m_context->preparingView);
             m_context->pipelineError = progress.error;
             m_context->pipelineStatus.clear();
-            if (progress.ready < progress.total || m_context->preparingView)
+            if (m_context->preparingView)
             {
                 m_context->pipelineStatus =
-                    fmt::format("View {}/{}   Background {}/{}   {}", progress.requiredReady, progress.required,
-                                progress.ready - progress.requiredReady, progress.total - progress.required, progress.slowest);
+                    progress.required ? fmt::format("View pipelines   {}/{} ready", progress.requiredReady, progress.required)
+                                      : "Preparing view...";
+            }
+            else if (progress.ready < progress.total && progress.total > progress.required)
+            {
+                m_context->pipelineStatus =
+                    fmt::format("Background pipelines   {}/{} ready", progress.ready - progress.requiredReady,
+                                progress.total - progress.required);
+            }
+            if (!progress.slowest.empty())
+            {
+                m_context->pipelineStatus += fmt::format("   {}   waiting {:.1f} s", progress.slowest, progress.pendingSeconds);
             }
         }
 #endif

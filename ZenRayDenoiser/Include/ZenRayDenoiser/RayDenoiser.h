@@ -27,6 +27,7 @@ struct DenoiserFrame
     bool                       reset;
     // Projection offset in raster pixels. Positive X/Y move geometry right/down.
     float rasterJitter[2]{};
+    float frameIntervalMs{0}; // Zero lets the SDK sample elapsed time.
 };
 
 struct DenoiserInputs
@@ -47,6 +48,9 @@ struct DenoiserOutputs
     rc::RDGTexture diffuse;
     rc::RDGTexture specular;
     rc::RDGTexture footprint; // R8_UINT, missing neighbors [0:3], repair rings [4:6], invalid diffuse [7]
+    // Borrowed by the optional cropped capture during this graph only.
+    rc::RDGTexture preparedSpecular;
+    rc::RDGTexture specularConfidence;
 };
 
 // One instance per view, owned by the render thread. Prepare validates the

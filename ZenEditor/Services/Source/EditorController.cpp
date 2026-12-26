@@ -105,8 +105,8 @@ bool EditorController::Init(const std::filesystem::path& settingsDirectory)
 
         settings.lightMarkerSize = snapshot.lightMarkerSize;
 
-        settings.algorithm =
-            snapshot.requestedMode == rc::RenderOption::eVoxelGI ? rc::RenderAlgorithm::eVoxelGI : rc::RenderAlgorithm::ePBR;
+        settings.algorithm    = snapshot.requestedMode == rc::RenderOption::eRayTracedGI ? rc::RenderAlgorithm::eRayTracedGI
+                                                                                         : rc::RenderAlgorithm::ePBR;
 
         settings.debug.output = rc::DebugOutput::eFinal;
 

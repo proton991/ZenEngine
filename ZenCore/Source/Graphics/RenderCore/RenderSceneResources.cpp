@@ -9,7 +9,7 @@
 #include "ZenRender/Features/RendererUtils.h"
 #include "ZenRender/Features/Shared/MaterialSampling.h"
 #include "ZenRender/Features/ForwardDrawCache.h"
-#include "ZenRender/Features/GI/VoxelResourcePlanning.h"
+#include "ZenRender/Features/GI/GIResourcePlanning.h"
 #include "SceneGraph/Texture.h"
 #include "AssetLib/AssetHash.h"
 #include <algorithm>
@@ -337,7 +337,7 @@ std::string RenderScene::GetResourceError(const RHIGPUInfo& gpu, const sg::Scene
         {"nodes", std::max(uint64_t(scene.GetRenderableCount()), uint64_t(1)), sizeof(sg::NodeData), true},
         {"materials", std::max(uint64_t(scene.GetComponents<sg::Material>().size()), uint64_t(1)), sizeof(sg::MaterialData),
          true},
-        {"voxel triangles", triangles, sizeof(glm::uvec4), true}};
+        {"scene triangle records", triangles, sizeof(glm::uvec4), true}};
 
     for (const BufferSize& buffer : buffers)
     {
@@ -360,7 +360,7 @@ bool RenderScene::HasRequiredResources() const
 {
     bool valid = GetVertexBuffer() != nullptr && GetIndexBuffer() != nullptr && GetUVBuffer() != nullptr
               && GetNodesDataSSBO() != nullptr && GetMaterialsDataSSBO() != nullptr && !m_triangleRecordsDirty
-              && (m_deferVoxelTriangles || m_voxelTriangleCount == 0 || m_pVoxelTriangleBuffer != nullptr)
+              && (m_deferTriangleRecords || m_triangleRecordCount == 0 || m_pTriangleRecordBuffer != nullptr)
               && m_sceneTextures.size()
                      == (m_textureVersionTable ? m_textureSources.size() : m_pScene->GetComponents<sg::Texture>().size())
               && (m_worldStreaming ? m_sceneSamplers.size() >= m_pScene->GetComponents<sg::Sampler>().size()
@@ -444,7 +444,7 @@ void RenderScene::Destroy()
     {
         m_indexBuffers.Destroy(*m_pRenderDevice);
 
-        m_pRenderDevice->DestroyBuffer(m_pVoxelTriangleBuffer);
+        m_pRenderDevice->DestroyBuffer(m_pTriangleRecordBuffer);
 
         m_vertexBuffers.Destroy(*m_pRenderDevice);
 
@@ -454,9 +454,9 @@ void RenderScene::Destroy()
 
         m_materialBuffers.Destroy(*m_pRenderDevice);
 
-        m_pVoxelTriangleBuffer = nullptr;
+        m_pTriangleRecordBuffer = nullptr;
 
-        m_voxelTriangleCount   = 0;
+        m_triangleRecordCount   = 0;
 
         m_instanceTriangleRanges.clear();
 

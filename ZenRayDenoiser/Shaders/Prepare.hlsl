@@ -111,6 +111,20 @@ float4 Pack(float3 value, float distance, float z, float roughness)
 }
 
 #ifdef SPECULAR
+bool IsMirrorHit(float roughness, float hitDistance)
+{
+    return roughness < ZEN_GLOSSY_MIRROR_LIMIT && hitDistance > 0 && hitDistance < ZEN_GI_SKY_DISTANCE;
+}
+
+static const float kMirrorWidth2 = ZEN_GLOSSY_MIRROR_LIMIT * ZEN_GLOSSY_MIRROR_LIMIT;
+
+// Limit reuse to nearby directions and similar relative hit depths.
+float MirrorWeight(float3 dn, float hitDistance, float tapDistance, float sweep2 = 0)
+{
+    float dd = (tapDistance - hitDistance) / max(tapDistance, hitDistance);
+    return max(0, kMirrorWidth2 - dot(dn, dn)) / (kMirrorWidth2 + dd * dd + sweep2);
+}
+
 // Only a mirror has a deterministic first hit. Share its noisy secondary
 // lighting across a pixel footprint while preserving the center distance
 // for REBLUR's virtual motion. A glossy ray's hit varies with its random
@@ -118,8 +132,6 @@ float4 Pack(float3 value, float distance, float z, float roughness)
 float3 FilterMirror(int2 p, int2 extent, uint identity, float3 n, float4 center)
 {
     float4 sum = float4(center.rgb, 1);
-    // Limit reuse to nearby directions and similar relative hit depths.
-    const float width = ZEN_GLOSSY_MIRROR_LIMIT;
     [unroll]
     for (int i = 0; i < 9; ++i)
     {
@@ -128,18 +140,17 @@ float3 FilterMirror(int2 p, int2 extent, uint identity, float3 n, float4 center)
             continue;
         float4 tap = specular[t];
         float4 mr = material[t];
-        if (tap.w <= 0 || tap.w >= ZEN_GI_SKY_DISTANCE || receiver[t].y != identity || mr.b != 0 || mr.g >= width)
+        if (receiver[t].y != identity || mr.b != 0 || !IsMirrorHit(mr.g, tap.w))
             continue;
         float3 dn = DecodeNormal(normal[t]) - n;
-        float dd = (tap.w - center.w) / max(tap.w, center.w);
-        float weight = max(0, width * width - dot(dn, dn)) / (width * width + dd * dd);
-        sum += float4(tap.rgb, 1) * weight;
+        sum += float4(tap.rgb, 1) * MirrorWeight(dn, center.w, tap.w);
     }
     return sum.rgb / sum.w;
 }
 
-float ReflectionConfidence(int2 p, int2 extent, float4 pos, float2 uvMotion, float3 n,
-                           float roughness, float hitDistance, float z, out bool validReflection)
+float ReflectionConfidence(int2 p, int2 extent, float4 pos, float2 uvMotion, float3 n, uint identity,
+                           float3 ng, float planeBlend, float roughness, float hitDistance, float z, bool mirrorHit,
+                           bool coated, out bool validReflection)
 {
     float confidence = 1;
     validReflection = true;
@@ -150,40 +161,68 @@ float ReflectionConfidence(int2 p, int2 extent, float4 pos, float2 uvMotion, flo
         // REBLUR reads confidence at previous-frame coordinates. Invert
         // the surface flow locally and project the swept normal over the
         // reflected segment of the path.
-        float normalSlope2 = 0;
+        float alpha = roughness * roughness;
+        float width2 = max(alpha * alpha, 1e-12);
         int2 q = p - offset;
         if (hitDistance > 0 && hitDistance < ZEN_GI_SKY_DISTANCE && any(offset != 0) && all(q >= 0) && all(q < extent))
         {
             float3 other = DecodeNormal(normal[q]);
-#ifdef SEPARATE_SPECULAR_GUIDE
             float4 adjacent = material[q];
+#ifdef SEPARATE_SPECULAR_GUIDE
             if (GBufferHasCoat(adjacent))
                 other = DecodeNormal(GBufferCoatOct(adjacent));
 #endif
             float distance = hitDistance * metersPerUnit;
-            float3 delta = (n - other) * (distance / (z + distance));
-            normalSlope2 = dot(delta, delta);
+            float3 dn = n - other;
+            // The joint guide already removes part of a broad lobe's normal-map
+            // variation. On one plane, only the remaining slope sweeps the guide.
+            if (planeBlend > 0 && !mirrorHit && adjacent.b == 0 && adjacent.g >= ZEN_GLOSSY_MIRROR_LIMIT
+                && dot(other, ng) >= 0 && SamePlane(q, identity, ng))
+            {
+                dn *= 1 - planeBlend;
+            }
+            float3 delta = dn * (distance / (z + distance));
+            confidence = width2 / (width2 + dot(delta, delta));
+
+            // Nearby mirror hits can remain coherent across many GGX slope
+            // widths. A normal rotation turns the ray by twice the angle.
+            // Project its sweep back to receiver depth so distant details
+            // lose support as their displacement grows.
+            if (mirrorHit && !coated && confidence < 1 && adjacent.b == 0 && receiver[q].y == identity)
+            {
+                float tapDistance = specular[q].w;
+                if (IsMirrorHit(adjacent.g, tapDistance))
+                {
+                    float3 sweep = dn * (2 * distance / max(z, 1e-6));
+                    confidence = max(confidence, MirrorWeight(dn, hitDistance, tapDistance, dot(sweep, sweep)));
+                }
+
+                // At a receding silhouette REBLUR can read confidence from
+                // another receiver. Reject motion here if the swept normals
+                // have no mirror support, even when the adjacent ray hit sky.
+                int2 previous = p + offset;
+                if (eyeMoved && dot(dn, dn) >= kMirrorWidth2 && all(previous >= 0) && all(previous < extent))
+                {
+                    validReflection = receiver[previous].y == identity;
+                }
+            }
         }
 
-        // Estimate the change of half-vector slope even at zero screen
-        // motion. A change in view rotates the reflected direction by
-        // the same angle, twice the corresponding half-vector change.
-        float3 V = normalize(viewOrigin.xyz - viewOrigin.w * pos.xyz);
-        float3 prevV = normalize(previousViewOrigin.xyz - previousViewOrigin.w * pos.xyz);
-        float3 viewStep = 0.5 * (V - prevV);
-        float viewSlope2 = dot(viewStep, viewStep);
-        float alpha = roughness * roughness;
-        float width2 = max(alpha * alpha, 1e-12);
-
-        // Apply the relative GGX density once per frame. Broad lobes
-        // follow the surface, so reserve full rejection for directional
-        // lobes that would drift by a slope width over a typical history.
-        float directional = 1 - BroadLobeShare(alpha);
-        float w = width2 / (width2 + viewSlope2);
-        confidence = min(width2 / (width2 + normalSlope2), lerp(1.0, w * w, directional));
-        // Keep subpixel samples in the same reprojection footprint. A hard
-        // reset here would discard the coverage built from jittered rays.
-        validReflection = all(offset == 0) || directional <= 0.5 || viewSlope2 * meanHistoryAge * meanHistoryAge <= width2;
+        // A view change alone does not invalidate a deterministic hit.
+        if (!mirrorHit)
+        {
+            // A change in view rotates the reflection by twice the
+            // corresponding half-vector change, even at zero screen motion.
+            float3 V = normalize(viewOrigin.xyz - viewOrigin.w * pos.xyz);
+            float3 prevV = normalize(previousViewOrigin.xyz - previousViewOrigin.w * pos.xyz);
+            float3 viewStep = 0.5 * (V - prevV);
+            float viewSlope2 = dot(viewStep, viewStep);
+            float directional = 1 - BroadLobeShare(alpha);
+            float w = width2 / (width2 + viewSlope2);
+            confidence = min(confidence, lerp(1.0, w * w, directional));
+            // Keep subpixel samples in the same reprojection footprint.
+            validReflection = all(offset == 0) || directional <= 0.5 || viewSlope2 * meanHistoryAge * meanHistoryAge <= width2;
+        }
     }
     return confidence;
 }
@@ -220,6 +259,7 @@ void main(uint2 p : SV_DispatchThreadID)
     // The two material bits isolate opposite windings and separate
     // invalid diffuse samples (or the coat on the specular guide).
     uint facing = surfaceId.y & 1u;
+    float planeBlend = 0;
     float3 guideNormal = ng;
     float guideRoughness = roughness;
 #if defined(SPECULAR) && !defined(SEPARATE_SPECULAR_GUIDE)
@@ -232,7 +272,8 @@ void main(uint2 p : SV_DispatchThreadID)
     float3 view = viewOrigin.xyz - viewOrigin.w * pos.xyz;
     float nv = saturate(dot(view, ng) * rsqrt(max(dot(view, view), 1e-20)));
     float share = joint ? DiffuseGuideShare(surface.r, alpha, nv) : 0;
-    guideNormal = normalize(lerp(n, ng, sqrt(share)));
+    planeBlend = sqrt(share);
+    guideNormal = normalize(lerp(n, ng, planeBlend));
     guideRoughness = sqrt(lerp(alpha, 1, share));
 #endif
     outNormal[p] = NRD_FrontEnd_PackNormalAndRoughness(guideNormal, guideRoughness, float(facing | (uint(s.a <= 0) << 1u)));
@@ -246,8 +287,9 @@ void main(uint2 p : SV_DispatchThreadID)
     float projected = saturate(0.5 + 0.5 * dot(n, ng));
     outDiffuse[p] = Pack(projected > 0 ? (s.rgb + b.rgb) / projected : 0, b.a, z, 1);
 #ifdef SPECULAR
+    bool coated = false;
 #ifdef SEPARATE_SPECULAR_GUIDE
-    bool coated = GBufferHasCoat(surface);
+    coated = GBufferHasCoat(surface);
     if (coated)
     {
         n = DecodeNormal(GBufferCoatOct(surface));
@@ -256,8 +298,9 @@ void main(uint2 p : SV_DispatchThreadID)
     guideRoughness = roughness;
     outSpecularNormal[p] = NRD_FrontEnd_PackNormalAndRoughness(n, roughness, float(facing | (uint(coated) << 1u)));
 #endif
-    // A zero blue channel selects an isotropic base without a coat.
-    if (surface.b == 0 && roughness < ZEN_GLOSSY_MIRROR_LIMIT && r.w > 0 && r.w < ZEN_GI_SKY_DISTANCE)
+    // Match the traced lobe. The spatial filter reads base normals only.
+    bool mirrorHit = (surface.b == 0 || coated) && IsMirrorHit(roughness, r.w);
+    if (mirrorHit && !coated)
         r.rgb = FilterMirror(p, int2(width, height), surfaceId.y, n, r);
     // Hit distance normalization must match the roughness packed for NRD.
     outSpecular[p] = Pack(r.rgb, r.a, z, guideRoughness);
@@ -265,8 +308,8 @@ void main(uint2 p : SV_DispatchThreadID)
         outDiffuseConfidence[uint2(0, 0)] = 1;
 
     bool validReflection;
-    outSpecularConfidence[p] = ReflectionConfidence(p, int2(width, height), pos, uvMotion, n, roughness,
-                                                    r.w, z, validReflection);
+    outSpecularConfidence[p] = ReflectionConfidence(p, int2(width, height), pos, uvMotion, n, surfaceId.y,
+                                                   ng, planeBlend, roughness, r.w, z, mirrorHit, coated, validReflection);
     // Zero confidence still retains part of the previous sample in REBLUR.
     // Mark invalid reflection reprojections out of bounds, preserving diffuse
     // motion when the guides are shared and diffuse lighting is present.

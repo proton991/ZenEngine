@@ -104,7 +104,7 @@ void GroupFrames(ImDrawList&                 draw,
                  float                       scale,
                  ImFont*                     font)
 {
-    const char* prefixes[] = {"Hybrid", "Voxel", "Shadow"};
+    const char* prefixes[] = {"Hybrid", "PerPixel", "DiffuseCache", "Shadow"};
     for (const char* prefix : prefixes)
     {
         for (uint32_t lane = 0; lane < 4; ++lane)

@@ -175,7 +175,7 @@ template <class Archive> void Fields(Archive& archive, rc::DebugSelection& value
     archive.LegacyField("mip");
 }
 
-template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& value)
+template <class Archive> void Fields(Archive& archive, rc::GISettings& value)
 {
     archive.Field("rayProvider", value.rayProvider);
     if constexpr (std::is_same_v<Archive, JsonReader>)
@@ -183,7 +183,7 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
         // Value 1 used to force distance-field tracing.
         if (static_cast<uint32_t>(value.rayProvider) == 1u)
         {
-            value.rayProvider = rc::VoxelGISettings::RayProvider::Auto;
+            value.rayProvider = rc::GISettings::RayProvider::Auto;
         }
     }
     archive.LegacyField("rayTracingPipeline");
@@ -238,17 +238,21 @@ template <class Archive> void Fields(Archive& archive, rc::VoxelGISettings& valu
     archive.Field("specularOcclusion", value.specularOcclusion);
     archive.Field("reflections", value.reflections);
     archive.Field("indirectIntensity", value.indirectIntensity);
-    archive.Field("normalBiasVoxels", value.normalBiasVoxels);
+    if constexpr (std::is_same_v<Archive, JsonReader>)
+    {
+        archive.LegacyField("normalBiasVoxels");
+    }
     archive.Field("shadows", value.shadows);
     archive.Field("analyticLighting", value.analyticLighting);
     archive.Field("environmentLighting", value.environmentLighting);
     archive.Field("emissiveLighting", value.emissiveLighting);
 }
 
-template <class Archive> void Fields(Archive& archive, rc::VoxelGIRuntimeSettings& value)
+template <class Archive> void Fields(Archive& archive, rc::GIRuntimeSettings& value)
 {
     archive.LegacyField("resolution");
-    archive.Field("cone", value.cone);
+    // Preserve the existing .zenrender wire format for archived setups and replay tools.
+    archive.Field("cone", value.lighting);
     archive.Field("asyncCompute", value.asyncCompute);
     archive.LegacyField("averagedReflectance");
     archive.LegacyField("reflectanceBudgetBytes");
@@ -742,7 +746,7 @@ bool DecodeRuntimeLaunchSettings(std::string_view json, RuntimeLaunchSettings& s
         // A setup saved in the optimal configuration uses the current one, not the stored fields.
         if (error.empty() && candidate.rendering.gi.optimal)
         {
-            rc::ApplyVoxelGIPreset(rc::VoxelGIPreset::Optimal, candidate.rendering.gi);
+            rc::ApplyGIPreset(rc::GIPreset::Optimal, candidate.rendering.gi);
         }
         valid = error.empty() && ValidateRuntimeLaunchSettings(candidate, error);
     }

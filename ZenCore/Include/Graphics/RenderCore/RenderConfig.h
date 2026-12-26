@@ -6,7 +6,7 @@
 #include "ZenRHI/RHIThread.h"
 #include "ZenRHI/RHICommandList.h"
 #include "ZenRHI/RHIDeviceDesc.h"
-#include "ZenRender/Features/Shared/VoxelGI.h"
+#include "ZenRender/Features/Shared/GI.h"
 #include "Platform/ConfigLoader.h"
 #include "ZenFoundation/Utils/UniquePtr.h"
 #include <cstdlib>

@@ -22,6 +22,6 @@ uint32_t GetNodeMorphTargetCount(const Scene& scene, const Node& node);
 
 bool EvaluateSceneAnimation(Scene& scene, uint32_t animation, float time, bool loop = true);
 
-// Morphs precede skinning; posed vertices and UVs are shared by raster, shadows and voxels.
+// Morphs precede skinning; posed vertices and UVs are shared by raster, shadows and ray tracing.
 bool ApplySceneDeformations(Scene& scene, VectorView<const asset::Vertex> bindVertices, HeapVector<asset::Vertex>& vertices);
 } // namespace zen::sg

@@ -400,6 +400,9 @@ Click **Apply** if changes are pending.
 - Under **Ray sampling**, **Samples per pixel** offers **0.25 (Quarter)**, **0.5 (Half)**
   and **1 (Full)**. Full is the default for each enabled lobe. Half alternates checkerboard
   pixels. Quarter rotates through a 2×2 block. Changing rate resets history.
+- **Ray sampling → Diffuse cache** reuses indirect light at ray hits, including those
+  seen in reflections. Clear it and click **Apply** to isolate first-hit lighting.
+  ZenApp exposes the same control under **F1 → GI settings → Ray sampling**.
 - Under **ReSTIR GI**, **Enable sample reuse** lets indirect diffuse hits contribute across
   frames or nearby pixels. **History samples** limits temporal reuse. **Spatial reuse**
   starts off and can sample up to four neighbors.
@@ -452,10 +455,9 @@ range, sphere radius, follow distance or the held position. Distances use the
 normalized scene span of one: defaults are range 0.12, radius 0.005, follow distance
 0.08 and intensity 0.0025. Range and follow distance must exceed the sphere radius.
 
-Select **PBR + voxel GI** and enable the GI **Analytic lighting** contribution to
+Select **PBR + ray-traced GI** and enable the GI **Analytic lighting** contribution to
 see bounce light. The ball casts six-face point-light shadows when mesh shadows
-are enabled. Moving it updates shadow faces and radiance mips without revoxelizing
-unchanged geometry. It has a separate lighting revision and uses none of the 32
+are enabled. Moving it updates visibility and invalidates affected lighting history. It has a separate lighting revision and uses none of the 32
 scene-light slots. The sphere is a visual source indicator; the point light supplies
 the energy, rather than adding an emissive mesh to the scene.
 
@@ -468,9 +470,9 @@ from the repository root. Images are saved under `build/rendering-validation`.
 Light positions use the normalized rendering world; the setup records its source
 center and scale.
 
-**Mesh shadows** apply immediately in **PBR + voxel GI** and control shadows from
+**Mesh shadows** apply immediately in **PBR + ray-traced GI** and control shadows from
 direct lights (including the light ball). They do not disable environment lighting
-or voxel occlusion. With no enabled shadow-casting lights, toggling this option
+or occlusion along indirect rays. With no enabled shadow-casting lights, toggling this option
 does not change the image; the result depends on the lights enabled under Lighting. To compare, add a
 light under Lighting, keep its **Casts shadows** enabled and place an object between
 the light and a visible surface. Environment lighting can soften the contrast;
@@ -515,7 +517,7 @@ these features use PBR. Editing a configuration control switches to **Custom**.
 See [GI configuration](../Docs/HybridGI/GIConfiguration.md) for supported settings.
 **Shadow method** selects shadow maps, ray tracing or ray tracing with visibility reuse.
 
-The panel, `Data/engine.cfg` and ZenApp share one option list: each `voxel_gi_<name>` key is
+The panel, `Data/engine.cfg` and ZenApp share one option list: each `gi_<name>` key is
 ZenApp's `--gi-<name>` argument (`_` written as `-`), and `ZenApp --help` prints the list.
 **Copy engine.cfg lines** and **Copy ZenApp arguments** copy the current values;
 **Save as startup defaults** replaces the GI options in `Data/engine.cfg` and keeps its other lines.
@@ -524,7 +526,7 @@ setup, which records whether they are optimal; setups saved before this option k
 configuration. Pass `--gi-config=Data/engine.cfg` to use the editor's startup GI settings, or
 `--gi-preset=optimal` to choose for the GPU. Options such as
 `--gi-per-pixel-samples=0.5 --gi-denoiser=reblur` override the
-setup. Use `voxel_gi_enabled=false` or `--gi-enabled=false` for PBR.
+setup. Use `gi_enabled=false` or `--gi-enabled=false` for PBR.
 
 Set `ZEN_VULKAN_DEVICE` to a substring of an adapter name to select that GPU.
 
@@ -741,7 +743,7 @@ Full layouts use alternating ordering sweeps to reduce crossings and narrow
 routing points to take long edges around intervening cards. Independent passes
 wrap into rows of up to four cards per lane during Fit/full layout. Queue headers
 stay pinned while panning. Cross-queue connections are dashed in the waiting
-queue's colour. Faint frames group Hybrid/Voxel/Shadow name prefixes.
+queue's colour. Faint frames group Hybrid/PerPixel/DiffuseCache/Shadow name prefixes.
 **View → Hide host passes** hides UI, picking, bounds, mesh previews and scene
 presentation; these remain in the capture. The **?** popup explains the legend.
 At narrow widths the toolbar uses icons and moves Culled passes into **View**;
