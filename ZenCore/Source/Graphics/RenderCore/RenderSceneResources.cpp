@@ -20,6 +20,19 @@ namespace zen::rc
 {
 namespace
 {
+bool UsesOnlyImageTexels(float samplerIndex, const HeapVector<RHISampler*>& samplers)
+{
+    // The default sampler repeats. A clamped border can introduce a second value.
+    bool valid = samplerIndex == 0.0f;
+    if (samplerIndex >= 1.0f && double(samplerIndex) <= double(samplers.size()) && samplerIndex == std::floor(samplerIndex))
+    {
+        const RHISampler* sampler = samplers[static_cast<size_t>(samplerIndex) - 1];
+        valid                     = sampler && sampler->GetCreateInfo().repeatU != RHISamplerRepeatMode::eClampToBorder
+                                 && sampler->GetCreateInfo().repeatV != RHISamplerRepeatMode::eClampToBorder;
+    }
+    return valid;
+}
+
 bool RemapMaterialTextureIndex(int32_t& index, const HeapVector<uint32_t>& slots)
 {
     bool valid = index == -1;
@@ -331,7 +344,7 @@ std::string RenderScene::GetResourceError(const RHIGPUInfo& gpu, const sg::Scene
     };
 
     const BufferSize buffers[] = {
-        {"vertices", std::max(vertices, uint64_t(1)), sizeof(asset::Vertex), false},
+        {"vertices", std::max(vertices, uint64_t(1)), sizeof(SceneVertex), false},
         {"indices", std::max(indices, uint64_t(1)), sizeof(uint32_t), false},
         {"texture coordinates", uvCount, sizeof(Vec2), true},
         {"nodes", std::max(uint64_t(scene.GetRenderableCount()), uint64_t(1)), sizeof(sg::NodeData), true},
@@ -393,6 +406,30 @@ bool RenderScene::UploadMaterialBuffer(NameID name, const HeapVector<uint32_t>* 
     HeapVector<sg::MaterialData> remappedMaterials;
     const void*                  uploadData = m_materialsData.empty() ? &emptyMaterial : m_materialsData.data();
 
+    // Physical slots can publish replacement images. Apply upload-time facts
+    // only to the original views and always start from the edited CPU factors.
+    if (valid && !slots && !m_textureVersionTable && !m_constantMetallicRoughness.empty())
+    {
+        for (size_t i = 0; i < m_materialsData.size(); ++i)
+        {
+            const sg::MaterialData& material = m_materialsData[i];
+            const auto              found    = m_constantMetallicRoughness.find(material.mrTexIndex);
+            if (found != m_constantMetallicRoughness.end() && material.surfaceProperties.w == 0.0f
+                && static_cast<size_t>(material.mrTexIndex) < m_sceneTextures.size() && m_sceneTextures[material.mrTexIndex]
+                && UsesOnlyImageTexels(material.textureTransforms[1].row0.w, m_sceneSamplers))
+            {
+                if (remappedMaterials.empty())
+                {
+                    remappedMaterials = m_materialsData;
+                    uploadData        = remappedMaterials.data();
+                }
+                sg::MaterialData& gpu  = remappedMaterials[i];
+                gpu.metallicFactor    *= found->second.x;
+                gpu.roughnessFactor   *= found->second.y;
+                gpu.mrTexIndex         = ZEN_MATERIAL_CONSTANT_MR;
+            }
+        }
+    }
     if (valid && slots != nullptr && !m_materialsData.empty())
     {
         remappedMaterials = m_materialsData;
@@ -464,6 +501,7 @@ void RenderScene::Destroy()
 
         ReleaseTextureVersions();
         m_sceneTextures.clear();
+        m_constantMetallicRoughness.clear();
         m_streamableTextureIndices.clear();
         m_streamIndexedTextures = false;
         m_sceneTextureSlots     = {};

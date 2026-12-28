@@ -3,9 +3,9 @@
 
 namespace zen::rc
 {
-uint64_t GeometryCapacity::StreamBytes(uint32_t uvStride) const
+uint64_t GeometryCapacity::StreamBytes(uint32_t uvStride, size_t vertexStride) const
 {
-    return uint64_t(vertices) * (sizeof(asset::Vertex) + sizeof(Vec2) * uvStride) + uint64_t(indices) * sizeof(uint32_t);
+    return uint64_t(vertices) * (vertexStride + sizeof(Vec2) * uvStride) + uint64_t(indices) * sizeof(uint32_t);
 }
 
 void GeometryCapacity::Fit(asset::GeometryRange prefix, uint32_t uvStride, uint64_t budget, uint64_t storageLimit)
@@ -14,7 +14,7 @@ void GeometryCapacity::Fit(asset::GeometryRange prefix, uint32_t uvStride, uint6
     // Each individual buffer is also bounded by device and RHI address limits.
     const uint64_t limit       = std::min<uint64_t>(storageLimit, UINT32_MAX);
     const uint64_t uvSlots     = limit / sizeof(Vec2);
-    const uint64_t vertexLimit = uvStride && uvSlots ? std::min(limit / sizeof(asset::Vertex), (uvSlots - 1) / uvStride) : 0;
+    const uint64_t vertexLimit = uvStride && uvSlots ? std::min(limit / sizeof(SceneVertex), (uvSlots - 1) / uvStride) : 0;
     const uint64_t indexLimit  = limit / sizeof(uint32_t);
     vertices =
         static_cast<uint32_t>(std::min<uint64_t>(vertices, vertexLimit - std::min<uint64_t>(prefix.firstVertex, vertexLimit)));

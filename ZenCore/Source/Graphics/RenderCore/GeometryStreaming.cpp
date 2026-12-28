@@ -85,9 +85,11 @@ namespace
 constexpr uint32_t MaxReads        = 32;
 constexpr uint64_t MaxPayloadBytes = 24ull << 20;
 
-uint64_t PayloadBytes(const zenasset::GeometryLevel& level, uint32_t stride)
+// Requests retain decoded asset vertices until the render thread stages
+// them. The read budget must cover the larger CPU representation.
+uint64_t ReadBytes(const zenasset::GeometryLevel& level, uint32_t stride)
 {
-    return GeometryCapacity{level.vertexCount, level.indexCount}.StreamBytes(stride);
+    return GeometryCapacity{level.vertexCount, level.indexCount}.StreamBytes(stride, sizeof(asset::Vertex));
 }
 } // namespace
 
@@ -191,7 +193,7 @@ void GeometryStreaming::Select(const RenderScene&   scene,
             const zenasset::GeometryLevel& page    = levels[state.target];
             const uint64_t                 records = RecordBytes(index, state.target);
             if (page.vertexCount <= free.vertices && page.indexCount <= free.indices && records <= free.triangleBytes
-                && PayloadBytes(page, stride) <= MaxPayloadBytes)
+                && ReadBytes(page, stride) <= MaxPayloadBytes)
             {
                 free.vertices      -= page.vertexCount;
                 free.indices       -= page.indexCount;
@@ -224,7 +226,7 @@ void GeometryStreaming::Schedule(uint32_t stride)
         }
         const asset::GeometryModel&    model = m_pages->models[section.model];
         const zenasset::GeometryLevel& page  = m_pages->Levels(section)[state.target];
-        const uint64_t                 bytes = PayloadBytes(page, stride);
+        const uint64_t                 bytes = ReadBytes(page, stride);
         if (bytes > MaxPayloadBytes - m_stats.readBytes)
         {
             continue;
@@ -266,15 +268,15 @@ bool RenderScene::StageGeometryRange(uint32_t                         vertex,
     const uint32_t stride = GetUVSetCount();
     const uint64_t row    = 1 + uint64_t(vertex) * stride;
     bool valid            = GetVertexBuffer() && GetUVBuffer() && GetIndexBuffer() && stride
-                         && vertices.size() <= UINT32_MAX / sizeof(asset::Vertex) && indices.size() <= UINT32_MAX / sizeof(uint32_t)
+                         && vertices.size() <= UINT32_MAX / sizeof(SceneVertex) && indices.size() <= UINT32_MAX / sizeof(uint32_t)
                          && uv.size() <= UINT32_MAX / sizeof(Vec2) && uv.size() == vertices.size() * stride
-                         && row <= UINT32_MAX / sizeof(Vec2) && vertex <= UINT32_MAX / sizeof(asset::Vertex)
+                         && row <= UINT32_MAX / sizeof(Vec2) && vertex <= UINT32_MAX / sizeof(SceneVertex)
                          && first <= UINT32_MAX / sizeof(uint32_t);
     if (valid)
     {
         const StagingUploadQueue::BufferWrite writes[] = {
-            {GetVertexBuffer(), uint32_t(vertex * sizeof(asset::Vertex)), uint32_t(vertices.size() * sizeof(asset::Vertex)),
-             reinterpret_cast<const uint8_t*>(vertices.data())},
+            {GetVertexBuffer(), uint32_t(vertex * sizeof(SceneVertex)), uint32_t(vertices.size() * sizeof(SceneVertex)),
+             SceneVertexSource(vertices)},
             {GetUVBuffer(), uint32_t(row * sizeof(Vec2)), uint32_t(uv.size() * sizeof(Vec2)),
              reinterpret_cast<const uint8_t*>(uv.data())},
             {GetIndexBuffer(), uint32_t(first * sizeof(uint32_t)), uint32_t(indices.size() * sizeof(uint32_t)),
@@ -309,7 +311,7 @@ bool GeometryStreaming::Stage(RenderScene& scene, Request& read)
         if (scene.StageGeometryRange(page.range.firstVertex, page.range.firstIndex, data.vertices, data.indices,
                                      read.payload.uv))
         {
-            m_stats.uploadedBytes += read.bytes;
+            m_stats.uploadedBytes  += GeometryCapacity{page.vertexCount, page.indexCount}.StreamBytes(scene.GetUVSetCount());
             page.ready             = true;
         }
     }
@@ -480,7 +482,8 @@ void GeometryStreaming::UpdateStats(uint32_t stride)
         {
             ++m_stats.residentPages;
             m_stats.triangleBytes += RecordBytes(index, state.current);
-            m_stats.residentBytes += PayloadBytes(m_pages->Levels(m_pages->sections[index])[state.current], stride);
+            const zenasset::GeometryLevel& level  = m_pages->Levels(m_pages->sections[index])[state.current];
+            m_stats.residentBytes                += GeometryCapacity{level.vertexCount, level.indexCount}.StreamBytes(stride);
         }
         m_stats.missingVisible += state.visible && state.current > state.wanted;
     }

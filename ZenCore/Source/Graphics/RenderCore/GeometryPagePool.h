@@ -2,6 +2,7 @@
 #include "AssetLib/SceneGeometryPages.h"
 #include "ZenFoundation/Utils/SharedPtr.h"
 #include "ZenRender/RDG/ResourceRetirement.h"
+#include "ZenRender/Scene/SceneVertex.h"
 
 namespace zen::rc
 {
@@ -24,7 +25,7 @@ struct GeometryCapacity
     uint32_t vertices{0};
     uint32_t indices{0};
     uint64_t triangleBytes{0};
-    uint64_t StreamBytes(uint32_t uvStride) const;
+    uint64_t StreamBytes(uint32_t uvStride, size_t vertexStride = sizeof(SceneVertex)) const;
     void     Fit(asset::GeometryRange prefix, uint32_t uvStride, uint64_t budget, uint64_t storageLimit);
 };
 

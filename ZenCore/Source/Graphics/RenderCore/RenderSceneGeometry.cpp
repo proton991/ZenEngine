@@ -1075,8 +1075,8 @@ void RenderScene::MarkVertexChanges(VectorView<const asset::Vertex> vertices, ui
             {
                 ++end;
             }
-            m_vertexBuffers.MarkDirty(static_cast<uint32_t>((first + begin) * sizeof(asset::Vertex)),
-                                      static_cast<uint32_t>((end - begin) * sizeof(asset::Vertex)));
+            m_vertexBuffers.MarkDirty(static_cast<uint32_t>((first + begin) * sizeof(SceneVertex)),
+                                      static_cast<uint32_t>((end - begin) * sizeof(SceneVertex)));
             std::fill(m_dirtyShadowVertices.begin() + first + begin, m_dirtyShadowVertices.begin() + first + end, uint8_t(1));
             begin = end;
         }
@@ -1152,7 +1152,7 @@ bool RenderScene::CommitGeometryUpdates(bool pagesOnly)
              && ValidateGIStorageBuffer(std::max(m_nodesData.size(), size_t(1)), sizeof(sg::NodeData), gpu, nodeBytes)
                     == GIResourceStatus::eSuccess
              && ValidateGIStorageBuffer(triangleCount, sizeof(glm::uvec4), gpu, triangleBytes) == GIResourceStatus::eSuccess
-             && ValidateGIStorageBuffer(std::max(m_vertices.size(), size_t(1)), sizeof(asset::Vertex), gpu, vertexBytes)
+             && ValidateGIStorageBuffer(std::max(m_vertices.size(), size_t(1)), sizeof(SceneVertex), gpu, vertexBytes)
                     == GIResourceStatus::eSuccess
              && ValidateGIStorageBuffer(std::max(m_materialsData.size(), size_t(1)), sizeof(sg::MaterialData), gpu,
                                         materialBytes)
@@ -1168,12 +1168,11 @@ bool RenderScene::CommitGeometryUpdates(bool pagesOnly)
                             : UploadTriangleRecords(decalsChanged ? decals : m_restingDecals, triangleCount);
             }
             const sg::NodeData  emptyNode{};
-            const asset::Vertex emptyVertex{};
             valid = (m_deferTriangleRecords || triangleCount == 0 || records != nullptr)
                  && m_nodeBuffers.Update(*m_pRenderDevice, m_nodesData.empty() ? &emptyNode : m_nodesData.data(),
                                          static_cast<uint32_t>(nodeBytes), "scene_nodes")
-                 && m_vertexBuffers.Update(*m_pRenderDevice, m_vertices.empty() ? &emptyVertex : m_vertices.data(),
-                                           static_cast<uint32_t>(vertexBytes), "scene_vertices", true)
+                 && m_vertexBuffers.Update(*m_pRenderDevice, SceneVertexSource(m_vertices), static_cast<uint32_t>(vertexBytes),
+                                           "scene_vertices", true)
                  && (!m_materialsDirty || UploadMaterialBuffer("scene_materials", m_sceneTextureSlots.Get()))
                  && m_uvBuffers.Update(*m_pRenderDevice, m_uvCoordinates.data(), static_cast<uint32_t>(uvBytes), "scene_uv");
             if (valid)

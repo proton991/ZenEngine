@@ -30,6 +30,37 @@ int MaterialMapIndex(int index, const sg::Texture* fallback)
     return index >= 0 && fallback != nullptr && static_cast<uint32_t>(index) == fallback->index ? -1 : index;
 }
 
+// The linear view may share its image with other layers or a different color
+// interpretation. Only G and B of this view contribute to metallic-roughness.
+bool ConstantMetallicRoughness(const sg::Texture& texture, Vec2& factors)
+{
+    const size_t levels    = std::max(size_t(1), texture.GetMipBytes().size());
+    bool         constant  = texture.format == asset::Format::R8G8B8A8_UNORM
+                          && texture.interpretation == asset::TextureInterpretation::Default
+                          && texture.GetAtlasRegion() == asset::ImageRegion{} && levels <= 32;
+    uint8_t      roughness = 0;
+    uint8_t      metallic  = 0;
+    for (uint32_t level = 0; constant && level < levels; ++level)
+    {
+        const VectorView<const uint8_t> bytes = texture.GetLayerMipBytes(level);
+        constant                              = !bytes.empty() && bytes.size() % 4 == 0;
+        if (constant && level == 0)
+        {
+            roughness = bytes[1];
+            metallic  = bytes[2];
+        }
+        for (size_t i = 0; constant && i < bytes.size(); i += 4)
+        {
+            constant = bytes[i + 1] == roughness && bytes[i + 2] == metallic;
+        }
+    }
+    if (constant)
+    {
+        factors = Vec2(metallic, roughness) * (1.0f / 255.0f);
+    }
+    return constant;
+}
+
 std::string EnvironmentPath(const std::string& file)
 {
     const std::filesystem::path path = std::filesystem::u8path(ZEN_TEXTURE_PATH) / std::filesystem::u8path(file);
@@ -261,7 +292,7 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
             // The immutable prefix and detail pages precede the incoming model pool.
             // Six indices per vertex is the regular triangle grid upper estimate.
             const uint32_t maxVertices = static_cast<uint32_t>(
-                std::min<uint64_t>(source.worldSettings.modelPoolBytes / sizeof(asset::Vertex), UINT32_MAX / 6));
+                std::min<uint64_t>(source.worldSettings.modelPoolBytes / sizeof(SceneVertex), UINT32_MAX / 6));
             worldRoom = {maxVertices, maxVertices * 6, 0};
             worldRoom.Fit({vertexCapacity, indexCapacity}, static_cast<uint32_t>(uvStride), source.worldSettings.modelPoolBytes,
                           m_pRenderDevice->GetGPUInfo().maxStorageBufferRange);
@@ -309,13 +340,11 @@ RenderScene::RenderScene(RenderDevice* pRenderDevice, const SceneData& sceneData
         LOGI("Light fixtures: {} emissive surfaces around imported lights cast no shadows", fixtures);
     }
 
-    const asset::Vertex emptyVertex{};
-
     const uint32_t emptyIndex = 0;
 
-    m_vertexBuffers.Update(*m_pRenderDevice, m_vertices.empty() ? &emptyVertex : m_vertices.data(),
-                           std::max(sceneData.numVertices, 1u) * sizeof(asset::Vertex), "scene_vertices", true, nullptr,
-                           static_cast<uint32_t>((vertexCapacity + worldRoom.vertices) * sizeof(asset::Vertex)));
+    m_vertexBuffers.Update(*m_pRenderDevice, SceneVertexSource(m_vertices),
+                           std::max(sceneData.numVertices, 1u) * sizeof(SceneVertex), "scene_vertices", true, nullptr,
+                           static_cast<uint32_t>((vertexCapacity + worldRoom.vertices) * sizeof(SceneVertex)));
     m_indexBuffers.Update(*m_pRenderDevice, m_indices.empty() ? &emptyIndex : m_indices.data(),
                           std::max(sceneData.numIndices, 1u) * sizeof(uint32_t), "scene_indices", false, nullptr,
                           static_cast<uint32_t>((indexCapacity + worldRoom.indices) * sizeof(uint32_t)));
@@ -502,7 +531,35 @@ void RenderScene::LoadSceneTextures(const SceneTextureVisitor& visitTexture, uin
         m_sceneSamplers.push_back(SceneSampler(*source));
     }
     const uint32_t initialMipSkip = streamIndexed && materialMipSkip == 0u ? 4u : materialMipSkip;
-    m_textures.LoadSceneTextures(m_pScene, m_sceneTextures, visitTexture, initialMipSkip,
+    // Inspect only material views that are loaded at full resolution. The
+    // synchronous visitor borrows the upload lease without another file read.
+    m_constantMetallicRoughness.clear();
+    HashMap<const sg::Texture*, int32_t> maps;
+    if (!streamIndexed && initialMipSkip == 0 && m_sceneTextures.empty())
+    {
+        const HeapVector<sg::Texture*> sources = m_pScene->GetComponents<sg::Texture>();
+        for (const sg::MaterialData& material : m_materialsData)
+        {
+            const int32_t index = material.mrTexIndex;
+            if (index >= 0 && static_cast<size_t>(index) < sources.size())
+            {
+                maps.try_emplace(sources[index], index);
+            }
+        }
+    }
+    const SceneTextureVisitor inspect = [&](const sg::Texture& source, const sg::Texture& resident) {
+        const auto found = maps.find(&source);
+        Vec2       factors(0.0f);
+        if (found != maps.end() && ConstantMetallicRoughness(resident, factors))
+        {
+            m_constantMetallicRoughness.emplace(found->second, factors);
+        }
+        if (visitTexture)
+        {
+            visitTexture(source, resident);
+        }
+    };
+    m_textures.LoadSceneTextures(m_pScene, m_sceneTextures, maps.empty() ? visitTexture : inspect, initialMipSkip,
                                  streamIndexed ? &m_streamableTextureIndices : nullptr);
 
     // environment texture

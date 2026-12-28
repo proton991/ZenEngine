@@ -695,6 +695,7 @@ private:
     HeapVector<RHISampler*>                                         m_rasterSamplers;
     HashMap<uint32_t, uint64_t>                                     m_textureContentHashes;
     HashMap<uint32_t, HeapVector<asset::AlphaMipStatistics>>        m_textureAlphaStatistics;
+    HashMap<int32_t, Vec2>                                          m_constantMetallicRoughness;
     TransparencySettings                                            m_transparency;
     bool                                                            m_transparencyDirty{true};
     std::string                                                     m_envTextureName;
