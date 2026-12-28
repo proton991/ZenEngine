@@ -196,20 +196,19 @@ float ReflectionConfidence(int2 p, int2 extent, float4 pos, float2 uvMotion, flo
                     float3 sweep = dn * (2 * distance / max(z, 1e-6));
                     confidence = max(confidence, MirrorWeight(dn, hitDistance, tapDistance, dot(sweep, sweep)));
                 }
-
-                // At a receding silhouette REBLUR can read confidence from
-                // another receiver. Reject motion here if the swept normals
-                // have no mirror support, even when the adjacent ray hit sky.
-                int2 previous = p + offset;
-                if (eyeMoved && dot(dn, dn) >= kMirrorWidth2 && all(previous >= 0) && all(previous < extent))
-                {
-                    validReflection = receiver[previous].y == identity;
-                }
             }
         }
 
-        // A view change alone does not invalidate a deterministic hit.
-        if (!mirrorHit)
+        if (mirrorHit)
+        {
+            // REBLUR samples this frame's confidence at the old surface
+            // coordinate. If another receiver now covers it, surface history
+            // can trail the reflected image even on a perfectly flat mirror.
+            int2 previous = p + offset;
+            if (!coated && eyeMoved && any(offset != 0) && all(previous >= 0) && all(previous < extent))
+                validReflection = receiver[previous].y == identity;
+        }
+        else
         {
             // A change in view rotates the reflection by twice the
             // corresponding half-vector change, even at zero screen motion.
@@ -311,12 +310,12 @@ void main(uint2 p : SV_DispatchThreadID)
     outSpecularConfidence[p] = ReflectionConfidence(p, int2(width, height), pos, uvMotion, n, surfaceId.y,
                                                    ng, planeBlend, roughness, r.w, z, mirrorHit, coated, validReflection);
     // Zero confidence still retains part of the previous sample in REBLUR.
-    // Mark invalid reflection reprojections out of bounds, preserving diffuse
-    // motion when the guides are shared and diffuse lighting is present.
+    // A mirror crossing must reject history even on a dielectric. With joint
+    // motion this also resets diffuse there. Preserve it for rough lobes.
 #ifdef SEPARATE_SPECULAR_GUIDE
     outSpecularMotion[p] = validReflection ? uvMotion : invalidMotion;
 #else
-    if (!validReflection && (s.a <= 0 || surface.r == 1))
+    if (!validReflection && (mirrorHit || s.a <= 0 || surface.r == 1))
         uvMotion = invalidMotion;
 #endif
 #endif
