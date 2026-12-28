@@ -23,7 +23,7 @@ The table records verification status in dependency order. The render graph dete
 | 8 | Reconstruction and REBLUR | Guide validation, denoiser response and spatial filter decisions | Fixed-step and guide changes retained. Sponza return is provisional. Reflection blur and confidence coverage remain open. |
 | 9 | Composition, TAA and presentation | Final color and latency checks, temporal audit decisions | Matched TAA return supports retaining settled history. Light response, glass and presentation latency remain open. |
 | 10 | Integrated dynamic quality and final architecture review | Updated graph, resolved pass decisions and two signed-off gates | Qualification reviewed through 10B. [Quality and architecture verdicts](GIFrameArchitecture.md#phase-10-qualification) remain open. |
-| 11 | Performance on the qualified design | Matched whole-frame evidence and retained or rejected changes | Pending |
+| 11 | Performance on the qualified design | Matched whole-frame evidence and retained or rejected changes | [1080p cache savings, graphics binding reuse and light filtering](ZenApp1080pRadianceCache20261226.md) measured on three scenes. The [native Bistro and NewSponza study](ZenApp1080pBistroNewSponza20261226.md) and [RTX 5080 GPU Trace](ZenApp1080pGPUTrace20261227.md) cover the follow-up architecture changes. [Sparse layer processing, reflection state and constant material maps](ZenApp1080pLatency20261228.md) reached 93.75 to 109.79 mean FPS across six native 1080p routes. Moving atrium still takes 10.667 ms mean and 11.972 ms p95 against 6.944 ms for both. The 144 FPS target, broader qualification and 4K measurements remain open. |
 
 ### Instructions for the next agent
 
