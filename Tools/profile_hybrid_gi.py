@@ -133,6 +133,9 @@ def main():
     trigger.add_argument('--start-after-ms', type=int, help='Elapsed-time trigger (default: 60000 ms)')
     trigger.add_argument('--start-after-frames', type=int, help='Trigger after this many presents on a fixed-step replay')
     parser.add_argument('--frames', type=int, default=30)
+    parser.add_argument('--warmup-frames', type=int, help='Hidden ZenApp scene frames before camera playback')
+    parser.add_argument('--gi-per-pixel-samples', type=float, choices=(0.25, 0.5, 1.0))
+    parser.add_argument('--gi-cache-backend', choices=('none', 'hash-grid'))
     parser.add_argument('--max-duration-ms', type=int, default=9000)
     parser.add_argument('--async-compute', type=int, choices=(0, 1), default=1)
     parser.add_argument('--taa', type=int, choices=(0, 1), help='Override ZenApp temporal AA for the replay')
@@ -169,6 +172,8 @@ def main():
         parser.error('Width and height must be in 1..8192')
     if args.frames <= 0 or delay < 0 or not 0 < args.max_duration_ms < 10000:
         parser.error('Frames must be positive, delay nonnegative, and duration in 1..9999 ms')
+    if args.warmup_frames is not None and not 0 <= args.warmup_frames <= 4096:
+        parser.error('Warm-up frames must be in 0..4096')
     renderers = running_renderers()
     if renderers:
         parser.error(f'Close other Zen rendering processes before profiling, including minimized editors: {renderers}')
@@ -187,6 +192,12 @@ def main():
                    '--fixed-step', '--no-ui', '--gpu-markers', f'--frames={target_frames}']
     if args.taa is not None:
         application.append(f'--taa={args.taa}')
+    if args.gi_per_pixel_samples is not None:
+        application.append(f'--gi-per-pixel-samples={args.gi_per_pixel_samples:g}')
+    if args.gi_cache_backend is not None:
+        application.append(f'--gi-cache-backend={args.gi_cache_backend}')
+    if args.warmup_frames is not None:
+        application.append(f'--warmup-frames={args.warmup_frames}')
     if args.gi_entry_frame is not None:
         if not 1 <= args.gi_entry_frame <= target_frames:
             parser.error("--gi-entry-frame must be within the run")
@@ -205,7 +216,7 @@ def main():
         application.append(f'--scene-path={scene_path}')
     command = [str(args.nsight), '--activity', 'GPU Trace Profiler', '--exe', str(executable),
                '--dir', str(ROOT), '--args', subprocess.list2cmdline(application[1:]),
-               '--env', 'DISABLE_RTSS_LAYER=1; VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS;',
+               '--env', 'DISABLE_RTSS_LAYER=1; VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS; DISABLE_VK_LAYER_reshade_2=1;',
                trigger_option, str(delay), '--limit-to-frames', str(args.frames),
                '--max-duration-ms', str(args.max_duration_ms), '--set-gpu-clocks', args.clocks,
                '--hes-enabled', str(int(args.hardware_events)),
